@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -190,6 +191,55 @@ void RanksAndSources() {
     assert(g.policy.Rank(a) == 3);  // image identities never cover each other
   }
 }
+void ReusedExactRetryOutlivesAnUnrelatedColdRetry() {
+  Fixture f;
+  f.Add({1, 2, 3});
+  const auto retry = f.Add({1, 2, 3, 4}, RetentionPurpose::kRetry, 3);
+  assert(f.policy.Rank(retry) == 0);
+  f.policy.Touch(retry);
+  assert(f.policy.Rank(retry) == 3);
+  const std::vector<Token> other{9, 10, 11};
+  RetentionRequest request{other, {1}, {}, RetentionPurpose::kRetry};
+  assert(!f.policy.Reclaim(request));
+  assert(f.Cached({1, 2, 3, 4}) == 4);
+}
+void ReusedExactRetryYieldsToItsOwnContinuation() {
+  // Reuse protection does not pin a retry against the history it started:
+  // a continuation extending the exact prompt still replaces it first.
+  Fixture f;
+  f.Add({1, 2, 3});
+  const auto retry = f.Add({1, 2, 3, 4}, RetentionPurpose::kRetry, 3);
+  f.policy.Touch(retry);
+  assert(f.policy.Rank(retry) == 3);
+  const std::vector<Token> longer{1, 2, 3, 4, 5};
+  RetentionRequest request{longer, {1}, {}, RetentionPurpose::kContinuation};
+  assert(f.policy.Reclaim(request));
+  assert(f.log.events.back().action == RetentionAction::kRemoved);
+  assert(f.log.events.back().checkpoint == retry);
+  assert(f.Cached({1, 2, 3, 4}) == 3);
+}
+void SharedGridBeforeTheActualDivergenceIsAFork() {
+  Fixture f;
+  const std::vector<Token> root(8, 7);
+  const auto grid = f.Add(root, RetentionPurpose::kHistory);
+  auto left = root;
+  left.insert(left.end(), 8, 8);
+  auto right = left;
+  left.push_back(9);
+  right.push_back(10);
+  const auto a = f.Add(left);
+  const auto b = f.Add(right);
+  assert(f.policy.Rank(grid) == 3);
+  // A normal retry cannot remove the only common fallback for compaction.
+  RetentionRequest retry{left, {1}, {}, RetentionPurpose::kRetry};
+  retry.reused = true;
+  retry.reused_tokens = root.size();
+  retry.source = grid;
+  assert(!f.policy.Reclaim(retry));
+  f.policy.Remove(a);
+  assert(f.policy.Rank(grid) == 1);
+  f.policy.Remove(b);
+}
 void LongPrefixRelationsAfterReplacement() {
   Fixture f(4);
   const std::vector<Token> prefix(131072, 7);
@@ -307,9 +357,10 @@ struct PressureFixture {
   // reclaims through the byte-pressure order when the ledger is full.
   CheckpointId Add(std::vector<Token> tokens,
                    RetentionPurpose purpose = RetentionPurpose::kContinuation,
-                   bool reused = false) {
+                   bool reused = false, std::uint64_t turn = 0) {
     RetentionRequest request{tokens, {1}, {}, purpose};
     request.reused = reused;
+    request.turn = turn;
     assert(policy.Admit(request, [&] {
       return IndexCheckpoint(ledger, tokens, {1}, {}, kPressureComponents);
     }));
@@ -333,8 +384,9 @@ std::vector<Token> Conversation(Token first, std::size_t size) {
 }
 void CheapCheckpointsGiveWayFirst() {
   // An idle deep conversation outlives newer short requests (cache-pressure
-  // idle resume). Retry copies still go before any cheap checkpoint.
-  PressureFixture f;
+  // idle resume) once a sixteenth of the budget was admitted after them: here
+  // under one checkpoint. Retry copies still go before any cheap checkpoint.
+  PressureFixture f(16 * 4096);
   const auto idle = f.Add(Conversation(1, 16));
   const auto first = f.Add(Conversation(2, 7));
   const auto second = f.Add(Conversation(3, 7));
@@ -350,13 +402,84 @@ void CheapCheckpointsGiveWayFirst() {
   assert(f.Reclaim() == first && f.Reclaim() == second);
   assert(f.Reclaim() == idle);
 }
+// A new short conversation keeps its recency until a sixteenth of the budget
+// is admitted after it. The next unrelated request then evicts a stale deep
+// conversation instead, and the short one's follow-up still reuses its
+// checkpoint (tool-mixed after the cache suites filled RAM).
+void NewShortConversationKeepsRecency() {
+  PressureFixture f;
+  const auto idle = f.Add(Conversation(1, 16));
+  const auto other = f.Add(Conversation(2, 16));
+  const auto fresh = f.Add(Conversation(3, 7));
+  assert(f.Reclaim() == idle);
+  assert(f.Cached(Conversation(3, 7)) == 7);
+  assert(f.Reclaim() == other);
+  assert(f.Reclaim() == fresh);
+}
+// A window is a fixed cost per checkpoint, like private state: conversations
+// whose window outweighs eight times their rows give way first. Rows of 64
+// bytes and a 32-row window of 1,024-byte rows: cheap below 64 tokens.
+void ShortWindowCheckpointsAreCheap() {
+  static constexpr std::array<ComponentDescriptor, 3> kWindowed{{
+      {{1}, 1, ComponentKind::kAppendRows, 64, 4, 0},
+      {{2}, 1, ComponentKind::kWindowRows, 1024, 4, 0, 32},
+      {{3}, 1, ComponentKind::kPrivateState, 0, 0, 4},
+  }};
+  // A sixteenth of this budget is under one short checkpoint, so each one
+  // ages out of its grace window when the next is admitted.
+  constexpr std::size_t kRam = 16 * 16384;
+  ResourceLedger ledger({kRam, kRam, 0, kRam});
+  {
+    PrefixIndex index{ledger};
+    index.Register({1}, kWindowed);
+    Log log;
+    RetentionPolicy policy(ledger, index, &log);
+    const auto add = [&](const std::vector<Token>& tokens) {
+      const Rows n = tokens.size();
+      auto history = ExecutionHistory::Cold(ledger, kWindowed, {1});
+      assert(
+          policy.Admit({tokens, {1}, {}, RetentionPurpose::kContinuation}, [&] {
+            return history.Capture(
+                {tokens,
+                 InputIdentity(n),
+                 {{{1}, n}, {{2}, n}, {{3}, n}},
+                 CheckpointPurpose::kPrompt,
+                 1},
+                [&](const PayloadRequest& request) {
+                  auto pool = ledger
+                                  .Reserve(ResourceCategory::kBackingFree,
+                                           request.bytes)
+                                  .Convert();
+                  auto charge = pool.ReserveBacking(request.category).Convert();
+                  return Payload::Committed(std::move(charge),
+                                            std::make_shared<int>(0));
+                });
+          }));
+      return log.events.back().checkpoint;
+    };
+    const auto reclaim = [&] {
+      const std::vector<Token> incoming(9, 99);
+      assert(policy.Reclaim({incoming, {1}, {}}));
+      return log.events.back().checkpoint;
+    };
+    const auto idle = add(Conversation(1, 80));
+    const auto first = add(Conversation(2, 16));
+    const auto second = add(Conversation(3, 16));
+    const auto newest = add(Conversation(4, 16));
+    assert(reclaim() == first && reclaim() == second);
+    assert(reclaim() == idle);
+    assert(reclaim() == newest);
+  }
+  assert(ledger.Snapshot().total_bytes == 0);
+}
 void ReusedCheapCheckpointKeepsRecency() {
   // A short checkpoint restored one request ago is not cheap any more: its
   // next turn would be a full miss (state-edges). It competes by recency.
-  PressureFixture f;
+  // The other short conversation is older than its grace window.
+  PressureFixture f(16 * 4096);
   const auto idle = f.Add(Conversation(1, 16));
-  const auto restored = f.Add(Conversation(2, 7));
   const auto other = f.Add(Conversation(3, 7));
+  const auto restored = f.Add(Conversation(2, 7));
   f.policy.Touch(restored);
   assert(f.Reclaim() == other);
   assert(f.Reclaim() == idle);
@@ -475,6 +598,38 @@ void ResumedRetryReclaimsCoveredHistory() {
   // remain protected even if a full-prompt retry would still need more space.
   assert(!f.policy.Reclaim(request));
 }
+// An unchanged retry resumed from its stable boundary would save only the
+// framing with a full-prompt copy. It must not evict the conversation's own
+// grid below that boundary: an edit of the last turn resumes there
+// (cache-edits after cache-filling suites). Its source may still advance.
+void ShortRetryKeepsItsOwnEditHistory() {
+  for (const bool source_protected : {true, false}) {
+    PressureFixture f;
+    const auto other = Conversation(1, 16);
+    f.Add(other);
+    const auto current = Conversation(2, 16);
+    const auto grid = f.Add({current.begin(), current.begin() + 8},
+                            RetentionPurpose::kHistory);
+    const auto stable = f.Add(current);
+    auto prompt = current;
+    prompt.push_back(5);
+    RetentionRequest request{prompt, {1}, {}, RetentionPurpose::kRetry, 16};
+    request.reused = true;
+    request.reused_tokens = current.size();
+    request.source = stable;
+    const std::array protected_ids{stable};
+    if (source_protected)
+      request.protected_checkpoints = protected_ids;
+    assert(f.policy.Reclaim(request) != source_protected);
+    if (!source_protected)
+      assert(f.log.events.back().checkpoint == stable);
+    auto edited = current;
+    edited.back() = 999;
+    assert(f.Cached(edited) == 8);
+    assert(f.Cached(other) == other.size());
+    (void)grid;
+  }
+}
 void LongResumedRetryReclaimsOnlyOwnAncestors() {
   for (const bool named_source : {false, true}) {
     PressureFixture f;
@@ -563,6 +718,37 @@ void ForkedParentOutlivesItsChildren() {
   assert(f.Cached(parent) == 12);
   assert(f.Reclaim() == fork);
 }
+void ReusedRetryProtectionExpiresAfterOneTurnover() {
+  // A restored exact retry stays protected for one RAM-budget turnover of
+  // newly admitted bytes, then becomes a disposable retry copy again.
+  constexpr std::size_t kRam = 64 * 1024;
+  PressureFixture f(kRam);
+  f.Add({1, 2, 3});
+  const std::vector<Token> exact{1, 2, 3, 4};
+  RetentionRequest request{exact, {1}, {}, RetentionPurpose::kRetry, 3};
+  assert(f.policy.Admit(request, [&] {
+    return IndexCheckpoint(f.ledger, exact, {1}, {}, kPressureComponents);
+  }));
+  const auto retry = f.log.events.back().checkpoint;
+  assert(f.policy.Rank(retry) == 0);
+  f.policy.Touch(retry);
+  Token next = 100;
+  std::size_t admitted = 0;
+  constexpr std::size_t kRequest = 4096 + 16 * 64;
+  // Retiring each newer conversation keeps the ledger below its limit, so
+  // only the byte clock, not pressure eviction, ages the protection.
+  while (admitted + kRequest < kRam) {
+    assert(f.policy.Rank(retry) == 3);
+    f.policy.Remove(f.Add(Conversation(next++, 16)));
+    admitted += kRequest;
+  }
+  while (admitted < 2 * kRam) {
+    f.policy.Remove(f.Add(Conversation(next++, 16)));
+    admitted += kRequest;
+  }
+  assert(f.policy.Rank(retry) == 0);
+  assert(f.Cached(exact) == 4);
+}
 void ReuseProtectionLastsOneTurnover() {
   // A reused conversation outlives newer one-use requests (cache-pressure UI
   // tasks) for one turnover of the RAM budget, then ages out like any other.
@@ -621,6 +807,28 @@ void RecordSourceReplacement() {
   assert(f.policy.Rank(source) == 2);
 }
 void FullOptionalExactReplacement() {
+  for (const auto purpose :
+       {RetentionPurpose::kRetry, RetentionPurpose::kHistory}) {
+    Fixture f(4);
+    const std::vector<Token> root{1, 2};
+    const auto id = f.Add(root);
+    f.Add({1, 2, 3});
+    f.Add({1, 2, 4});
+    f.Add({9, 9});
+    for (int i = 0; i < 4; ++i)
+      f.policy.Touch(id);
+    assert(f.policy.Rank(id) == 3);
+    // The stale unrelated conversation permits optional admission, but an
+    // exact replacement must preserve this freshly used inferred fork.
+    assert(f.policy.Admit({root, {1}, {}, purpose, 0, id},
+                          [&] { return IndexCheckpoint(f.ledger, root); }));
+    const auto replacement = f.log.events.back().checkpoint;
+    assert(f.log.events.back().purpose == RetentionPurpose::kBranchPoint);
+    assert(f.policy.Rank(replacement) == 3);
+    assert(f.policy.Size() == 4 && f.Cached({9, 9, 1}) == 2);
+    f.Add({8, 8});
+    assert(f.Cached({1, 2, 5}) == 2);
+  }
   for (const auto purpose :
        {RetentionPurpose::kRetry, RetentionPurpose::kHistory}) {
     for (const std::size_t limit : {1U, 2U}) {
@@ -1074,23 +1282,231 @@ void RealCapacityAndUniqueAdmission() {
   }
 }
 }  // namespace
+// Window chunks shared at different vector positions count once, both when
+// the retained total is computed and when admission and removal update it.
+std::size_t DistinctPayloadBytes(
+    std::initializer_list<const Checkpoint*> checkpoints) {
+  std::vector<const CheckpointChunk*> seen;
+  std::size_t bytes = 0;
+  for (const auto* checkpoint : checkpoints)
+    for (const auto& c : checkpoint->Components()) {
+      for (const auto& chunk : c.chunks)
+        if (std::ranges::none_of(seen, [&](const auto* other) {
+              return chunk.SameChunk(*other);
+            })) {
+          seen.push_back(&chunk);
+          bytes += chunk.Storage().Bytes();
+        }
+      if (c.tail)
+        bytes += c.tail->Bytes();
+      if (c.private_state)
+        bytes += c.private_state->Bytes();
+    }
+  return bytes;
+}
+void WindowPeersAlignByRow() {
+  static constexpr std::array<ComponentDescriptor, 3> kWindowed{{
+      {{1}, 1, ComponentKind::kAppendRows, 4, 4, 0},
+      {{2}, 1, ComponentKind::kWindowRows, 8, 4, 0, 6},
+      {{3}, 1, ComponentKind::kPrivateState, 0, 0, 32},
+  }};
+  ResourceLedger ledger{kIndexLimits};
+  {
+    PrefixIndex index{ledger};
+    index.Register({2}, kWindowed);
+    Log log;
+    RetentionPolicy policy(ledger, index, &log);
+    auto history = ExecutionHistory::Cold(ledger, kWindowed, {2});
+    const std::vector<Token> tokens(14, 1);
+    std::shared_ptr<const Checkpoint> early, late;
+    const auto capture = [&](Rows n) {
+      return history.Capture(
+          {std::span(tokens).first(n),
+           InputIdentity(n),
+           {{{1}, n}, {{2}, n}, {{3}, n}},
+           CheckpointPurpose::kPrompt,
+           1},
+          [&](const PayloadRequest& request) {
+            auto pool =
+                ledger.Reserve(ResourceCategory::kBackingFree, request.bytes)
+                    .Convert();
+            auto charge = pool.ReserveBacking(request.category).Convert();
+            return Payload::Committed(std::move(charge),
+                                      std::make_shared<int>(0));
+          });
+    };
+    // Window chunks [4, 8) and [8, 12), then only [8, 12): one shared chunk
+    // at index 1 of the first checkpoint and index 0 of the second.
+    assert(policy.Admit(
+        {std::span(tokens).first(13), {2}, {}, RetentionPurpose::kHistory},
+        [&] { return early = capture(13); }));
+    assert(policy.RetainedPayloadBytes() == DistinctPayloadBytes({&*early}));
+    assert(policy.Admit(
+        {std::span(tokens).first(14), {2}, {}, RetentionPurpose::kHistory},
+        [&] { return late = capture(14); }));
+    assert(policy.Size() == 2);
+    assert(early->Components()[1].chunks[1].SameChunk(
+        late->Components()[1].chunks[0]));
+    assert(policy.RetainedPayloadBytes() ==
+           DistinctPayloadBytes({&*early, &*late}));
+    policy.Remove(early->Id());
+    assert(policy.RetainedPayloadBytes() == DistinctPayloadBytes({&*late}));
+    policy.Remove(late->Id());
+    assert(policy.RetainedPayloadBytes() == 0);
+  }
+  assert(ledger.Snapshot().total_bytes == 0);
+}
+void RecordTurnoverAdmitsOptionalCopies() {
+  // Small checkpoints fill every record before byte pressure. A conversation
+  // unused for one record-table turnover then gives way to an optional copy;
+  // a retained descendant's use keeps its ancestors.
+  for (const auto purpose :
+       {RetentionPurpose::kRetry, RetentionPurpose::kHistory}) {
+    Fixture f(4);
+    f.Add({1, 2});
+    const auto child = f.Add({1, 2, 3});
+    f.Add({7, 7});
+    const auto last = f.Add({8, 8});
+    const auto admit = [&](std::vector<Token> tokens,
+                           RetentionPurpose purpose) {
+      return f.policy.Admit({tokens, {1}, {}, purpose},
+                            [&] { return IndexCheckpoint(f.ledger, tokens); });
+    };
+    assert(!admit({9, 9, 9}, purpose));
+    assert(f.log.events.back().reason == RetentionReason::kRecordCapacity);
+    for (int i = 0; i < 2; ++i) {
+      f.policy.Touch(child);
+      f.policy.Touch(last);
+    }
+    assert(admit({9, 9, 9}, purpose));
+    assert(f.Cached({7, 7, 1}) == 0 && f.Cached({1, 2, 5}) == 2);
+    assert(f.Cached({1, 2, 3, 4}) == 3 && f.Cached({8, 8, 1}) == 2);
+    const auto removed = f.log.events[f.log.events.size() - 2];
+    assert(removed.action == RetentionAction::kRemoved &&
+           removed.reason == RetentionReason::kRecordCapacity);
+    // Every remaining conversation was used within the last turnover.
+    assert(!admit({6, 6, 6}, RetentionPurpose::kHistory));
+    assert(f.policy.Size() == 4);
+  }
+}
+void RecentCoveredTurnsSurviveOlderHistory() {
+  PressureFixture f;
+  const auto whole = Conversation(1, 32);
+  const auto add = [&](std::size_t n, std::uint64_t turn) {
+    return f.Add({whole.begin(), whole.begin() + n},
+                 RetentionPurpose::kContinuation, true, turn);
+  };
+  const auto old = add(8, 1);
+  // Three captures within one turn do not expire the preceding edit fallback.
+  const auto previous = add(12, 2);
+  add(16, 3);
+  add(20, 3);
+  add(24, 3);
+  assert(f.Reclaim() != previous);
+  // Another completed turn supersedes turn 1, before the two recent turns.
+  add(28, 4);
+  assert(f.Reclaim() == old);
+  auto edit = whole;
+  edit[13] += 1;
+  assert(f.Cached(edit) == 12);
+}
+void PressureDemotionRespectsDiskOptOut() {
+  PressureFixture f;
+  const auto tokens = Conversation(1, 16);
+  RetentionRequest request{tokens, {1}, {}};
+  request.persistable = false;
+  assert(f.policy.Admit(request, [&] {
+    return IndexCheckpoint(f.ledger, tokens, {1}, {}, kPressureComponents);
+  }));
+  const auto opted_out = f.log.events.back().checkpoint;
+  const auto allowed = f.Add(Conversation(2, 16));
+  std::shared_ptr<const Checkpoint> demoted;
+  f.policy.SetDemotion(
+      [&](auto checkpoint) { demoted = std::move(checkpoint); });
+  assert(f.Reclaim() == opted_out && !demoted);
+  assert(f.Reclaim() == allowed && demoted && demoted->Id() == allowed);
+  assert(f.Cached(Conversation(2, 16)) == 0);
+  demoted.reset();
+}
+void CostIntervals() {
+  const CostEstimate cost{0.001, 0.002, 96e9, 3.3e9};
+  const auto first = cost.PrefillSeconds(0, 50000);
+  const auto second = cost.PrefillSeconds(50000, 100000);
+  assert(std::abs(first - 75) < 1e-12);
+  assert(std::abs(second - 125) < 1e-12);
+  assert(cost.PrefillSeconds(0, 100000) == first + second);
+  assert(cost.PrefillSeconds(100000, 100000) == 0);
+  assert(cost.RestoreSeconds(3300000000ULL, true) == 1);
+  assert(cost.RestoreSeconds(96000000000ULL, false) == 1);
+  bool rejected = false;
+  try {
+    (void)cost.PrefillSeconds(9, 8);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+}
+// A disk-only capture takes ahead of other conversations only the RAM
+// records its tokens extend that have a disk copy (tiered_test covers
+// those). Without one, a record keeps the plain pressure order: a shared
+// tools root that no other branch extends yet outlives another
+// conversation's stale leaf, since the next conversation needs it and
+// evicting it would demote it.
+void DiskCaptureKeepsPrefixesWithoutDiskCopy() {
+  const std::vector<Token> capture{1, 2, 3, 4, 5, 6, 7, 8};
+  // Each run's removals, as positions in the order the records were added.
+  std::vector<std::size_t> orders[2];
+  for (const bool supersedes : {false, true}) {
+    // The fixture has no disk, so no record has a disk copy.
+    Fixture f(8);
+    const auto other = f.Add({9, 9, 9, 9});
+    const auto root = f.Add({1, 2}, RetentionPurpose::kHistory);
+    const auto deeper = f.Add({1, 2, 3, 4});
+    const auto source = f.Add({1, 2, 3, 4, 5, 6});
+    RetentionRequest r{capture, {1},    {},  RetentionPurpose::kContinuation,
+                       0,       source, true};
+    r.new_payload_bytes = 1;
+    const std::array protect{source};
+    r.protected_checkpoints = protect;
+    r.supersedes_prefixes = supersedes;
+    const std::array added{other, root, deeper};
+    auto& order = orders[supersedes];
+    while (f.policy.Reclaim(r)) {
+      assert(f.log.events.back().action == RetentionAction::kRemoved);
+      const auto at = std::ranges::find(added, f.log.events.back().checkpoint);
+      assert(at != added.end());
+      order.push_back(at - added.begin());
+    }
+    assert(order.size() == 3 && order.front() == 0);
+  }
+  assert(orders[0] == orders[1]);
+}
 int main() {
+  CostIntervals();
+  PressureDemotionRespectsDiskOptOut();
+  RecentCoveredTurnsSurviveOlderHistory();
   Planning();
   Branches();
   RanksAndSources();
+  ReusedExactRetryOutlivesAnUnrelatedColdRetry();
+  ReusedExactRetryYieldsToItsOwnContinuation();
+  SharedGridBeforeTheActualDivergenceIsAFork();
   LongPrefixRelationsAfterReplacement();
   ShortPeersDoNotCoverHistory();
   HistoryBytePressureCanReplaceOldFamilies();
   CurrentTurnKeepsItsEditBoundaries();
   CheapCheckpointsGiveWayFirst();
+  NewShortConversationKeepsRecency();
   ReusedCheapCheckpointKeepsRecency();
   PersistingCheckpointIsNotAVictim();
   RetryCopyReplacesItsNearbySource();
   ResumedRetryReclaimsCoveredHistory();
+  ShortRetryKeepsItsOwnEditHistory();
   LongResumedRetryReclaimsOnlyOwnAncestors();
   SharedShortPrefixIsNotCheap();
   UnreusedConversationKeepsItsStem();
   ForkedParentOutlivesItsChildren();
+  ReusedRetryProtectionExpiresAfterOneTurnover();
   ReuseProtectionLastsOneTurnover();
   RecordSourceReplacement();
   FullOptionalExactReplacement();
@@ -1100,4 +1516,8 @@ int main() {
   RealCapacityAndUniqueAdmission();
   SharedChunkAccounting();
   InvalidInventoriesPreserveReplacement();
+  WindowPeersAlignByRow();
+  ShortWindowCheckpointsAreCheap();
+  RecordTurnoverAdmitsOptionalCopies();
+  DiskCaptureKeepsPrefixesWithoutDiskCopy();
 }

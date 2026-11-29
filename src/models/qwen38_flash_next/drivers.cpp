@@ -23,12 +23,12 @@
 #include <vector>
 
 #include "gufo/ext/crypto.hpp"
+#include "gufo/ext/families/qwen/control_tokens/control_tokens.hpp"
+#include "gufo/ext/families/qwen/text/chat_template.hpp"
+#include "gufo/ext/families/qwen/text/tokenizer.hpp"
+#include "gufo/ext/families/qwen/vision/encoder.hpp"
+#include "gufo/ext/families/qwen/vision/prompt.hpp"
 #include "gufo/ext/text.hpp"
-#include "src/families/qwen/control_tokens/control_tokens.hpp"
-#include "src/families/qwen/text/chat_template.hpp"
-#include "src/families/qwen/text/tokenizer.hpp"
-#include "src/families/qwen/vision/encoder.hpp"
-#include "src/families/qwen/vision/prompt.hpp"
 #include "src/models/qwen38_flash_next/bench_yarn.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
@@ -132,14 +132,9 @@ static std::optional<gufo::ReasoningEffort> ParseReasoningEffort(
 static gufo::ReasoningOptions PromptReasoningOptions(
     const ext::TextPromptOptions& options) {
   gufo::ReasoningOptions reasoning;
-  if (options.reasoning_mode == "on") {
-    reasoning.enabled = true;
-  } else if (options.reasoning_mode == "off") {
-    reasoning.enabled = false;
-  }
+  reasoning.enabled = options.thinking_mode();
   if (options.reasoning_effort != "auto") {
     reasoning.effort = ParseReasoningEffort(options.reasoning_effort);
-    reasoning.enabled = true;
   }
   if (options.preserve_thinking == "on") {
     reasoning.preserve_thinking = true;
@@ -455,7 +450,7 @@ int RunQwen38FlashNextBenchmarkImpl(
       std::vector<double> runs;
       // A full aligned prefix already warms the same chunk shapes and GEMM
       // plans. Other shapes still need an untimed pass before measurement.
-      const auto chunk = model->PrefillCapacity();
+      const auto chunk = model->PlannedChunk();
       const bool warm_prefix = chunk > 0 && depth >= chunk &&
                                depth % chunk == 0 && prompt_length > 0 &&
                                prompt_length % chunk == 0;

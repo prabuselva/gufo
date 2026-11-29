@@ -2,18 +2,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
 
+#include "src/core/json_constraint_describe.hpp"
 #include "src/core/sampling.hpp"
 
 using gufo::json::parse;
@@ -27,6 +32,90 @@ bool Accepts(const JsonConstraint& grammar, std::string_view text) {
       return false;
   }
   return grammar.Complete(state);
+}
+
+// A required tagged call may follow a short gap, not unbounded whitespace.
+void TestRequiredTaggedCallLeadingSpace() {
+  using Format = JsonConstraint::ToolFormat;
+  const auto syntax = JsonConstraint::Syntax(Format::kQwen);
+  const auto schema = parse(R"({"type":"object","properties":{
+    "city":{"type":"string"}},"required":["city"],"additionalProperties":false})");
+  std::vector<JsonConstraint::Tool> tools;
+  tools.emplace_back("get_weather",
+                     JsonConstraint::ToolParameters(schema, false, syntax));
+  const auto required =
+      JsonConstraint::WithTools(nullptr, std::move(tools), true, false, syntax);
+  const std::string call =
+      "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+      "</parameter>\n</function>\n</tool_call>";
+  for (const auto gap : {"", " ", "\n", "\n\n", "\n  "})
+    assert(Accepts(*required, gap + call));
+  assert(!Accepts(*required, "\n\n\n" + call));
+  assert(!Accepts(*required, std::string(200, '\n') + call));
+}
+
+void TestNativeToolRequiredAlternatives() {
+  using Format = JsonConstraint::ToolFormat;
+  const auto schema = parse(R"({"type":"object","properties":{
+    "path":{"type":"string"},"content":{"type":"string"},
+    "markdown":{"type":"string"},"base64":{"type":"string"},
+    "name":{"type":"string"},"mime":{"type":"string"}},
+    "anyOf":[{"required":["path"]},{"required":["content"]},
+             {"required":["markdown"]},{"required":["base64"]}]})");
+  auto named = schema;
+  named["required"] = parse(R"(["name"])");
+  auto paired = named;
+  paired["anyOf"] =
+      parse(R"([{"required":["path","mime"]},{"required":["markdown"]}])");
+
+  for (const auto format : {Format::kQwen, Format::kDeepSeek}) {
+    const auto parameter = [&](std::string_view name, std::string_view value) {
+      return format == Format::kQwen
+                 ? "<parameter=" + std::string(name) + ">\n" +
+                       std::string(value) + "\n</parameter>\n"
+                 : "<｜DSML｜parameter name=\"" + std::string(name) +
+                       "\" string=\"true\">" + std::string(value) +
+                       "</｜DSML｜parameter>\n";
+    };
+    const auto path = parameter("path", "/workspace/notes.md");
+    const auto content = parameter("content", "Notes");
+    const auto markdown = parameter("markdown", "# Notes");
+    const auto base64 = parameter("base64", "YWJj");
+    const auto name = parameter("name", "notes.md");
+    const auto mime = parameter("mime", "text/markdown");
+    const auto grammar = JsonConstraint::ToolParameters(schema, false, format);
+    for (const auto& source : {path, content, markdown, base64})
+      assert(Accepts(*grammar, source));
+    assert(Accepts(*grammar, path + markdown));
+    assert(Accepts(*grammar, markdown + path));
+    assert(Accepts(*grammar, name + path + mime));
+    assert(!Accepts(*grammar, ""));
+    assert(!Accepts(*grammar, name + mime));
+    assert(!Accepts(*grammar, path + path));
+
+    const auto common = JsonConstraint::ToolParameters(named, false, format);
+    assert(Accepts(*common, path + name));
+    assert(Accepts(*common, name + content));
+    assert(!Accepts(*common, path));
+    assert(!Accepts(*common, name));
+
+    const auto multi = JsonConstraint::ToolParameters(paired, false, format);
+    assert(Accepts(*multi, mime + name + path));
+    assert(Accepts(*multi, name + markdown));
+    assert(!Accepts(*multi, path + name));
+    assert(!Accepts(*multi, mime + name));
+
+    auto wide = paired;
+    for (unsigned i = 0; i < 5; ++i)
+      wide["properties"]["extra" + std::to_string(i)] =
+          parse(R"({"type":"string"})");
+    const auto wide_grammar =
+        JsonConstraint::ToolParameters(wide, false, format);
+    assert(Accepts(*wide_grammar, path + mime + name));
+    assert(Accepts(*wide_grammar, name + markdown));
+    assert(!Accepts(*wide_grammar, name + path));
+    assert(!Accepts(*wide_grammar, markdown));
+  }
 }
 
 void TestWideNativeArgumentOrder() {
@@ -235,6 +324,78 @@ void TestSchemaLanguage() {
   assert(!Accepts(*referenced, "{\"x\":\"b\"}"));
 }
 
+// Grist's strict query_document schema (#1051), also used inside native tags.
+void TestTypeUnions() {
+  using Format = JsonConstraint::ToolFormat;
+  const auto schema = parse(R"({"type":"object","properties":{
+    "query":{"type":"string"},
+    "args":{"type":["array","null"],"items":{
+      "type":["string","number","boolean","null"]}}},
+    "required":["query","args"],"additionalProperties":false})");
+  const auto response = JsonConstraint::Compile(schema, true);
+  assert(Accepts(*response,
+                 R"({"query":"SELECT ?","args":["a",1,2.5,true,false,null]})"));
+  for (const bool strict : {false, true}) {
+    for (const auto format :
+         {Format::kJson, Format::kQwen, Format::kDeepSeek}) {
+      const auto grammar =
+          JsonConstraint::ToolParameters(schema, strict, format);
+      const auto arguments = [&](std::string_view value) {
+        if (format == Format::kJson)
+          return std::string(R"({"query":"SELECT ?","args":)") +
+                 std::string(value) + "}";
+        if (format == Format::kQwen)
+          return std::string(
+                     "<parameter=query>\nSELECT ?\n</parameter>\n"
+                     "<parameter=args>\n") +
+                 std::string(value) + "\n</parameter>\n";
+        return std::string(
+                   "<｜DSML｜parameter name=\"query\" string=\"true\">"
+                   "SELECT ?</｜DSML｜parameter>\n"
+                   "<｜DSML｜parameter name=\"args\" string=\"false\">") +
+               std::string(value) + "</｜DSML｜parameter>\n";
+      };
+      for (const auto valid : {R"(["a",1,2.5,true,false,null])", "[]", "null"})
+        assert(Accepts(*grammar, arguments(valid)));
+      for (const auto invalid : {"[{}]", "[[]]", "1", R"("text")", "[1,]"})
+        assert(!Accepts(*grammar, arguments(invalid)));
+      assert(!Accepts(*grammar, "{}"));
+    }
+  }
+  const auto compile = [](std::string_view member) {
+    auto root = parse(R"({"type":"object","properties":{},"required":["x"],
+                          "additionalProperties":false})");
+    root["properties"]["x"] = parse(member);
+    return JsonConstraint::Compile(root, true);
+  };
+  // Constraints apply to their own type; adding alternatives must not drop
+  // them.
+  const auto bounded = compile(R"({"type":["string","integer","boolean","null"],
+    "minLength":2,"maxLength":3,"minimum":2,"maximum":4})");
+  for (const auto valid : {R"("ab")", "2", "4", "true", "null"})
+    assert(Accepts(*bounded, std::string("{\"x\":") + valid + "}"));
+  for (const auto invalid :
+       {R"("a")", R"("abcd")", "1", "5", "2.5", "[]", "{}"})
+    assert(!Accepts(*bounded, std::string("{\"x\":") + invalid + "}"));
+  const auto finite = compile(R"({"type":["string","number","boolean","null"],
+    "enum":["a",2,true,null]})");
+  for (const auto valid : {R"("a")", "2", "true", "null"})
+    assert(Accepts(*finite, std::string("{\"x\":") + valid + "}"));
+  for (const auto invalid : {R"("b")", "3", "false"})
+    assert(!Accepts(*finite, std::string("{\"x\":") + invalid + "}"));
+  for (const auto invalid :
+       {R"({"type":[]})", R"({"type":["string",1]})",
+        R"({"type":["string","bogus"]})", R"({"type":["string","string"]})"}) {
+    bool rejected = false;
+    try {
+      compile(invalid);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+}
+
 void TestRejectedSchemas() {
   for (
       const char* input :
@@ -252,6 +413,57 @@ void TestRejectedSchemas() {
     bool rejected = false;
     try {
       (void)JsonConstraint::Compile(parse(input), true);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+}
+
+// Annotations describe a schema without constraining values, so even strict
+// schemas accept them and compile to the same language as without them
+// (#1057: the Vercel AI SDK always sends "$schema").
+void TestSchemaAnnotations() {
+  const auto annotated = parse(R"({
+    "$schema":"https://json-schema.org/draft/2020-12/schema",
+    "$comment":"generated","type":"object","title":"Out",
+    "properties":{
+      "greeting":{"type":"string","default":"hi","examples":["hello"]},
+      "sentiment":{"$ref":"#/$defs/S","deprecated":false,"readOnly":true},
+      "score":{"anyOf":[{"type":"integer"},{"type":"null"}],"writeOnly":false,
+               "$comment":"nullable"}},
+    "required":["greeting","sentiment","score"],"additionalProperties":false,
+    "$defs":{"S":{"type":"string","enum":["positive","negative","neutral"],
+                  "description":"label"}}})");
+  const auto plain = parse(R"({
+    "type":"object",
+    "properties":{
+      "greeting":{"type":"string"},
+      "sentiment":{"$ref":"#/$defs/S"},
+      "score":{"anyOf":[{"type":"integer"},{"type":"null"}]}},
+    "required":["greeting","sentiment","score"],"additionalProperties":false,
+    "$defs":{"S":{"type":"string","enum":["positive","negative","neutral"]}}})");
+  for (const bool open : {false, true}) {
+    const auto expected = JsonConstraint::Compile(plain, true, open);
+    const auto actual = JsonConstraint::Compile(annotated, true, open);
+    for (const char* text :
+         {R"({"greeting":"hi","sentiment":"neutral","score":null})",
+          R"({"greeting":"hi","sentiment":"positive","score":3})",
+          R"({"greeting":"hi","sentiment":"happy","score":3})",
+          R"({"greeting":"hi","sentiment":"neutral"})",
+          R"({"greeting":"hi","sentiment":"neutral","score":"x"})",
+          R"({"greeting":"hi","sentiment":"neutral","score":1,"x":0})"})
+      assert(Accepts(*actual, text) == Accepts(*expected, text));
+    assert(Accepts(*actual,
+                   R"({"greeting":"hi","sentiment":"neutral","score":null})"));
+  }
+  for (
+      const char* invalid :
+      {R"({"$schema":1,"type":"object","properties":{},"additionalProperties":false})",
+       R"({"$comment":[],"type":"object","properties":{},"additionalProperties":false})"}) {
+    bool rejected = false;
+    try {
+      (void)JsonConstraint::Compile(parse(invalid), true);
     } catch (const std::invalid_argument&) {
       rejected = true;
     }
@@ -373,8 +585,9 @@ void TestPrimitiveConstraints() {
   const auto pattern = compile(
       R"({"type":"string","pattern":"^@[a-zA-Z0-9_]+$","maxLength":6})");
   const auto positive = compile(R"({"type":"number","exclusiveMinimum":0})");
+  // The 16th decimal is the last one: it must complete the number.
   auto number_state = positive->Start();
-  for (unsigned char byte : std::string("{\"x\":0.") + std::string(4093, '0'))
+  for (unsigned char byte : std::string("{\"x\":0.") + std::string(15, '0'))
     number_state = positive->Advance(number_state, byte);
   assert(!number_state.empty());
   assert(positive->Advance(number_state, '0').empty());
@@ -637,7 +850,13 @@ void TestIntegerBoundsAndRecursion() {
   const auto large = scalar(R"("exclusiveMinimum":9007199254740992)");
   assert(!Accepts(*large, "{\"x\":9007199254740992}"));
   assert(Accepts(*large, "{\"x\":9007199254740993}"));
-  assert(Accepts(*large, "{\"x\":1000000000000000000000000000000000}"));
+  // An open upper end stops at llama.cpp's 16 digits.
+  assert(Accepts(*large, "{\"x\":9999999999999999}"));
+  assert(!Accepts(*large, "{\"x\":10000000000000000}"));
+  const auto huge = scalar(R"("minimum":1e20)");
+  assert(Accepts(*huge, "{\"x\":100000000000000000000}"));
+  assert(!Accepts(*huge, "{\"x\":99999999999999999999}"));
+  assert(!Accepts(*huge, "{\"x\":1000000000000000000000}"));
   const auto negative = scalar(R"("exclusiveMaximum":-9007199254740992)");
   assert(!Accepts(*negative, "{\"x\":-9007199254740992}"));
   assert(Accepts(*negative, "{\"x\":-9007199254740993}"));
@@ -1448,8 +1667,9 @@ void TestOpenNativeTools() {
 }
 
 void TestNonStrictAgentTools() {
-  // Pi's ordinary edit schema leaves nested objects open. This must not switch
-  // the entire tool set to JSON or alter the model's native chat template.
+  // Pi's ordinary edit schema omits nested additionalProperties. This must not
+  // switch the entire tool set to JSON or alter the model's native chat
+  // template.
   const auto schema = parse(R"({"type":"object","properties":{
     "path":{"type":"string"},
     "edits":{"type":"array","items":{"type":"object","properties":{
@@ -1514,7 +1734,7 @@ void TestNonStrictAgentTools() {
       auto extra = call;
       extra.replace(extra.find(edits), edits.size(),
                     R"([{"oldText":"a","newText":"b","note":{"line":3}}])");
-      assert(Accepts(*grammar, extra));
+      assert(!Accepts(*grammar, extra));
       auto missing = call;
       const auto edits_begin = missing.find(
           format == Format::kQwen ? "<parameter=edits>"
@@ -1717,6 +1937,24 @@ void TestUntypedNonStrictTools() {
       assert(!Accepts(*json, R"({"value":42})"));
     }
   }
+  // Best effort reads an array without items as any values, so the rest of
+  // the tool's schema still holds instead of falling back to any object.
+  const auto untyped_array = parse(R"({"type":"object","properties":{
+    "text":{"type":"string","const":"alpha"},"values":{"type":"array"}},
+    "required":["text","values"],"additionalProperties":false})");
+  const auto json =
+      JsonConstraint::ToolParameters(untyped_array, false, Format::kJson);
+  assert(Accepts(*json, R"({"text":"alpha","values":[1,"x",null,{"k":[]}]})"));
+  assert(!Accepts(*json, R"({"text":"beta","values":[]})"));
+  assert(!Accepts(*json, R"({"values":[]})"));
+  assert(!Accepts(*json, R"({"text":"alpha","values":[],"other":1})"));
+  bool rejected = false;
+  try {
+    (void)JsonConstraint::ToolParameters(untyped_array, true, Format::kJson);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
 }
 
 void TestMixedBestEffortToolRoutes() {
@@ -2250,10 +2488,910 @@ void TestLlamaCppToolGrammarGoldens() {
     ++rows;
     differences += explained;
   }
-  assert(rows == 688 && differences < rows / 5);
+  assert(rows == 792 && differences < rows / 5);
+}
+
+// An invented native syntax, absent from ToolFormat, with non-JSON value
+// framing: `<<invoke:NAME>>{key:«text»,n:1}<</invoke>>`, guillemet strings,
+// bare keys, no whitespace and sorted members.
+JsonConstraint::ToolSyntax LedgerSyntax() {
+  return {
+      .open = "<<invoke:",
+      .name_prefix = "",
+      .name_suffix = ">>",
+      .close = "<</invoke>>",
+      .name_delimiters = ">",
+      .values = {.string_open = "«",
+                 .string_close = "»",
+                 .bare_keys = true,
+                 .whitespace = false,
+                 .sorted_keys = true},
+      .reasoning_header = true,
+  };
+}
+
+void TestProviderToolSyntax() {
+  const auto syntax = LedgerSyntax();
+  const auto schema = parse(R"({"type":"object","properties":{
+    "units":{"type":"string","enum":["metric","imperial"]},
+    "city":{"type":"string","minLength":1},
+    "days":{"type":"integer","minimum":1,"maximum":7},
+    "a:b":{"type":"boolean"},
+    "options":{"type":"object","properties":{"zone":{"type":"string"},
+      "alerts":{"type":"array","items":{"type":"integer"}}},
+      "required":["zone"],"additionalProperties":false}},
+    "required":["city","days"],"additionalProperties":false})");
+  const auto parameters = JsonConstraint::ToolParameters(schema, false, syntax);
+  assert(parameters == JsonConstraint::ToolParameters(schema, false, syntax));
+  // Sorted members, bare keys, guillemet strings and compact JSON scalars.
+  assert(Accepts(*parameters, "{city:«Paris»,days:3}"));
+  assert(Accepts(*parameters,
+                 "{«a:b»:true,city:«Paris»,days:3,"
+                 "options:{alerts:[1,2],zone:«CET»},units:«metric»}"));
+  // Undelimited keys need quoting, string text may contain JSON quotes and
+  // other dialects' markers, and the predicates still apply.
+  assert(Accepts(*parameters, "{city:«\"<tool_call>\"»,days:7}"));
+  assert(!Accepts(*parameters, "{city:«»,days:3}"));
+  assert(!Accepts(*parameters, "{city:«Paris»,days:8}"));
+  assert(!Accepts(*parameters, "{city:«Paris»,days:«3»}"));
+  assert(!Accepts(*parameters, "{city:«Paris»,days:3,units:«kelvin»}"));
+  assert(!Accepts(*parameters, "{days:3}"));
+  assert(!Accepts(*parameters, "{city:«Paris»,days:}"));
+  assert(!Accepts(*parameters, "{city:«Pa»ris»,days:3}"));
+  assert(!Accepts(*parameters, "{days:3,city:«Paris»}"));
+  assert(!Accepts(*parameters, "{city:«Paris»,days:3,extra:1}"));
+  assert(!Accepts(*parameters, "{a:b:true,city:«Paris»,days:3}"));
+  assert(!Accepts(*parameters, "{city: «Paris»,days:3}"));
+  assert(!Accepts(*parameters, R"({"city":"Paris","days":3})"));
+  assert(!Accepts(*parameters, "{city:«Paris»,days:3,options:{}}"));
+
+  // Strict schemas keep their contract; unsupported ones are errors.
+  const auto strict = parse(R"({"type":"object","properties":{
+    "path":{"type":"string"},"lines":{"type":["integer","null"]}},
+    "required":["path","lines"],"additionalProperties":false})");
+  const auto exact = JsonConstraint::ToolParameters(strict, true, syntax);
+  assert(Accepts(*exact, "{lines:null,path:«/tmp/a»}"));
+  assert(Accepts(*exact, "{lines:4,path:«/tmp/a»}"));
+  assert(!Accepts(*exact, "{path:«/tmp/a»}"));
+  bool rejected = false;
+  try {
+    (void)JsonConstraint::ToolParameters(
+        parse(R"({"type":"object","properties":{"x":{"not":{}}},
+          "required":["x"],"additionalProperties":false})"),
+        true, syntax);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+  // A string the delimiters cannot carry is no exact grammar either.
+  rejected = false;
+  try {
+    (void)JsonConstraint::ToolParameters(
+        parse(R"({"type":"object","properties":{"x":{"const":"a»b"}},
+          "required":["x"],"additionalProperties":false})"),
+        true, syntax);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+
+  // Best effort: an untyped or unsupported schema keeps the envelope with any
+  // object in the provider's value syntax.
+  // An open schema keeps the envelope with any object in the value syntax.
+  const auto open = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","additionalProperties":true})"), false, syntax);
+  assert(open == JsonConstraint::OpenToolParameters(syntax));
+  assert(Accepts(*open, "{}"));
+  assert(Accepts(*open, "{x:1,y:«s»,z:[true,null,{w:«v»}]}"));
+  assert(!Accepts(*open, R"({x:"s"})"));
+  assert(!Accepts(*open, "{x:1 }"));
+  assert(!Accepts(*open, "{«x:1}"));
+  // An empty schema declares no arguments, as on the built-in routes.
+  const auto none = JsonConstraint::ToolParameters(parse("{}"), false, syntax);
+  assert(Accepts(*none, "{}"));
+  assert(!Accepts(*none, "{x:1}"));
+  // Where the JSON route falls back to any object, so does the native one.
+  const auto guided = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","properties":{"x":{"not":{}}}})"), false,
+      syntax);
+  assert(guided == open);
+  assert(JsonConstraint::OpenToolParameters(syntax) ==
+         JsonConstraint::OpenToolParameters(syntax));
+
+  const std::string call = "<<invoke:weather>>{city:«Paris»,days:3}<</invoke>>";
+  const std::string other = "<<invoke:clock>>{}<</invoke>>";
+  const auto empty =
+      JsonConstraint::ToolParameters(parse(R"({"type":"object","properties":{},
+        "additionalProperties":false})"),
+                                     false, syntax);
+  const std::vector<JsonConstraint::Tool> tools{{"weather", parameters},
+                                                {"clock", empty}};
+  // tool_choice=required: only whitespace may precede the native marker.
+  const auto required =
+      JsonConstraint::WithTools(nullptr, tools, true, false, syntax);
+  assert(required ==
+         JsonConstraint::WithTools(nullptr, tools, true, false, syntax));
+  assert(Accepts(*required, call));
+  assert(Accepts(*required, "\n" + other));
+  assert(!Accepts(*required, "I will call it. " + call));
+  assert(!Accepts(*required, "plain answer"));
+  assert(!Accepts(*required, call + other));
+  assert(!Accepts(*required,
+                  "<<invoke:unknown>>{city:«Paris»,days:3}<</invoke>>"));
+  assert(!Accepts(*required, "<<invoke:weather>>{city:«Paris»}<</invoke>>"));
+  assert(
+      !Accepts(*required,
+               R"(<tool_call>{"name":"weather","arguments":{}}</tool_call>)"));
+  const auto parallel =
+      JsonConstraint::WithTools(nullptr, tools, true, true, syntax);
+  assert(Accepts(*parallel, call + other));
+  assert(Accepts(*parallel, call + "\n" + other));
+  // tool_choice=auto: prose, including another dialect's markers, is text.
+  const auto automatic =
+      JsonConstraint::WithTools(nullptr, tools, false, true, syntax);
+  assert(Accepts(*automatic, "plain answer"));
+  assert(Accepts(*automatic,
+                 R"(<tool_call>{"name":"weather"}</tool_call> <|tool_call>)"));
+  assert(Accepts(*automatic, "Checking. " + call + " Then " + other));
+  assert(!Accepts(*automatic, "Checking. <<invoke:weather>>{days:3}"));
+  // A response format closes the output after the calls.
+  const auto answer = JsonConstraint::Object();
+  const auto formatted =
+      JsonConstraint::WithTools(answer, tools, false, false, syntax);
+  assert(Accepts(*formatted, R"({"final":true})"));
+  assert(Accepts(*formatted, call));
+  assert(!Accepts(*formatted, call + " trailing"));
+  // The reasoning phase ends at the native call header.
+  const auto thinking = JsonConstraint::WithReasoning(required);
+  assert(Accepts(*thinking, "Need the weather." + call));
+  assert(Accepts(*thinking, "Need the weather.</think>" + call));
+  assert(
+      Accepts(*thinking, "Quoted `<<invoke:` stays thought.</think>" + call));
+  assert(!Accepts(*thinking, "Need the weather.</think>no call"));
+  // Tool names the parser could not delimit cannot be constrained.
+  rejected = false;
+  try {
+    (void)JsonConstraint::WithTools(nullptr, {{"a>b", empty}}, true, false,
+                                    syntax);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+}
+
+// Reasoning framed by provider delimiters: a multi-token opener with a newline,
+// a close whose prefix overlaps itself, and both the prompt-opened phase and
+// the phase the model opens itself.
+void TestProviderReasoningMarkup() {
+  constexpr std::string_view open = "[[ponder>>\n", close = "<<ponder]]";
+  // The default markup is the classic grammar, for every answer shape.
+  const auto object = JsonConstraint::Object();
+  const auto qwen_tools = JsonConstraint::WithTools(
+      nullptr,
+      {{"a",
+        JsonConstraint::OpenToolParameters(JsonConstraint::ToolFormat::kQwen)}},
+      false, true, JsonConstraint::ToolFormat::kQwen);
+  const auto dsml_tools = JsonConstraint::WithTools(
+      object,
+      {{"a", JsonConstraint::OpenToolParameters(
+                 JsonConstraint::ToolFormat::kDeepSeek)}},
+      true, false, JsonConstraint::ToolFormat::kDeepSeek);
+  for (const auto& answer : {object, qwen_tools, dsml_tools}) {
+    assert(JsonConstraint::WithReasoning(answer) ==
+           JsonConstraint::WithReasoning(answer, "</think>"));
+    assert(JsonConstraint::WithReasoning(answer) ==
+           JsonConstraint::WithReasoning(answer, "</think>", ""));
+    assert(JsonConstraint::WithReasoning(answer, close) !=
+           JsonConstraint::WithReasoning(answer));
+  }
+  bool rejected = false;
+  try {
+    (void)JsonConstraint::WithReasoning(object, "");
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+
+  const auto syntax = LedgerSyntax();
+  const auto schema = parse(R"({"type":"object","properties":{
+    "city":{"type":"string"}},"required":["city"],
+    "additionalProperties":false})");
+  const std::vector<JsonConstraint::Tool> tools{
+      {"weather", JsonConstraint::ToolParameters(schema, true, syntax)}};
+  const std::string call = "<<invoke:weather>>{city:«Paris»}<</invoke>>";
+  const auto required =
+      JsonConstraint::WithTools(nullptr, tools, true, false, syntax);
+  // Prompt-opened reasoning, then a call.
+  const auto opened = JsonConstraint::WithReasoning(required, close);
+  assert(Accepts(*opened, "Need the weather.<<ponder]]" + call));
+  assert(Accepts(*opened, "Need the weather.<<ponder]]\n" + call));
+  assert(Accepts(*opened, "Need the weather." + call));
+  assert(Accepts(*opened, "Overlap <<<ponder]]" + call));
+  assert(Accepts(*opened, "Quoted `<<invoke:` stays.<<ponder]]" + call));
+  assert(!Accepts(*opened, "Need the weather.<<ponder]]no call"));
+  assert(!Accepts(*opened, "Need the weather.</think>no call"));
+  // Reasoning the model opens itself.
+  const auto automatic = JsonConstraint::WithReasoning(required, close, open);
+  assert(Accepts(*automatic, "[[ponder>>\nNeed the weather.<<ponder]]" + call));
+  assert(Accepts(*automatic, "[[ponder>>\nNeed the weather." + call));
+  assert(Accepts(*automatic, call));
+  assert(!Accepts(*automatic, "<think>\nNeed the weather.</think>" + call));
+  assert(!Accepts(*automatic, "[[ponder>>Need the weather.<<ponder]]" + call));
+  assert(!Accepts(*automatic, "Need the weather.<<ponder]]" + call));
+  // Automatic tool choice keeps reasoning-only and plain answers.
+  const auto optional = JsonConstraint::WithReasoning(
+      JsonConstraint::WithTools(nullptr, tools, false, false, syntax), close,
+      open);
+  assert(Accepts(*optional, "[[ponder>>\nThinking only"));
+  assert(Accepts(*optional, "[[ponder>>\nPlan.<<ponder]]Plain answer."));
+  assert(Accepts(*optional, "Plain answer."));
+  // A response format without tools: the provider's close alone ends the
+  // phase, including after an overlapping prefix.
+  const auto formatted = JsonConstraint::WithReasoning(object, close);
+  assert(Accepts(*formatted, "Plan.<<ponder]]{\"x\":1}"));
+  assert(Accepts(*formatted, "Plan <<<ponder]]{\"x\":1}"));
+  assert(Accepts(*formatted, "Plan.</think> is text.<<ponder]]{}"));
+  assert(!Accepts(*formatted, "Plan.</think>{\"x\":1}"));
+  const auto framed = JsonConstraint::WithReasoning(object, close, open);
+  assert(Accepts(*framed, "[[ponder>>\nPlan.<<ponder]]{}"));
+  assert(Accepts(*framed, "{}"));
+  assert(!Accepts(*framed, "<think>\nPlan.</think>{}"));
+  assert(!Accepts(*framed, "[[ponder>>\nPlan.</think>{}"));
+}
+
+// V4 DSML tag text in the V4.1 spelling: a space after ｜DSML｜ and the call
+// block named `calls`.
+std::string DsmlVariant(std::string text) {
+  static constexpr std::pair<std::string_view, std::string_view> kTags[] = {
+      {"｜DSML｜tool_calls", "｜DSML｜ calls"},
+      {"｜DSML｜invoke", "｜DSML｜ invoke"},
+      {"｜DSML｜parameter", "｜DSML｜ parameter"},
+  };
+  for (const auto& [from, to] : kTags)
+    for (auto at = text.find(from); at != std::string::npos;
+         at = text.find(from, at + to.size()))
+      text.replace(at, from.size(), to);
+  return text;
+}
+
+// A tagged dialect variant needs only provider data: the built-in DeepSeek
+// descriptor with other tag text accepts exactly the translated outputs.
+void TestProviderTaggedSyntax() {
+  using Format = JsonConstraint::ToolFormat;
+  auto variant = JsonConstraint::Syntax(Format::kDeepSeek);
+  for (auto* text : {&variant.open, &variant.name_prefix, &variant.close,
+                     &variant.block_close, &variant.tagged->parameter_open,
+                     &variant.tagged->value_close})
+    *text = DsmlVariant(*text);
+  assert(variant.open == "<｜DSML｜ calls>");
+  assert(variant.tagged->parameter_open == "<｜DSML｜ parameter name=\"");
+  bool rejected = false;
+  try {
+    (void)JsonConstraint::Syntax(Format::kJson);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+  std::ifstream in(GUFO_LLAMA_TOOL_GRAMMAR_GOLDENS);
+  const auto fixture =
+      parse(std::string(std::istreambuf_iterator<char>(in), {}));
+  std::size_t rows = 0;
+  for (const auto& row : fixture.find("rows")->items()) {
+    if (row.member_str("format") != "deepseek")
+      continue;
+    const auto& parameters = *row.find("parameters");
+    for (const bool parallel : {false, true}) {
+      const auto v4 = JsonConstraint::WithTools(
+          nullptr,
+          {{"record", JsonConstraint::ToolParameters(parameters, false,
+                                                     Format::kDeepSeek)}},
+          true, parallel, Format::kDeepSeek);
+      const auto v41 = JsonConstraint::WithTools(
+          nullptr,
+          {{"record",
+            JsonConstraint::ToolParameters(parameters, false, variant)}},
+          true, parallel, variant);
+      const auto output = row.member_str("output");
+      assert(Accepts(*v4, output) == Accepts(*v41, DsmlVariant(output)));
+      assert(!Accepts(*v41, output) || DsmlVariant(output) == output);
+    }
+    ++rows;
+  }
+  assert(rows > 300);
+  // Untyped key/value tags in another layout, where only the schema types
+  // values: strings raw, other values JSON.
+  const JsonConstraint::ToolSyntax pairs{
+      .open = "<tool_call>",
+      .name_prefix = "",
+      .name_suffix = "\n",
+      .close = "</tool_call>",
+      .name_delimiters = "\n<",
+      .tagged =
+          JsonConstraint::TaggedArguments{
+              .parameter_open = "<arg_key>",
+              .raw_value_open = "</arg_key>\n<arg_value>",
+              .typed_value_open = "</arg_key>\n<arg_value>",
+              .value_close = "</arg_value>",
+              .parameter_separator = "\n",
+          },
+  };
+  const auto weather = parse(R"({"type":"object","properties":{
+    "city":{"type":"string"},"days":{"type":"integer"}},
+    "required":["city"],"additionalProperties":false})");
+  const auto paired = JsonConstraint::WithTools(
+      nullptr, {{"get", JsonConstraint::ToolParameters(weather, false, pairs)}},
+      true, true, pairs);
+  const std::string city =
+      "<arg_key>city</arg_key>\n<arg_value>Paris 75</arg_value>\n";
+  assert(Accepts(*paired, "<tool_call>get\n" + city + "</tool_call>"));
+  assert(Accepts(*paired,
+                 "<tool_call>get\n<arg_key>days</arg_key>\n<arg_value>3"
+                 "</arg_value>\n" +
+                     city + "</tool_call>\n<tool_call>get\n" + city +
+                     "</tool_call>"));
+  assert(!Accepts(*paired,
+                  "<tool_call>get\n<arg_key>days</arg_key>\n"
+                  "<arg_value>x</arg_value>\n" +
+                      city + "</tool_call>"));
+  assert(!Accepts(*paired, "<tool_call>get\n</tool_call>"));
+  assert(!Accepts(*paired, "<tool_call>get\n" + city + "</tool_call> more"));
+  // The built-in formats are these descriptors.
+  const auto schema = parse(R"({"type":"object","properties":{
+    "text":{"type":"string"}},"required":["text"],"additionalProperties":false})");
+  for (const auto format : {Format::kQwen, Format::kDeepSeek})
+    assert(JsonConstraint::ToolParameters(schema, false, format) ==
+           JsonConstraint::ToolParameters(schema, false,
+                                          JsonConstraint::Syntax(format)));
+}
+
+// #1096: after a canonical header the frame newline does not also begin the
+// closer, as in llama.cpp's grammar. "<parameter=v>\n</parameter>\n" therefore
+// starts a value, and the single-call grammar ends at the value's real closer,
+// so the parser must read the same bytes as one call.
+void TestQwenFrameNewlineIsNotACloser() {
+  using Format = JsonConstraint::ToolFormat;
+  for (const auto* name : {"v", " value "}) {
+    auto schema = parse(R"({"type":"object","properties":{},
+      "additionalProperties":false})");
+    schema["properties"][name] = parse(R"({"type":"string"})");
+    schema["required"] = gufo::json::Value::array();
+    schema["required"].push_back(name);
+    const auto grammar = JsonConstraint::WithTools(
+        nullptr,
+        {{"record",
+          JsonConstraint::ToolParameters(schema, true, Format::kQwen)}},
+        true, false, Format::kQwen);
+    const std::string open =
+        std::string("<tool_call>\n<function=record>\n<parameter=") + name +
+        ">\n";
+    const std::string close = "\n</parameter>\n</function>\n</tool_call>";
+    const std::string compact = open + close.substr(1);
+    assert(!Accepts(*grammar, compact));
+    assert(Accepts(*grammar, open + close));
+    assert(Accepts(*grammar, open + "\n" + close));
+    assert(!Accepts(*grammar, open + "\n" + close + "</think>"));
+    assert(Accepts(*grammar, compact +
+                                 "</think><tool_call>\n<function=record>"
+                                 "\n<parameter=value>\nalpha" +
+                                 close));
+  }
+}
+
+// #1126: an escaped quote in a hallucinated extra key let repeated }]
+// remain viable string contents until max_tokens. Match llama.cpp's default
+// for objects with declared properties, including inside native parameters.
+void TestNestedToolObjectDefaults() {
+  const auto schema = parse(R"({"type":"object","properties":{
+    "revision":{"type":"string"},
+    "files":{"type":"array","items":{"type":"object","properties":{
+      "end_line":{"type":"integer"},"path":{"type":"string"},
+      "start_line":{"type":"integer"}},"required":["path"]}}},
+    "required":["revision","files"]})");
+  using Format = JsonConstraint::ToolFormat;
+  for (const auto format : {Format::kJson, Format::kQwen, Format::kDeepSeek}) {
+    for (const bool extras : {false, true}) {
+      auto parameters = schema;
+      if (extras)
+        parameters["properties"]["files"]["items"]["additionalProperties"] =
+            true;
+      const auto grammar =
+          JsonConstraint::ToolParameters(parameters, false, format);
+      const auto argument = [&](std::string_view files) {
+        if (format == Format::kQwen)
+          return "<parameter=revision>\nabc\n</"
+                 "parameter>\n<parameter=files>\n" +
+                 std::string(files) + "\n</parameter>\n";
+        if (format == Format::kDeepSeek)
+          return "<｜DSML｜parameter name=\"revision\" string=\"true\">abc"
+                 "</｜DSML｜parameter>\n<｜DSML｜parameter name=\"files\" "
+                 "string=\"false\">" +
+                 std::string(files) + "</｜DSML｜parameter>\n";
+        return "{\"revision\":\"abc\",\"files\":" + std::string(files) + "}";
+      };
+      assert(Accepts(*grammar, argument(R"([{"path":"a"}])")));
+      assert(
+          Accepts(*grammar,
+                  argument(R"([{"end_line":100,"path":"a","start_line":1}])")));
+      assert(Accepts(*grammar, argument(R"([{"path":"a","note":1}])")) ==
+             extras);
+      // Schema order and llama.cpp's order (required first, then optional
+      // properties in schema order) are both accepted; other orders are not.
+      assert(
+          Accepts(*grammar,
+                  argument(R"([{"path":"a","end_line":100,"start_line":1}])")));
+      assert(!Accepts(
+          *grammar,
+          argument(R"([{"path":"a","start_line":1,"end_line":100}])")));
+      assert(!Accepts(*grammar, argument(R"([{"start_line":1,"path":"a"}])")));
+      auto state = grammar->Start();
+      // The actual failing key follows path/start_line, after the optional
+      // end_line slot. It must be rejected before an unbounded string begins.
+      const std::string broken =
+          R"([{"path":"a","start_line":1,"end_line\":100}]}]}])";
+      auto malformed = argument(broken);
+      malformed.resize(malformed.find(broken) + broken.size());
+      for (const unsigned char byte : malformed)
+        state = grammar->Advance(state, byte);
+      assert(state.empty() == !extras);
+    }
+  }
+}
+
+// Issue #1166: Flash-Next wrote "start_line": 114000... until the token
+// limit. llama.cpp's integral-part and decimal-part allow at most 16 digits.
+void TestNumberDigitLimits() {
+  const auto field = [](std::string_view schema) {
+    return JsonConstraint::Compile(
+        parse(R"({"type":"object","properties":{"x":)" + std::string(schema) +
+              R"(},"required":["x"],"additionalProperties":false})"),
+        true);
+  };
+  const auto accepts = [](const JsonConstraint& grammar, std::string value) {
+    return Accepts(grammar, "{\"x\":" + value + "}");
+  };
+  const auto digits = [](std::size_t count) {
+    return "1" + std::string(count - 1, '0');
+  };
+  const auto fraction = [](std::size_t count) {
+    return "0." + std::string(count, '1');
+  };
+  for (const std::string_view schema :
+       {R"({"type":"integer"})", R"({"type":"number"})",
+        R"({"type":"integer","minimum":1})", R"({"type":"number","minimum":0})",
+        R"({"type":"integer","maximum":0})",
+        R"({"type":"integer","multipleOf":1})"}) {
+    const auto grammar = field(schema);
+    const std::string sign =
+        schema.find("maximum") != std::string_view::npos ? "-" : "";
+    assert(accepts(*grammar, sign + digits(16)));
+    assert(!accepts(*grammar, sign + digits(17)));
+    if (schema.find("integer") != std::string_view::npos)
+      continue;
+    assert(accepts(*grammar, fraction(16)));
+    assert(!accepts(*grammar, fraction(17)));
+  }
+  // Untyped tool values use the same number rule.
+  const auto untyped = JsonConstraint::ToolParameters(
+      parse(R"({"type":"object","properties":{"x":{}},"required":["x"]})"),
+      false, JsonConstraint::ToolFormat::kJson);
+  assert(accepts(*untyped, digits(16)));
+  assert(!accepts(*untyped, digits(17)));
+  assert(accepts(*untyped, fraction(16)));
+  assert(!accepts(*untyped, fraction(17)));
+  const auto number = field(R"({"type":"number"})");
+  assert(accepts(*number, "1e0"));
+  assert(accepts(*number, "1E-" + std::string(16, '9')));
+  assert(!accepts(*number, "1e" + std::string(17, '9')));
+  assert(!accepts(*number, "1e05"));
+  // Bounds and multipleOf that need longer values widen the lexeme's caps by
+  // one digit past the bound, which leaves room for exclusive bounds.
+  const auto tiny =
+      field(R"({"type":"number","exclusiveMinimum":0,"maximum":1e-20})");
+  assert(accepts(*tiny, "0.00000000000000000001"));
+  assert(accepts(*tiny, "0.000000000000000000005"));
+  assert(!accepts(*tiny, "0.0000000000000000000005"));
+  const auto big = field(R"({"type":"number","minimum":1e20})");
+  assert(accepts(*big, digits(21)));
+  assert(accepts(*big, digits(22)));
+  assert(!accepts(*big, digits(23)));
+
+  const auto parameters = parse(R"({"type":"object","properties":{
+    "files":{"type":"array","items":{"type":"object","properties":{
+      "end_line":{"type":"integer"},"path":{"type":"string"},
+      "start_line":{"type":"integer"}},"required":["path"]}},
+    "revision":{"type":"string"}},"required":["revision","files"]})");
+  const auto tool = JsonConstraint::ToolParameters(
+      parameters, false, JsonConstraint::ToolFormat::kQwen);
+  const std::string prefix =
+      "<parameter=revision>\n866b7e81f59cc7f2597d29295bc9c487f3e3a9b9\n"
+      "</parameter>\n<parameter=files>\n"
+      R"([{"path": "static/index.html", "start_line": )";
+  auto state = tool->Start();
+  for (const unsigned char byte : prefix + digits(16))
+    state = tool->Advance(state, byte);
+  assert(!state.empty());
+  assert(tool->Advance(state, '0').empty());
+  assert(Accepts(*tool, prefix + "1140}]\n</parameter>\n"));
+}
+
+// Nested objects accept schema order and llama.cpp's order (required members
+// first, then optional ones in schema order), and no other order.
+void TestObjectMemberOrders() {
+  const auto in_order = [](const std::vector<int>& keys,
+                           const std::vector<int>& order,
+                           const std::vector<bool>& required) {
+    std::size_t i = 0;
+    for (const int key : keys) {
+      for (; i < order.size() && order[i] != key; ++i)
+        if (required[order[i]])
+          return false;
+      if (i++ == order.size())
+        return false;
+    }
+    for (; i < order.size(); ++i)
+      if (required[order[i]])
+        return false;
+    return true;
+  };
+  using Format = JsonConstraint::ToolFormat;
+  constexpr int n = 4;
+  for (unsigned pattern = 0; pattern < (1u << n); ++pattern) {
+    std::vector<bool> required(n);
+    auto item = gufo::json::Value::object();
+    item["type"] = "object";
+    item["properties"] = gufo::json::Value::object();
+    item["required"] = gufo::json::Value::array();
+    std::vector<int> schema_order, llama_order;
+    for (int i = 0; i < n; ++i) {
+      const auto name = "k" + std::to_string(i);
+      item["properties"][name] = parse(R"({"type":"integer"})");
+      required[i] = pattern >> i & 1;
+      if (required[i]) {
+        item["required"].push_back(name);
+        llama_order.push_back(i);
+      }
+      schema_order.push_back(i);
+    }
+    for (int i = 0; i < n; ++i)
+      if (!required[i])
+        llama_order.push_back(i);
+    auto schema = parse(R"({"type":"object","required":["o"]})");
+    schema["properties"] = gufo::json::Value::object();
+    schema["properties"]["o"] = item;
+    for (const auto format :
+         {Format::kJson, Format::kQwen, Format::kDeepSeek}) {
+      const auto grammar =
+          JsonConstraint::ToolParameters(schema, false, format);
+      for (unsigned subset = 0; subset < (1u << n); ++subset) {
+        std::vector<int> keys;
+        for (int i = 0; i < n; ++i)
+          if (subset >> i & 1)
+            keys.push_back(i);
+        do {
+          std::string object = "{";
+          for (const int key : keys)
+            object += (object.size() > 1 ? ",\"k" : "\"k") +
+                      std::to_string(key) + "\":1";
+          object += "}";
+          const auto text =
+              format == Format::kQwen
+                  ? "<parameter=o>\n" + object + "\n</parameter>\n"
+              : format == Format::kDeepSeek
+                  ? "<｜DSML｜parameter name=\"o\" string=\"false\">" + object +
+                        "</｜DSML｜parameter>\n"
+                  : "{\"o\":" + object + "}";
+          assert(Accepts(*grammar, text) ==
+                 (in_order(keys, schema_order, required) ||
+                  in_order(keys, llama_order, required)));
+        } while (std::ranges::next_permutation(keys).found);
+      }
+    }
+  }
+}
+
+// Call lists with keyword arguments, and calls that repeat their name.
+void TestProviderCallListAndKeywordSyntax() {
+  const JsonConstraint::ToolSyntax python{
+      .open = "<|call|>[",
+      .name_suffix = "(",
+      .close = ")",
+      .call_separator = ", ",
+      .block_close = "]<|end|>",
+      .name_delimiters = "( ",
+      .values = {.string_open = "'", .string_close = "'", .keyword_root = true},
+  };
+  const auto schema = parse(R"({"type":"object","properties":{
+    "city":{"type":"string"},"units":{"type":"string","enum":["c","f"]},
+    "days":{"type":"integer"},"on":{"type":"boolean"},"nothing":{"type":"null"},
+    "tags":{"type":"array","items":{"type":"string"}}},
+    "required":["city"],"additionalProperties":false})");
+  const auto empty = parse(
+      R"({"type":"object","properties":{},"additionalProperties":false})");
+  const auto build = [&](bool parallel) {
+    std::vector<JsonConstraint::Tool> tools;
+    tools.emplace_back("weather",
+                       JsonConstraint::ToolParameters(schema, false, python));
+    tools.emplace_back("clock",
+                       JsonConstraint::ToolParameters(empty, false, python));
+    return JsonConstraint::WithTools(nullptr, std::move(tools), true, parallel,
+                                     python);
+  };
+  const auto many = build(true);
+  const auto one = build(false);
+  assert(Accepts(*many, "<|call|>[weather(city='Paris')]<|end|>"));
+  assert(Accepts(*many,
+                 "<|call|>[weather(city=\"Paris\", days=3, on=True, "
+                 "nothing=None, tags=[\"a\", \"b\"])]<|end|>"));
+  assert(Accepts(*many, "<|call|>[weather(city='Paris', units='c')]<|end|>"));
+  assert(Accepts(
+      *many, "<|call|>[weather(city='Paris', on=false, nothing=null)]<|end|>"));
+  assert(
+      Accepts(*many, "<|call|>[clock(), weather(city='A'), clock()]<|end|>"));
+  assert(Accepts(*one, "<|call|>[clock()]<|end|>"));
+  assert(!Accepts(*one, "<|call|>[clock(), clock()]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris')"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris') clock()]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather()]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris', units='k')]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city=1)]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris', days=True)]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris', tags=['a'])]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris', city='X')]<|end|>"));
+  assert(!Accepts(*many, "<|call|>[weather(city='Paris')]<|end|>x"));
+  // A property that is no identifier cannot be a keyword argument.
+  bool rejected = false;
+  try {
+    (void)JsonConstraint::ToolParameters(
+        parse(R"({"type":"object","properties":{"a-b":{"type":"string"}},
+          "required":["a-b"],"additionalProperties":false})"),
+        true, python);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+  // Without a schema, any keyword arguments.
+  std::vector<JsonConstraint::Tool> loose;
+  loose.emplace_back("f", JsonConstraint::OpenToolParameters(python));
+  const auto any =
+      JsonConstraint::WithTools(nullptr, std::move(loose), true, false, python);
+  assert(Accepts(*any, "<|call|>[f()]<|end|>"));
+  assert(
+      Accepts(*any, "<|call|>[f(x=1, y='z', z={\"k\": [1]}, w=None)]<|end|>"));
+  assert(!Accepts(*any, "<|call|>[f(1)]<|end|>"));
+  assert(!Accepts(*any, "<|call|>[f(x 1)]<|end|>"));
+
+  // The function's name twice and one message per call.
+  const JsonConstraint::ToolSyntax channels{
+      .open = " to=",
+      .name_suffix = "<|msg|>",
+      .repeat_prefix = "<call name=\"",
+      .repeat_suffix = "\">",
+      .close = "</call>",
+      .call_separator = "<|next|>",
+      .name_delimiters = "<\" ",
+      .tagged = JsonConstraint::TaggedArguments{.parameter_open = "<p ",
+                                                .raw_value_open = ">",
+                                                .typed_value_open = ">",
+                                                .value_close = "</p>"},
+  };
+  const auto cschema = parse(
+      R"({"type":"object","properties":{"a":{"type":"string"}},
+    "required":["a"],"additionalProperties":false})");
+  std::vector<JsonConstraint::Tool> ctools;
+  ctools.emplace_back("f",
+                      JsonConstraint::ToolParameters(cschema, false, channels));
+  ctools.emplace_back("g",
+                      JsonConstraint::ToolParameters(cschema, false, channels));
+  const auto calls = JsonConstraint::WithTools(nullptr, std::move(ctools), true,
+                                               true, channels);
+  assert(Accepts(*calls, " to=f<|msg|><call name=\"f\"><p a>x</p></call>"));
+  assert(Accepts(*calls,
+                 " to=f<|msg|><call name=\"f\"><p a>x</p></call><|next|> "
+                 "to=g<|msg|><call name=\"g\"><p a>y</p></call>"));
+  assert(!Accepts(*calls, " to=f<|msg|><call name=\"g\"><p a>x</p></call>"));
+  assert(!Accepts(*calls,
+                  " to=f<|msg|><call name=\"f\"><p a>x</p></call> "
+                  "to=g<|msg|><call name=\"g\"><p a>y</p></call>"));
+  assert(!Accepts(*calls, " to=h<|msg|><call name=\"h\"><p a>x</p></call>"));
+}
+
+// Every way a schema becomes a grammar: response formats (strict or not,
+// closed or open objects) and tool parameters in each built-in syntax.
+std::vector<std::string> GrammarDigests(const gufo::json::Value& schema) {
+  using Format = JsonConstraint::ToolFormat;
+  const auto digest = [](const std::string& text) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char byte : text)
+      hash = (hash ^ byte) * 1099511628211ull;
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i, hash >>= 4)
+      out[static_cast<std::size_t>(i)] = kHex[hash & 15];
+    return out;
+  };
+  const auto describe = [&](const auto& build) {
+    try {
+      return digest(DescribeJsonConstraint(*build()));
+    } catch (const std::exception& error) {
+      return digest(std::string("error ") + error.what());
+    }
+  };
+  std::vector<std::string> digests;
+  for (const bool strict : {false, true})
+    for (const bool open : {false, true})
+      digests.push_back(describe(
+          [&] { return JsonConstraint::Compile(schema, strict, open); }));
+  for (const bool strict : {false, true})
+    for (const auto format : {Format::kJson, Format::kQwen, Format::kDeepSeek})
+      digests.push_back(describe([&] {
+        return JsonConstraint::ToolParameters(schema, strict, format);
+      }));
+  return digests;
+}
+
+// Compiled grammars stay byte-identical across compiler changes that must
+// not alter them. The fixture holds the schemas of these tests, of
+// openai_chat_test, of the llama.cpp goldens and seeded generated unions,
+// intersections and references, each with the digest of every grammar built
+// from it. --write-grammar-digests records them again after an intended
+// grammar change.
+void TestGrammarDigests(bool write) {
+  std::ifstream in(GUFO_JSON_CONSTRAINT_GRAMMARS);
+  assert(in && "grammar digests are present");
+  const auto fixture =
+      parse(std::string(std::istreambuf_iterator<char>(in), {}));
+  in.close();
+  std::size_t index = 0, grammars = 0, differences = 0;
+  std::vector<gufo::json::Value> rows;
+  for (const auto& row : fixture.find("schemas")->items()) {
+    const auto digests = GrammarDigests(*row.find("schema"));
+    if (write) {
+      auto list = gufo::json::Value::array();
+      for (const auto& digest : digests)
+        list.push_back(digest);
+      rows.push_back(row);
+      rows.back()["digests"] = std::move(list);
+    } else {
+      const auto& expected = row.find("digests")->items();
+      assert(expected.size() == digests.size());
+      for (std::size_t mode = 0; mode < digests.size(); ++mode, ++grammars)
+        if (expected[mode].str() != digests[mode]) {
+          std::cerr << "grammar digest mismatch: schema " << index << " mode "
+                    << mode << " " << row.find("schema")->dump() << "\n";
+          ++differences;
+        }
+    }
+    ++index;
+  }
+  if (write) {
+    std::ofstream out(GUFO_JSON_CONSTRAINT_GRAMMARS);
+    out << "{\"note\":" << fixture.find("note")->dump() << ",\"schemas\":[\n";
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      out << (i ? ",\n" : "") << rows[i].dump();
+    out << "\n]}\n";
+    return;
+  }
+  assert(differences == 0);
+  assert(grammars >= 6000);
+}
+
+// Live heap bytes and their peak, from the replaceable allocation functions
+// below, so tests can bound a compile's memory on every platform.
+static std::atomic<std::size_t> heap_bytes{0}, heap_peak{0};
+
+void* operator new(std::size_t size) {
+  constexpr std::size_t kHeader = alignof(std::max_align_t);
+  auto* block = static_cast<unsigned char*>(std::malloc(size + kHeader));
+  if (!block)
+    throw std::bad_alloc();
+  *reinterpret_cast<std::size_t*>(block) = size;
+  const auto live = heap_bytes.fetch_add(size) + size;
+  for (auto peak = heap_peak.load();
+       live > peak && !heap_peak.compare_exchange_weak(peak, live);) {
+  }
+  return block + kHeader;
+}
+void* operator new[](std::size_t size) {
+  return operator new(size);
+}
+void operator delete(void* pointer) noexcept {
+  if (!pointer)
+    return;
+  constexpr std::size_t kHeader = alignof(std::max_align_t);
+  auto* block = static_cast<unsigned char*>(pointer) - kHeader;
+  heap_bytes.fetch_sub(*reinterpret_cast<std::size_t*>(block));
+  std::free(block);
+}
+void operator delete[](void* pointer) noexcept {
+  operator delete(pointer);
+}
+void operator delete(void* pointer, std::size_t) noexcept {
+  operator delete(pointer);
+}
+void operator delete[](void* pointer, std::size_t) noexcept {
+  operator delete(pointer);
+}
+
+// A definition whose union or intersection names itself several times once
+// cost branches^8 visits to classify each parameter's value kinds, before
+// any grammar was built: 32 branches would take about 10^12 visits. A chain
+// of definitions that each name the next several times, reached through a
+// `$ref` or `anyOf` with sibling constraints, once expanded into
+// branches^length intersections: 21 s and 6.4 GB per compile for a 2.6 KB
+// schema. The chains now stop at the intersection budget, which strict
+// compilation reports; non-strict native arguments fall back as other
+// over-budget schemas do. Work is bounded by those outcomes and the heap
+// peak; the generous time limit only guards against a hang.
+void TestRecursiveCombinatorsCompileQuickly() {
+  using Format = JsonConstraint::ToolFormat;
+  constexpr auto kHang = std::chrono::seconds(30);
+  const auto bounded = [&](const gufo::json::Value& schema) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto base = heap_bytes.load();
+    heap_peak = base;
+    for (const auto format : {Format::kJson, Format::kQwen, Format::kDeepSeek})
+      for (const bool strict : {false, true})
+        try {
+          (void)JsonConstraint::ToolParameters(schema, strict, format);
+        } catch (const std::invalid_argument&) {
+          assert(strict);
+        }
+    for (const bool strict : {false, true})
+      try {
+        (void)JsonConstraint::Compile(schema, strict);
+      } catch (const std::invalid_argument&) {
+      }
+    assert(std::chrono::steady_clock::now() - start < kHang);
+    assert(heap_peak.load() - base < 64u << 20);
+  };
+  const auto references = [](const std::string& target, int count) {
+    std::string parts;
+    for (int i = 0; i < count; ++i)
+      parts +=
+          std::string(i ? "," : "") + R"({"$ref":"#/$defs/)" + target + R"("})";
+    return parts;
+  };
+  for (const std::string kind : {"allOf", "anyOf", "oneOf"})
+    for (const int branches : {2, 12, 32})
+      bounded(parse(R"({"type":"object","$defs":{"a":{")" + kind + R"(":[)" +
+                    references("a", branches) +
+                    R"(]}},"properties":{"x":{"$ref":"#/$defs/a"}}})"));
+  constexpr int branches = 16, length = 6;
+  for (const bool through_any_of : {false, true}) {
+    std::string defs;
+    for (int i = 0; i < length; ++i)
+      defs += "\"d" + std::to_string(i) + R"(":{"anyOf":[)" +
+              references("d" + std::to_string(i + 1), branches) + "]},";
+    defs += "\"d" + std::to_string(length) + R"(":{"type":"string"})";
+    const std::string value =
+        through_any_of ? R"({"anyOf":[)" + references("d0", branches) +
+                             R"(],"minLength":1})"
+                       : R"({"$ref":"#/$defs/d0","minLength":1})";
+    const auto schema = parse(
+        R"({"type":"object","$defs":{)" + defs + R"(},"properties":{"x":)" +
+        value + R"(},"required":["x"],"additionalProperties":false})");
+    const auto start = std::chrono::steady_clock::now();
+    const auto base = heap_bytes.load();
+    heap_peak = base;
+    if (!through_any_of)
+      (void)JsonConstraint::ToolParameters(schema, false, Format::kQwen);
+    try {
+      (void)JsonConstraint::Compile(schema, true);
+      assert(false);
+    } catch (const std::invalid_argument& error) {
+      assert(std::string_view(error.what()) ==
+             "JSON Schema: schema intersection exceeds its resource budget");
+    }
+    assert(std::chrono::steady_clock::now() - start < kHang);
+    assert(heap_peak.load() - base < 256u << 20);
+  }
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--write-grammar-digests") {
+    TestGrammarDigests(true);
+    return 0;
+  }
   // Batch probes for the independent Python JSON Schema validator. This
   // exercises the production byte matcher without requiring model weights.
   if (argc == 2 && std::string_view(argv[1]) == "--probe") {
@@ -2286,11 +3424,18 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  TestGrammarDigests(false);
+  TestRecursiveCombinatorsCompileQuickly();
+  TestNestedToolObjectDefaults();
+  TestNumberDigitLimits();
+  TestObjectMemberOrders();
   TestJsonLanguage();
   TestSchemaLanguage();
   TestSchemaIntersections();
   TestMixedEnumValues();
+  TestTypeUnions();
   TestRejectedSchemas();
+  TestSchemaAnnotations();
   TestOpenResponseObjects();
   TestIntegerBoundsAndRecursion();
   TestPrimitiveConstraints();
@@ -2300,6 +3445,8 @@ int main(int argc, char** argv) {
   TestNativeRequestMaskReuse();
   TestReasoningConstraint();
   TestAutomaticTools();
+  TestRequiredTaggedCallLeadingSpace();
+  TestNativeToolRequiredAlternatives();
   TestWideNativeArgumentOrder();
   TestNativeTools();
   TestOpenNativeTools();
@@ -2309,6 +3456,11 @@ int main(int argc, char** argv) {
   TestToolSchemaSafety();
   TestNativeToolSchemaMatrix();
   TestLlamaCppToolGrammarGoldens();
+  TestQwenFrameNewlineIsNotACloser();
+  TestProviderToolSyntax();
+  TestProviderReasoningMarkup();
+  TestProviderTaggedSyntax();
+  TestProviderCallListAndKeywordSyntax();
   std::cout << "JSON constraints: language, schema, Unicode and sampler checks "
                "passed\n";
 }

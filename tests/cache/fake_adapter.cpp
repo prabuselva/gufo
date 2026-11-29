@@ -18,6 +18,10 @@ struct FakeTransfer {
 };
 
 struct FakeStreamState {
+  // A bounded test provider can attach its lease to both stream and completion
+  // ownership, matching the production transfer pool without simulating bytes.
+  std::shared_ptr<void> lease_owner;
+  std::function<void()> before_transfer;
   std::deque<std::shared_ptr<FakeTransfer>> jobs;
   bool running{false};
   TransferResult Advance() noexcept {
@@ -31,6 +35,8 @@ struct FakeStreamState {
     jobs.pop_front();
     running = true;
     try {
+      if (before_transfer)
+        before_transfer();
       job->result = job->run();
     } catch (...) {
       job->result = TransferResult::kFailed;
@@ -73,9 +79,18 @@ std::uint64_t AdvanceHash(std::uint64_t hash, std::span<const Token> rows,
   return hash;
 }
 
+constexpr Rows kEmptyRingSlot = std::numeric_limits<Rows>::max();
+
 class FakeSlot final : public Slot {
 public:
-  explicit FakeSlot(MutationGuard& guard) : guard_(guard) {}
+  FakeSlot(MutationGuard& guard, Rows ring_rows,
+           std::size_t row_bytes = sizeof(Token), Rows max_rows = 0)
+      : guard_(guard),
+        ring(ring_rows),
+        occupant(ring_rows, kEmptyRingSlot),
+        row_bytes(row_bytes),
+        target_wide(row_bytes > sizeof(Token) ? max_rows * row_bytes : 0),
+        draft_wide(target_wide.size()) {}
   FakeSlot(const FakeSlot&) = delete;
   FakeSlot& operator=(const FakeSlot&) = delete;
   FakeSlot(FakeSlot&&) = delete;
@@ -94,16 +109,39 @@ public:
       guard_.BeforeRelease(kTarget, 0, target.size());
     if (!draft.empty())
       guard_.BeforeRelease(kDraft, 0, draft.size());
+    if (window_rows)
+      guard_.BeforeRelease(kWindow, 0, window_rows);
+  }
+  [[nodiscard]] bool Resident(Rows first, Rows end) const {
+    for (Rows row = first; row < end; ++row)
+      if (occupant[row % ring.size()] != row)
+        return false;
+    return true;
   }
   bool Busy() const noexcept {
     return pending_reads != 0 || pending_loads != 0;
+  }
+  [[nodiscard]] bool Wide() const noexcept { return row_bytes > sizeof(Token); }
+  [[nodiscard]] Rows MaxRows() const noexcept {
+    return Wide() ? target_wide.size() / row_bytes
+                  : std::numeric_limits<Rows>::max();
   }
   MutationGuard& guard_;
   std::vector<Token> target, draft;
   // Target/draft boundaries and their private recurrent hash chains.
   std::array<std::uint64_t, 4> recurrent{0, 0, kSeed, kSeed};
-  std::array<ComponentPosition, 3> expected{};
+  std::vector<ComponentPosition> expected;
   std::vector<std::uint8_t> target_loaded, draft_loaded;
+  // Window rows mirror the target tokens. The ring never reallocates, so
+  // borrowed views stay fixed; occupant names the row each slot holds.
+  std::vector<Token> ring;
+  std::vector<Rows> occupant;
+  // Wide rows: the bytes of each target/draft row, in buffers that never
+  // reallocate, so borrowed views stay fixed while the slot appends.
+  std::size_t row_bytes;
+  std::vector<std::byte> target_wide, draft_wide;
+  Rows window_rows{0};
+  std::vector<std::uint8_t> window_loaded;
   mutable std::vector<std::shared_ptr<FakeTransfer>> transfers;
   mutable std::size_t pending_reads{0};
   std::size_t pending_loads{0};
@@ -138,10 +176,40 @@ const std::vector<Token>& RowArray(const FakeSlot& slot, ComponentId id) {
     return slot.draft;
   throw std::invalid_argument("not an append component");
 }
-void CheckRange(Rows first, Rows end, std::size_t bytes) {
+std::vector<std::byte>& WideArray(FakeSlot& slot, ComponentId id) {
+  if (id == kTarget)
+    return slot.target_wide;
+  if (id == kDraft)
+    return slot.draft_wide;
+  throw std::invalid_argument("not an append component");
+}
+const std::vector<std::byte>& WideArray(const FakeSlot& slot, ComponentId id) {
+  return WideArray(const_cast<FakeSlot&>(slot), id);
+}
+// A wide row holds its token, then filler that depends on the token and the
+// byte offset, so a misplaced or truncated row fails to decode.
+std::byte Filler(Token token, std::size_t offset) {
+  return static_cast<std::byte>((token >> (8 * (offset % sizeof(Token)))) ^
+                                offset);
+}
+void EncodeRow(Token token, std::span<std::byte> row) {
+  std::memcpy(row.data(), &token, sizeof(Token));
+  for (std::size_t k = sizeof(Token); k < row.size(); ++k)
+    row[k] = Filler(token, k);
+}
+std::optional<Token> DecodeRow(std::span<const std::byte> row) {
+  Token token;
+  std::memcpy(&token, row.data(), sizeof(Token));
+  for (std::size_t k = sizeof(Token); k < row.size(); ++k)
+    if (row[k] != Filler(token, k))
+      return std::nullopt;
+  return token;
+}
+void CheckRange(Rows first, Rows end, std::size_t bytes,
+                std::size_t row_bytes = sizeof(Token)) {
   if (first > end ||
-      end > std::numeric_limits<std::size_t>::max() / sizeof(Token) ||
-      (end - first) * sizeof(Token) != bytes)
+      end > std::numeric_limits<std::size_t>::max() / row_bytes ||
+      (end - first) * row_bytes != bytes)
     throw std::invalid_argument("invalid row range or buffer size");
 }
 void CheckPrivate(ComponentId id, std::size_t bytes) {
@@ -179,8 +247,12 @@ private:
   std::shared_ptr<FakeTransfer> job_;
 };
 
-FakeStream::FakeStream(bool delayed)
-    : state_(std::make_shared<FakeStreamState>()), delayed_(delayed) {}
+FakeStream::FakeStream(bool delayed, std::shared_ptr<void> lease_owner,
+                       std::function<void()> before_transfer)
+    : state_(std::make_shared<FakeStreamState>()), delayed_(delayed) {
+  state_->lease_owner = std::move(lease_owner);
+  state_->before_transfer = std::move(before_transfer);
+}
 FakeStream::~FakeStream() {
   (void)Synchronize();
 }
@@ -232,27 +304,85 @@ Completion FakeStream::SubmitTracked(
   return Completion(std::move(signal));
 }
 
+namespace {
+const ComponentDescriptor* WindowDescriptor(
+    std::span<const ComponentDescriptor> components) {
+  const auto it =
+      std::ranges::find(components, kWindow, &ComponentDescriptor::id);
+  return it == components.end() ? nullptr : &*it;
+}
+// First row of the loaded window prefix, then its contiguous loaded end.
+Rows WindowLoadedEnd(const FakeSlot& slot, const ComponentDescriptor& d) {
+  auto row = FirstChunkRow(d, slot.window_rows);
+  while (row < slot.window_rows && slot.window_loaded[row])
+    ++row;
+  return row;
+}
+}  // namespace
+FakeAdapter::FakeAdapter(Rows window_rows, Rows ring_rows, bool private_state)
+    : FakeAdapter() {
+  if (!window_rows || ring_rows % 4 || ring_rows < window_rows + 3)
+    throw std::invalid_argument("fake window ring cannot hold a window");
+  components_.push_back({kWindow, 1, ComponentKind::kWindowRows, sizeof(Token),
+                         4, 0, window_rows});
+  ring_rows_ = ring_rows;
+  private_state_ = private_state;
+  if (!private_state)
+    std::erase_if(components_, [](const auto& component) {
+      return component.id == kRecurrent;
+    });
+}
 Capabilities FakeAdapter::GetCapabilities() const {
   return {.continuation = true, .persistent_encoding = true};
 }
 FakeAdapter::FakeAdapter(Rows rows_per_chunk)
-    : components_{{
+    : components_{
           {kTarget, 1, ComponentKind::kAppendRows, sizeof(Token),
            rows_per_chunk, 0},
           {kDraft, 1, ComponentKind::kAppendRows, sizeof(Token), rows_per_chunk,
            0},
           {kRecurrent, 1, ComponentKind::kPrivateState, 0, 0, 32},
-      }} {}
+      } {}
+FakeAdapter::FakeAdapter(Rows rows_per_chunk, std::size_t row_bytes,
+                         Rows max_rows)
+    : FakeAdapter(rows_per_chunk) {
+  if (row_bytes < sizeof(Token) || !max_rows)
+    throw std::invalid_argument("fake wide rows need a token and a capacity");
+  for (auto& component : components_)
+    if (component.kind == ComponentKind::kAppendRows)
+      component.row_bytes = row_bytes;
+  row_bytes_ = row_bytes;
+  max_rows_ = max_rows;
+}
 std::span<const ComponentDescriptor> FakeAdapter::Components() const {
   return components_;
 }
 Identity FakeAdapter::CompatibilityIdentity() const {
-  return {'f', 'a', 'k', 'e', 2};
+  if (row_bytes_ != sizeof(Token))
+    return {'f',
+            'a',
+            'k',
+            'e',
+            2,
+            'r',
+            static_cast<std::uint8_t>(row_bytes_),
+            static_cast<std::uint8_t>(row_bytes_ >> 8)};
+  if (!ring_rows_)
+    return {'f', 'a', 'k', 'e', 2};
+  return {'f',
+          'a',
+          'k',
+          'e',
+          2,
+          'w',
+          static_cast<std::uint8_t>(components_.back().window_rows),
+          static_cast<std::uint8_t>(ring_rows_),
+          static_cast<std::uint8_t>(private_state_)};
 }
 std::unique_ptr<Slot> FakeAdapter::CreateSlot(MutationGuard& guard) {
-  if (std::exchange(fail_allocation_, false))
+  if (fail_allocation_.exchange(false))
     throw std::bad_alloc();
-  return std::make_unique<FakeSlot>(guard);
+  return std::make_unique<FakeSlot>(guard, ring_rows_, row_bytes_, max_rows_);
 }
 void FakeAdapter::SetPrefillPassRows(Rows rows) {
   if (!rows)
@@ -275,11 +405,18 @@ std::vector<Rows> FakeAdapter::PlanPrefill(const Slot& slot, Rows first,
 }
 std::vector<ComponentPosition> FakeAdapter::Positions(const Slot& slot) const {
   const auto& state = AsSlot(slot);
-  return {{kTarget, state.restoring ? ContiguousRows(state.target_loaded)
-                                    : state.target.size()},
-          {kDraft, state.restoring ? ContiguousRows(state.draft_loaded)
-                                   : state.draft.size()},
-          {kRecurrent, state.recurrent[0]}};
+  std::vector<ComponentPosition> positions{
+      {kTarget, state.restoring ? ContiguousRows(state.target_loaded)
+                                : state.target.size()},
+      {kDraft, state.restoring ? ContiguousRows(state.draft_loaded)
+                               : state.draft.size()}};
+  if (private_state_)
+    positions.push_back({kRecurrent, state.recurrent[0]});
+  if (const auto* window = WindowDescriptor(components_))
+    positions.push_back({kWindow, state.restoring
+                                      ? WindowLoadedEnd(state, *window)
+                                      : state.window_rows});
+  return positions;
 }
 std::vector<ComponentPosition> FakeAdapter::PrefillCheckpointPositions(
     const Slot& slot, Rows boundary) const {
@@ -287,9 +424,14 @@ std::vector<ComponentPosition> FakeAdapter::PrefillCheckpointPositions(
   if (!slot.IsValid() || state.Busy() || boundary <= state.target.size())
     throw std::invalid_argument("invalid fake in-pass boundary");
   // The serving fixture advances target and draft by the same prefill tail.
-  return {{kTarget, boundary},
-          {kDraft, state.draft.size() + boundary - state.target.size()},
-          {kRecurrent, boundary}};
+  std::vector<ComponentPosition> positions{
+      {kTarget, boundary},
+      {kDraft, state.draft.size() + boundary - state.target.size()}};
+  if (private_state_)
+    positions.push_back({kRecurrent, boundary});
+  if (ring_rows_)
+    positions.push_back({kWindow, boundary});
+  return positions;
 }
 void FakeAdapter::BeginRestore(Slot& slot,
                                std::span<const ComponentPosition> positions) {
@@ -297,17 +439,20 @@ void FakeAdapter::BeginRestore(Slot& slot,
   if (state.Busy() || state.failed || state.restoring)
     throw std::logic_error(
         "reset failed restores and settle transfers before BeginRestore");
-  if (positions.size() != 3)
+  if (positions.size() != components_.size())
     throw std::invalid_argument("restore requires every component position");
   const Rows target_end = Position(positions, kTarget);
   const Rows draft_end = Position(positions, kDraft);
-  if (Position(positions, kRecurrent) != target_end)
+  if ((private_state_ && Position(positions, kRecurrent) != target_end) ||
+      (ring_rows_ && Position(positions, kWindow) != target_end))
     throw std::invalid_argument(
         "private boundary differs from target boundary");
   CheckRange(0, target_end,
              static_cast<std::size_t>(target_end) * sizeof(Token));
   CheckRange(0, draft_end, static_cast<std::size_t>(draft_end) * sizeof(Token));
-  if (std::exchange(fail_allocation_, false))
+  if (std::max(target_end, draft_end) > state.MaxRows())
+    throw std::invalid_argument("restore exceeds the fake row capacity");
+  if (fail_allocation_.exchange(false))
     throw std::bad_alloc();
   std::vector<Token> target(static_cast<std::size_t>(target_end));
   std::vector<Token> draft(static_cast<std::size_t>(draft_end));
@@ -318,6 +463,10 @@ void FakeAdapter::BeginRestore(Slot& slot,
                                std::max<Rows>(state.target.size(), target_end));
   state.guard_.BeforeOverwrite(kDraft, 0,
                                std::max<Rows>(state.draft.size(), draft_end));
+  if (ring_rows_) {
+    state.guard_.BeforeOverwrite(kWindow, 0,
+                                 std::max(state.window_rows, target_end));
+  }
   if (state.Busy())
     throw std::logic_error(
         "guard returned with preservation transfers pending");
@@ -325,8 +474,15 @@ void FakeAdapter::BeginRestore(Slot& slot,
   state.draft = std::move(draft);
   state.target_loaded = std::move(target_loaded);
   state.draft_loaded = std::move(draft_loaded);
-  state.expected = {
-      {{kTarget, target_end}, {kDraft, draft_end}, {kRecurrent, target_end}}};
+  state.expected = {{kTarget, target_end}, {kDraft, draft_end}};
+  if (private_state_)
+    state.expected.push_back({kRecurrent, target_end});
+  if (ring_rows_) {
+    state.expected.push_back({kWindow, target_end});
+    std::ranges::fill(state.occupant, kEmptyRingSlot);
+    state.window_rows = target_end;
+    state.window_loaded.assign(static_cast<std::size_t>(target_end), 0);
+  }
   state.recurrent = {0, 0, kSeed, kSeed};
   state.private_loaded = false;
   state.private_pieces.fill(false);
@@ -416,12 +572,32 @@ Completion FakeAdapter::CapturePrivatePiece(const Slot& slot, ComponentId id,
 Completion FakeAdapter::CopyRowsOut(const Slot& slot, ComponentId id,
                                     Rows first, Rows end,
                                     std::span<std::byte> dst, Stream& stream) {
-  CheckRange(first, end, dst.size());
   const auto& state = AsSlot(slot);
+  const bool window = ring_rows_ && id == kWindow;
+  CheckRange(first, end, dst.size(), window ? sizeof(Token) : state.row_bytes);
   RequireCapture(state);
+  if (ring_rows_ && id == kWindow) {
+    if (end > state.window_rows || !state.Resident(first, end))
+      throw std::invalid_argument("cannot capture evicted window rows");
+    return SubmitRead(slot, stream, [&state, first, end, dst] {
+      for (Rows row = first; row < end; ++row)
+        std::memcpy(dst.data() + (row - first) * sizeof(Token),
+                    &state.ring[row % state.ring.size()], sizeof(Token));
+      return TransferResult::kSucceeded;
+    });
+  }
   const auto& rows = RowArray(state, id);
   if (end > rows.size())
     throw std::invalid_argument("cannot capture unavailable rows");
+  if (state.Wide()) {
+    const auto& wide = WideArray(state, id);
+    return SubmitRead(slot, stream, [&wide, &state, first, dst] {
+      if (!dst.empty())
+        std::memcpy(dst.data(), wide.data() + first * state.row_bytes,
+                    dst.size());
+      return TransferResult::kSucceeded;
+    });
+  }
   return SubmitRead(slot, stream, [&rows, first, dst] {
     if (!dst.empty())
       std::memcpy(dst.data(), rows.data() + first, dst.size());
@@ -434,14 +610,44 @@ Completion FakeAdapter::CopyRowsIn(Slot& slot, ComponentId id, Rows first,
   auto& state = AsSlot(slot);
   RequireLoad(state);
   try {
-    CheckRange(first, end, src.size());
+    const bool window = ring_rows_ && id == kWindow;
+    CheckRange(first, end, src.size(),
+               window ? sizeof(Token) : state.row_bytes);
+    if (window) {
+      // Only rows a continuation reads, from the first retained chunk.
+      if (first < FirstChunkRow(components_.back(), state.window_rows) ||
+          end > state.window_rows)
+        throw std::invalid_argument("restore range outside the window");
+      return SubmitLoad(slot, stream, [&state, first, end, src] {
+        for (Rows row = first; row < end; ++row) {
+          const auto at = row % state.ring.size();
+          std::memcpy(&state.ring[at],
+                      src.data() + (row - first) * sizeof(Token),
+                      sizeof(Token));
+          state.occupant[at] = row;
+          state.window_loaded[row] = 1;
+        }
+        return TransferResult::kSucceeded;
+      });
+    }
     auto& rows = RowArray(state, id);
     if (end > rows.size())
       throw std::invalid_argument("restore range exceeds prepared capacity");
     return SubmitLoad(slot, stream, [&state, id, first, end, src] {
       auto& destination = RowArray(state, id);
       auto& loaded = id == kTarget ? state.target_loaded : state.draft_loaded;
-      if (!src.empty())
+      if (state.Wide()) {
+        const auto rb = state.row_bytes;
+        if (!src.empty())
+          std::memcpy(WideArray(state, id).data() + first * rb, src.data(),
+                      src.size());
+        for (Rows row = first; row < end; ++row) {
+          const auto token = DecodeRow(src.subspan((row - first) * rb, rb));
+          if (!token)
+            return TransferResult::kFailed;
+          destination[row] = *token;
+        }
+      } else if (!src.empty())
         std::memcpy(destination.data() + first, src.data(), src.size());
       std::ranges::fill(
           std::span(loaded).subspan(static_cast<std::size_t>(first),
@@ -494,10 +700,15 @@ bool FakeAdapter::Validate(Slot& slot,
   auto& state = AsSlot(slot);
   if (!state.restoring)
     throw std::logic_error("validation requires an active restore");
+  if (!private_state_)
+    state.recurrent = {state.target.size(), state.draft.size(),
+                       AdvanceHash(kSeed, state.target, 0),
+                       AdvanceHash(kSeed, state.draft, 0)};
   const auto actual = Positions(slot);
   const bool complete =
-      !state.Busy() && !state.failed && state.private_loaded &&
-      positions.size() == 3 &&
+      !state.Busy() && !state.failed &&
+      (state.private_loaded || !private_state_) &&
+      positions.size() == components_.size() &&
       ContiguousRows(state.target_loaded) == state.target.size() &&
       ContiguousRows(state.draft_loaded) == state.draft.size() &&
       std::ranges::all_of(state.expected,
@@ -523,6 +734,9 @@ bool FakeAdapter::Invalidate(Slot& slot) noexcept {
   state.draft.clear();
   state.target_loaded.clear();
   state.draft_loaded.clear();
+  std::ranges::fill(state.occupant, kEmptyRingSlot);
+  state.window_rows = 0;
+  state.window_loaded.clear();
   state.expected = {};
   state.recurrent = {0, 0, kSeed, kSeed};
   state.transfers.clear();
@@ -540,9 +754,21 @@ std::span<const std::byte> FakeAdapter::BorrowRowsView(const Slot& slot,
                                                        Rows end) const {
   const auto& state = AsSlot(slot);
   RequireCapture(state);
+  if (ring_rows_ && component == kWindow) {
+    if (first >= end || end > state.window_rows || !state.Resident(first, end))
+      throw std::invalid_argument("invalid borrowed fake window range");
+    // A range that wraps the ring is not one span and cannot be borrowed.
+    const auto at = first % state.ring.size();
+    if (at + (end - first) > state.ring.size())
+      return {};
+    return std::as_bytes(std::span(state.ring).subspan(at, end - first));
+  }
   const auto& rows = RowArray(state, component);
   if (first >= end || end > rows.size())
     throw std::invalid_argument("invalid borrowed fake range");
+  if (state.Wide())
+    return std::span(WideArray(state, component))
+        .subspan(first * state.row_bytes, (end - first) * state.row_bytes);
   // Append, restore and release guard the old allocation before replacing
   // the vector, so views stay fixed even though this fixture moves storage.
   return std::as_bytes(std::span(rows).subspan(first, end - first));
@@ -561,11 +787,47 @@ void FakeAdapter::Append(Slot& slot, std::span<const Token> target,
       AdvanceHash(state.recurrent[2], new_target, state.target.size());
   const auto draft_hash =
       AdvanceHash(state.recurrent[3], new_draft, state.draft.size());
-  state.guard_.BeforeOverwrite(kTarget, 0, new_target.size());
-  state.guard_.BeforeOverwrite(kDraft, 0, new_draft.size());
+  if (state.Wide()) {
+    // Fixed buffers: only the appended rows are written.
+    if (std::max(new_target.size(), new_draft.size()) > state.MaxRows())
+      throw std::logic_error("append exceeds the fake row capacity");
+    state.guard_.BeforeOverwrite(kTarget, state.target.size(),
+                                 new_target.size());
+    state.guard_.BeforeOverwrite(kDraft, state.draft.size(), new_draft.size());
+  } else {
+    state.guard_.BeforeOverwrite(kTarget, 0, new_target.size());
+    state.guard_.BeforeOverwrite(kDraft, 0, new_draft.size());
+  }
+  const Rows first = state.window_rows, end = new_target.size();
+  if (ring_rows_) {
+    // Each new row evicts the one a ring length earlier, then is written.
+    const auto evict = [&](Rows row) {
+      return row > ring_rows_ ? row - ring_rows_ : 0;
+    };
+    if (evict(first) < evict(end))
+      state.guard_.BeforeOverwrite(kWindow, evict(first), evict(end));
+    if (first < end)
+      state.guard_.BeforeOverwrite(kWindow, first, end);
+  }
   if (state.Busy())
     throw std::logic_error(
         "guard returned with preservation transfers pending");
+  if (ring_rows_) {
+    for (Rows row = first; row < end; ++row) {
+      state.ring[row % ring_rows_] = new_target[row];
+      state.occupant[row % ring_rows_] = row;
+    }
+    state.window_rows = end;
+  }
+  if (state.Wide()) {
+    const auto rb = state.row_bytes;
+    for (auto row = state.target.size(); row < new_target.size(); ++row)
+      EncodeRow(new_target[row],
+                std::span(state.target_wide).subspan(row * rb, rb));
+    for (auto row = state.draft.size(); row < new_draft.size(); ++row)
+      EncodeRow(new_draft[row],
+                std::span(state.draft_wide).subspan(row * rb, rb));
+  }
   state.target = std::move(new_target);
   state.draft = std::move(new_draft);
   state.recurrent = {state.target.size(), state.draft.size(), target_hash,
@@ -577,6 +839,18 @@ std::uint64_t FakeAdapter::RecurrentHash(const Slot& slot) const {
 }
 void FakeAdapter::GuardRows(Slot& slot, ComponentId c, Rows first, Rows end) {
   AsSlot(slot).guard_.BeforeOverwrite(c, first, end);
+}
+std::vector<Token> FakeAdapter::WindowTokens(const Slot& slot) const {
+  const auto& state = AsSlot(slot);
+  if (!ring_rows_)
+    throw std::logic_error("fake adapter has no window component");
+  const auto first = WindowFirstRow(components_.back(), state.window_rows);
+  if (!state.Resident(first, state.window_rows))
+    throw std::logic_error("window rows evicted or not loaded");
+  std::vector<Token> tokens;
+  for (Rows row = first; row < state.window_rows; ++row)
+    tokens.push_back(state.ring[row % ring_rows_]);
+  return tokens;
 }
 void FakeAdapter::FailNextAllocation() noexcept {
   fail_allocation_ = true;

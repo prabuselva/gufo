@@ -4,9 +4,11 @@
 #include <bitset>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -22,10 +24,99 @@ namespace gufo::sampling {
 // verification.
 class JsonConstraint {
 public:
-  // Ling 3.0 Flash writes its native `<arg_key>` calls without a grammar;
-  // the HTTP layer recognizes the frames in the output instead. The
-  // reference project constrains this dialect with neither form.
+  // Grammars built into core. kQwen and kDeepSeek are the descriptors that
+  // Syntax() returns; a provider whose call syntax is none of these describes
+  // it with ToolSyntax instead of adding an entry here. kGemma4 compiles the
+  // schema directly in the Gemma 4 call spelling (staging). Ling 3.0 Flash
+  // writes its native `<arg_key>` calls without a grammar; the HTTP layer
+  // recognizes the frames in the output instead. The reference project
+  // constrains this dialect with neither form.
   enum class ToolFormat { kJson, kQwen, kDeepSeek, kGemma4, kLing3 };
+  // How JSON-shaped native arguments spell JSON values. The defaults are JSON;
+  // schema semantics (types, bounds, finite values, required and closed
+  // properties) are the same in every spelling. Numbers, true, false, null,
+  // braces, brackets, ':' and ',' keep their JSON spelling.
+  struct ValueSyntax {
+    // Both empty: JSON strings with escapes. Both set: a string is raw UTF-8
+    // text between these delimiters, without escapes, which therefore cannot
+    // contain string_close.
+    std::string string_open;
+    std::string string_close;
+    // Object keys are written unquoted, ending at ':', when they are
+    // nonempty, hold none of :{}[], have no surrounding whitespace and do not
+    // begin like a string. Other keys keep the quoted string form.
+    bool bare_keys{false};
+    // JSON's insignificant whitespace between tokens. Without it, values are
+    // compact.
+    bool whitespace{true};
+    // Object members in sorted key order instead of schema order.
+    bool sorted_keys{false};
+    // The root object as keyword arguments, `k='v', n=3`, without braces.
+    // Root strings, booleans and null may also use Python's spelling; nested
+    // values stay JSON. Property names must be identifiers.
+    bool keyword_root{false};
+    auto operator<=>(const ValueSyntax&) const = default;
+  };
+  // Arguments as one tagged parameter per top-level property, in any order:
+  //   parameter_open KEY raw_value_open TEXT value_close parameter_separator
+  //   parameter_open KEY typed_value_open JSON value_close parameter_separator
+  // TEXT is raw and ends at the first value_close. When both openers are
+  // equal the tag carries no type (as Qwen's): a parameter admitting strings
+  // is raw text and the parser decides types from the schema; undeclared
+  // parameters are then not admitted. Otherwise (as DeepSeek's string="true"
+  // and string="false") raw and JSON values are both admitted where the
+  // schema allows them. A key ends at the first byte of raw_value_open, which
+  // typed_value_open must share.
+  struct TaggedArguments {
+    std::string parameter_open;
+    std::string raw_value_open;
+    std::string typed_value_open;
+    std::string value_close;
+    std::string parameter_separator;
+    auto operator<=>(const TaggedArguments&) const = default;
+  };
+  // A native call written as
+  //   open name_prefix NAME name_suffix ARGUMENTS close
+  // With block_close, calls share one block: open, calls joined by
+  // call_separator, block_close.
+  // ARGUMENTS is either `tagged` parameters or, without them, the tool's
+  // parameter object spelled by `values`.
+  //
+  // JSON-shaped arguments: each parallel call repeats `open`, ordinary text may
+  // precede a call and, without a response format, follow it, and a required
+  // call may only be preceded by llama.cpp's bounded SPACE_RULE.
+  //
+  // Tagged arguments follow llama.cpp's native parsers: calls end the output
+  // and a required call may be preceded by whitespace. With an empty
+  // block_close each parallel call repeats `open` after optional SPACE_RULE
+  // whitespace, which may also follow the last call. Otherwise parallel calls
+  // share one block that block_close ends.
+  struct ToolSyntax {
+    std::string open;
+    std::string name_prefix;
+    std::string name_suffix;
+    // If either is set, the name is written again after name_suffix:
+    // repeat_prefix NAME repeat_suffix.
+    std::string repeat_prefix;
+    std::string repeat_suffix;
+    std::string close;
+    // Written before each call after the first.
+    std::string call_separator;
+    std::string block_close;
+    // Bytes that end a function name for the parser; a tool whose name holds
+    // one cannot be constrained (std::invalid_argument).
+    std::string name_delimiters;
+    ValueSyntax values;
+    std::optional<TaggedArguments> tagged;
+    // A complete call header (`open` + `name_prefix`) written inside the
+    // reasoning phase ends it, as for the Qwen and DeepSeek grammars.
+    bool reasoning_header{false};
+    auto operator<=>(const ToolSyntax&) const = default;
+  };
+  // The descriptor of a built-in native format; kJson has none
+  // (std::invalid_argument). A provider variant can copy one and change its
+  // tag text.
+  static const ToolSyntax& Syntax(ToolFormat format);
   struct Stack {
     std::vector<std::uint32_t> symbols;
     std::string lexeme;
@@ -59,18 +150,36 @@ public:
   // types. It preserves the model's native string/DSML typed-value semantics.
   static std::shared_ptr<const JsonConstraint> OpenToolParameters(
       ToolFormat format);
-  /// Any text up to and including `end` (the model's reasoning close), then
-  /// `answer`. An empty `end` selects the shared close token. A nonempty
-  /// `start` makes the reasoning optional: `answer` directly, or `start`
-  /// followed by the reasoning above.
+  // The same tool argument contract in a provider-described syntax; the
+  // ToolFormat overloads are these for Syntax(format). Tagged arguments keep
+  // the native routes above. JSON-shaped arguments compile the parameter
+  // object in `syntax.values`: a schema this cannot enforce is
+  // std::invalid_argument when strict; otherwise its supported parts are
+  // kept, and a schema with no usable object becomes any object in that
+  // syntax.
+  static std::shared_ptr<const JsonConstraint> ToolParameters(
+      const json::Value& schema, bool strict, const ToolSyntax& syntax);
+  static std::shared_ptr<const JsonConstraint> OpenToolParameters(
+      const ToolSyntax& syntax);
+  // Prefixes `answer` with a reasoning phase that ends at `close` (or, for a
+  // grammar with `reasoning_header` calls, at a complete call header). With an
+  // empty `open` the phase is already open, as when the prompt opened it. A
+  // non-empty `open` is the provider's complete opener (it may span tokens and
+  // include whitespace): the output either starts with it and reasons, or
+  // starts with the answer. An empty `close` is std::invalid_argument.
   static std::shared_ptr<const JsonConstraint> WithReasoning(
-      std::shared_ptr<const JsonConstraint> answer, std::string_view end = "",
-      std::string_view start = {});
+      std::shared_ptr<const JsonConstraint> answer,
+      std::string_view close = "</think>", std::string_view open = {});
   using Tool = std::pair<std::string, std::shared_ptr<const JsonConstraint>>;
   static std::shared_ptr<const JsonConstraint> WithTools(
       std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
       bool required, bool parallel = false,
       ToolFormat format = ToolFormat::kJson);
+  // Tool choice for a provider-described call syntax. Argument grammars
+  // normally come from ToolParameters with the same syntax.
+  static std::shared_ptr<const JsonConstraint> WithTools(
+      std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
+      bool required, bool parallel, const ToolSyntax& syntax);
 
   [[nodiscard]] State Start() const;
   [[nodiscard]] State Advance(const State& state, unsigned char byte) const;
@@ -83,8 +192,13 @@ private:
   friend class ConstraintVocabulary;
   friend class SamplerState;
   friend struct TokenConstraint;
+  static std::shared_ptr<const JsonConstraint> BuildTools(
+      std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
+      bool required, bool parallel, const ToolSyntax* syntax);
   State CanonicalMaskState(const State& state, std::size_t token_bytes) const;
   State Expand(State state) const;
+  // Whether `state` is still in the WithReasoning phase, or its opener.
+  bool InReasoning(const State& state) const;
   std::vector<Rule> rules_;
   std::vector<std::bitset<256>> classes_;
   std::vector<std::shared_ptr<const JsonSchemaLexeme>> lexemes_;
@@ -101,6 +215,9 @@ private:
   bool automatic_tools_{false};
   std::string reasoning_tool_prefix_;
   std::uint32_t reasoning_tool_root_{0};
+  // WithReasoning's rules and lexemes are numbered from these on.
+  std::uint32_t reasoning_rules_{UINT32_MAX};
+  std::uint32_t reasoning_lexemes_{UINT32_MAX};
 };
 
 class ConstraintVocabulary {
@@ -137,18 +254,39 @@ private:
   std::size_t max_token_bytes_{0};
 };
 
+/// A vocabulary mask packed 32 tokens per word (bit `t % 32` of word
+/// `t / 32` admits token t). `restricts` is false when every token is allowed.
+struct TokenBitmask {
+  std::vector<std::uint32_t> words;
+  bool restricts{false};
+};
+
 struct TokenConstraint {
   std::shared_ptr<const JsonConstraint> grammar;
   std::shared_ptr<const ConstraintVocabulary> vocabulary;
   [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> Allowed(
       const JsonConstraint::State& state) const;
+  /// The packed mask of a state whose mask is already cached, without
+  /// building one; null when it is not cached.
+  [[nodiscard]] std::shared_ptr<const TokenBitmask> LookupCachedBitmask(
+      const JsonConstraint::State& state) const;
 
 private:
+  static constexpr std::size_t kMaskCacheEntries = 128;
+  struct MaskEntry {
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    std::shared_ptr<const TokenBitmask> bits;
+  };
+  struct CacheSlot {
+    MaskEntry entry;
+    std::list<JsonConstraint::State>::iterator lru;
+  };
+  [[nodiscard]] MaskEntry LookupOrBuild(
+      const JsonConstraint::State& state) const;
   mutable std::mutex mutex_;
   mutable JsonConstraint::State initial_state_;
-  mutable std::map<JsonConstraint::State,
-                   std::shared_ptr<const std::vector<std::uint8_t>>>
-      masks_;
+  mutable std::list<JsonConstraint::State> lru_;
+  mutable std::map<JsonConstraint::State, CacheSlot> masks_;
 };
 
 }  // namespace gufo::sampling

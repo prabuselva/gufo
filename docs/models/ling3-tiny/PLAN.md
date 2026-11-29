@@ -50,7 +50,7 @@ unconditional executor MTP path while Tiny ships no `nextn` block, and
 4. Quality and E2E on hardware: greedy logit parity, GPU load/prompt/smoke,
    tool-call E2E non-stream + stream, doc and label updates
    (`ling3_tiny` ctest label, model README support text,
-   [docs/TESTING.md](../../TESTING.md)).
+   [testing.md](../../internal/testing.md)).
 
 ## Definition of done
 

@@ -2,7 +2,390 @@
 
 Notable user-facing changes are recorded here. Gufo follows
 [Semantic Versioning](https://semver.org/) under the compatibility policy in
-[the release guide](docs/RELEASING.md).
+[the release guide](docs/internal/releasing.md).
+
+## [0.37.0](https://github.com/gufo-org/gufo/compare/v0.36.0...v0.37.0) (2026-11-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** encode PNG images in Rust and drop libpng ([#1390](https://github.com/gufo-org/gufo/issues/1390))
+* **tools:** bound tool grammar value-kind checks on recursive schemas ([#1388](https://github.com/gufo-org/gufo/issues/1388))
+* **serve:** serve HTTP with tokio and hyper ([#1366](https://github.com/gufo-org/gufo/issues/1366))
+
+### Features
+
+* **diagnose:** warn on a small GTT and log GPU memory when a load fails ([#1396](https://github.com/gufo-org/gufo/issues/1396)) ([db6ad4f](https://github.com/gufo-org/gufo/commit/db6ad4ff940dbef73aa770c3c823eb5ba9d1d9a2))
+* **ext:** expose Flash-Next stages and weight sources as experimental extension headers ([#1372](https://github.com/gufo-org/gufo/issues/1372)) ([d3a7bab](https://github.com/gufo-org/gufo/commit/d3a7bab1563e7266c52c426a149db00841b6d4d6))
+* **ext:** expose the Qwen family as an experimental extension library ([#1361](https://github.com/gufo-org/gufo/issues/1361)) ([91f11c8](https://github.com/gufo-org/gufo/commit/91f11c8605632b7f5b9cf8b095a136db3496c600))
+* **ext:** let extensions depend on and link other extensions ([#1360](https://github.com/gufo-org/gufo/issues/1360)) ([8c64645](https://github.com/gufo-org/gufo/commit/8c646451d91f1dd2234c9a763a2c68715f32f506))
+* **ext:** let loadable modules depend on in-tree extensions ([#1376](https://github.com/gufo-org/gufo/issues/1376)) ([831c55d](https://github.com/gufo-org/gufo/commit/831c55d3ef943f675805dca8bf6b0c5fb4b5d812))
+* **ext:** stream mixture-of-experts weights from disk into a bounded device cache ([#1318](https://github.com/gufo-org/gufo/issues/1318)) ([60c4892](https://github.com/gufo-org/gufo/commit/60c48924a040edc0f025e8d27e6236fcaecc22fd))
+* **inkling2:** add Inkling 2 Mini ([#1340](https://github.com/gufo-org/gufo/issues/1340)) ([e90fbad](https://github.com/gufo-org/gufo/commit/e90fbadc15ad971e8b3c069e2ab783bc33a7be9c))
+* **qwen:** load the Qwen tokenizer from a Hugging Face tokenizer.json ([#1359](https://github.com/gufo-org/gufo/issues/1359)) ([784891e](https://github.com/gufo-org/gufo/commit/784891ede060aebe5e71554310b71c14c096d491))
+
+
+### Bug Fixes
+
+* **ci:** wait out GitHub rate limits while waiting for Devlab artifacts ([#1365](https://github.com/gufo-org/gufo/issues/1365)) ([012bd62](https://github.com/gufo-org/gufo/commit/012bd62761b41d8d2532725e1918ea6f63f3600c))
+* **cli:** let runner providers supply their own speculative draft ([#1374](https://github.com/gufo-org/gufo/issues/1374)) ([87e72ff](https://github.com/gufo-org/gufo/commit/87e72ff7bbf9c45f04922fb43cf94288ab05fed8))
+* **cli:** pass speculative settings to providers loaded by prompt ([#1373](https://github.com/gufo-org/gufo/issues/1373)) ([7c9fb4a](https://github.com/gufo-org/gufo/commit/7c9fb4aefe6fa84bd582d481ac5819a0e3dfec9b))
+* **cli:** stream chat answers from runner-only providers ([#1375](https://github.com/gufo-org/gufo/issues/1375)) ([abebd1c](https://github.com/gufo-org/gufo/commit/abebd1c08e9c57996f963715695e6c1f1410a7da))
+* **devlab:** select the actual consumers of shared Qwen family paths ([#1370](https://github.com/gufo-org/gufo/issues/1370)) ([38a1589](https://github.com/gufo-org/gufo/commit/38a1589c48ad4436e3d9f60e7c3db85a819f4dc3))
+* **loom:** constrain Inkling 2 tool calls, keep its automatic tool use on the device ([#1347](https://github.com/gufo-org/gufo/issues/1347)) ([7fcbd60](https://github.com/gufo-org/gufo/commit/7fcbd60b634ef4482eeb8b1acf821eebb2e1f6ce))
+* **qwen38-flash-next:** round the one-row dense Q4_K draft head like wider batches ([#1397](https://github.com/gufo-org/gufo/issues/1397)) ([b8c1f09](https://github.com/gufo-org/gufo/commit/b8c1f09032c60d87edf4b1527d6acc2849ab2bc3))
+* **qwen:** report non-finite router logits instead of a routed GEMM failure ([#1399](https://github.com/gufo-org/gufo/issues/1399)) ([b96df97](https://github.com/gufo-org/gufo/commit/b96df97231db3ac003c0f73dc2a4cf6479744247))
+* **qwen:** split snapshot copies at KV mapping boundaries ([#1368](https://github.com/gufo-org/gufo/issues/1368)) ([9c585ac](https://github.com/gufo-org/gufo/commit/9c585ace58c63f9be1ffd38d04e4263278ae4096))
+* **serve:** bound tool schema checks on recursive allOf ([#1387](https://github.com/gufo-org/gufo/issues/1387)) ([4203ab3](https://github.com/gufo-org/gufo/commit/4203ab3adc6505289ce2d498b1ae81fc2cebbd7f))
+* **server:** advance a deferred token before a multi-token decode step ([#1369](https://github.com/gufo-org/gufo/issues/1369)) ([3a6897b](https://github.com/gufo-org/gufo/commit/3a6897bb881d93f0b32d17a46a9958de083ae0a7))
+* **tools:** bound tool grammar value-kind checks on recursive schemas ([#1388](https://github.com/gufo-org/gufo/issues/1388)) ([a3d7d93](https://github.com/gufo-org/gufo/commit/a3d7d934d60fed8abc124a451e40be1b2fc52c48))
+* **tools:** honor required alternatives in native tool schemas ([#1343](https://github.com/gufo-org/gufo/issues/1343)) ([773cdc8](https://github.com/gufo-org/gufo/commit/773cdc88287ebf66aa9c10dae5e43ad50af1066a))
+
+
+### Performance
+
+* **inkling2:** speed up concurrent and sampled DSpark, capture prefill checkpoints in-pass ([#1403](https://github.com/gufo-org/gufo/issues/1403)) ([4060f39](https://github.com/gufo-org/gufo/commit/4060f3973527e7ae7c8640dfaa92ef95bb537968))
+* **inkling2:** speed up the vision encoder 2-2.5x with bit-identical output ([#1401](https://github.com/gufo-org/gufo/issues/1401)) ([ab48828](https://github.com/gufo-org/gufo/commit/ab4882858bf6c58fecd881d675f1b8e291a4dba4))
+
+
+### Documentation
+
+* install the Debian package from apt.gufo.blog ([#1367](https://github.com/gufo-org/gufo/issues/1367)) ([888e5af](https://github.com/gufo-org/gufo/commit/888e5af36804480ca564bd712908b173f1958676))
+* **windows:** correct the ROCm 10.1 device-optimisation note ([#1357](https://github.com/gufo-org/gufo/issues/1357)) ([c5d2ea4](https://github.com/gufo-org/gufo/commit/c5d2ea4d8776710ddcb55a20b7ae2bf60295da9e))
+
+
+### Code Refactoring
+
+* **core:** load tokenizer.json files in Rust ([#1400](https://github.com/gufo-org/gufo/issues/1400)) ([9db32e4](https://github.com/gufo-org/gufo/commit/9db32e445d9e192bc61fde545a33e3ee51ccdafa))
+* **ds4:** drop the IQ2 sign table for the arithmetic fold ([#1342](https://github.com/gufo-org/gufo/issues/1342)) ([e228a4c](https://github.com/gufo-org/gufo/commit/e228a4c7fb751ba01f5fb22d11b1758a0856e392))
+* **json:** expose the Rust parser, value tree and writer ([#1379](https://github.com/gufo-org/gufo/issues/1379)) ([c887222](https://github.com/gufo-org/gufo/commit/c887222caf6c2e1eeeae8363d763d13dc4852399))
+* **qwen38-flash-next:** route layers through overridable stages and weight sources ([#1364](https://github.com/gufo-org/gufo/issues/1364)) ([8de28b7](https://github.com/gufo-org/gufo/commit/8de28b7f663bfb970bb8dca8d16137583519c790))
+* **serve:** decode chat requests in Rust ([#1380](https://github.com/gufo-org/gufo/issues/1380)) ([1b774d6](https://github.com/gufo-org/gufo/commit/1b774d61f708c70d5f37304523d807a7429ac270))
+* **serve:** encode chat responses and SSE in Rust ([#1398](https://github.com/gufo-org/gufo/issues/1398)) ([743ef68](https://github.com/gufo-org/gufo/commit/743ef684e5b52bbf24aca5af819f515e513073d6))
+* **serve:** parse generated reasoning and tool calls in Rust ([#1381](https://github.com/gufo-org/gufo/issues/1381)) ([5c02fcb](https://github.com/gufo-org/gufo/commit/5c02fcb6752484eae504650bb293784d5b8c4241))
+* **serve:** run the Realtime voice protocol in Rust ([#1395](https://github.com/gufo-org/gufo/issues/1395)) ([7b298d9](https://github.com/gufo-org/gufo/commit/7b298d961c887476f2bda5db34dafc9a0877a02f))
+* **serve:** serve HTTP with tokio and hyper ([#1366](https://github.com/gufo-org/gufo/issues/1366)) ([282be27](https://github.com/gufo-org/gufo/commit/282be272acecd2089ef6372c1757bc2f4b19c96c))
+
+
+### Build System
+
+* **core:** encode PNG images in Rust and drop libpng ([#1390](https://github.com/gufo-org/gufo/issues/1390)) ([be751ce](https://github.com/gufo-org/gufo/commit/be751ce75f0fc64ca4d450a1cfcba74ac865f6ed))
+
+## [0.36.0](https://github.com/gufo-org/gufo/compare/v0.35.0...v0.36.0) (2026-11-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** decode JPEG images in Rust ([#1312](https://github.com/gufo-org/gufo/issues/1312))
+
+### Features
+
+* **asr:** accept FLAC, MP3 and Ogg uploads ([#1259](https://github.com/gufo-org/gufo/issues/1259)) ([10c578a](https://github.com/gufo-org/gufo/commit/10c578aa32a74c4d59f1ca50ccd2de6bc485b729))
+* **ext:** directory models and grammar hooks for out-of-tree text providers ([#1303](https://github.com/gufo-org/gufo/issues/1303)) ([ec6d3d0](https://github.com/gufo-org/gufo/commit/ec6d3d0724381585307d98ac760d75d2f8f325b8))
+* **ext:** let speech providers declare their hardware queue cap ([#1268](https://github.com/gufo-org/gufo/issues/1268)) ([e210aaa](https://github.com/gufo-org/gufo/commit/e210aaa54e108fcb412bdcd1c7ae5fd7599f0a43))
+* **loom:** build the Loom extension into Gufo ([#1315](https://github.com/gufo-org/gufo/issues/1315)) ([6a205ee](https://github.com/gufo-org/gufo/commit/6a205eec28eb78baf408caeff49aefe06ef6004e))
+* **mem:** declare session state and let the core allocate it ([#1333](https://github.com/gufo-org/gufo/issues/1333)) ([7314f1d](https://github.com/gufo-org/gufo/commit/7314f1d2dad16aa2f2f1c489e861bed8a8d6e4b0))
+* **nix:** add timer-only model sync and registry model discovery ([#1287](https://github.com/gufo-org/gufo/issues/1287)) ([6753dda](https://github.com/gufo-org/gufo/commit/6753dda1c9cdae0af8fae24946e0639e3548dd32))
+* **serve:** report the load stage as progress in the loading reply ([#957](https://github.com/gufo-org/gufo/issues/957)) ([#1298](https://github.com/gufo-org/gufo/issues/1298)) ([b510014](https://github.com/gufo-org/gufo/commit/b51001436af83bc00131a2732944578c4b5cbe7b))
+* **server:** give RAM-cache memory back to the host under memory pressure ([#1275](https://github.com/gufo-org/gufo/issues/1275)) ([e4a6856](https://github.com/gufo-org/gufo/commit/e4a6856f1fbe1d0db0e7c0702aaaa0bd8f5e3a88))
+* **server:** share session state when more sessions are configured than fit ([#1258](https://github.com/gufo-org/gufo/issues/1258)) ([f634686](https://github.com/gufo-org/gufo/commit/f63468643a5c841ac032c1b90e72dd267625b405))
+* **tools:** add raw HTTP interface benchmark ([#1331](https://github.com/gufo-org/gufo/issues/1331)) ([177a915](https://github.com/gufo-org/gufo/commit/177a915dee88e50c87ce7642e7b31e4a935d9b9f))
+
+
+### Bug Fixes
+
+* **asr:** return 400 invalid_audio_input for undecodable WAV ([#1256](https://github.com/gufo-org/gufo/issues/1256)) ([d409c26](https://github.com/gufo-org/gufo/commit/d409c2688dcebabba1e41e8d0e9cf7abf808732b))
+* **cache:** keep a conversation's edit history when an unchanged retry copies its prompt ([#1290](https://github.com/gufo-org/gufo/issues/1290)) ([cc40533](https://github.com/gufo-org/gufo/commit/cc40533789ae6170cf9864d6115f906357d2433c))
+* **cache:** keep a new short conversation's checkpoint until it ages out of its grace window ([#1288](https://github.com/gufo-org/gufo/issues/1288)) ([0a473eb](https://github.com/gufo-org/gufo/commit/0a473ebfca668dbf9e41265b8082239a1935d719))
+* **cache:** keep queued turn ends until the persistence queue is full ([#1283](https://github.com/gufo-org/gufo/issues/1283)) ([ba0cb3b](https://github.com/gufo-org/gufo/commit/ba0cb3b6bffcd7215dc708a9ac72204cf6ab6cb8))
+* **cache:** keep the reply when a full ledger refuses end-of-turn bookkeeping ([#1326](https://github.com/gufo-org/gufo/issues/1326)) ([24cd17b](https://github.com/gufo-org/gufo/commit/24cd17b5c632982eff33a97091bd9fa018b487d1))
+* **cache:** keep writing disk-only checkpoints while sessions sit idle or capture together ([#1272](https://github.com/gufo-org/gufo/issues/1272)) ([1b0e492](https://github.com/gufo-org/gufo/commit/1b0e492611ae29543c4401647f5d521b6fb129fc))
+* **cache:** persist one grid checkpoint so another question about a long document restores it from disk ([#1269](https://github.com/gufo-org/gufo/issues/1269)) ([ab68f0d](https://github.com/gufo-org/gufo/commit/ab68f0de63e948f85ba93a0ff6791d813e69991e))
+* **cache:** reserve large private-state backing runs in linear time ([#1319](https://github.com/gufo-org/gufo/issues/1319)) ([93a1d23](https://github.com/gufo-org/gufo/commit/93a1d230de5d9bf196d7b9be54c488a6a7dc86cc))
+* **cache:** store and charge each disk manifest once ([#1327](https://github.com/gufo-org/gufo/issues/1327)) ([e7e3841](https://github.com/gufo-org/gufo/commit/e7e3841151bde82bcc89c91dd549ba7b80a4f7ed))
+* **core:** name the descriptor budget when a GGUF header exceeds it ([#1266](https://github.com/gufo-org/gufo/issues/1266)) ([f055766](https://github.com/gufo-org/gufo/commit/f055766f6d97e871f4ed4cbe685fcbf0ab57bda1))
+* **core:** read a writer's split.count = 0 as a single file ([#1313](https://github.com/gufo-org/gufo/issues/1313)) ([d479cc1](https://github.com/gufo-org/gufo/commit/d479cc14fd0517a115cb02401a06a9cf555b4188))
+* **diagnose:** report gfx1151 compute units from KFD, not HIP's WGP count ([#1267](https://github.com/gufo-org/gufo/issues/1267)) ([afaca7d](https://github.com/gufo-org/gufo/commit/afaca7d2f547ce4006c8093d051f7085b67503b5))
+* **embedding-gemma2:** embed short NPU inputs the same alone and in a batch ([#1282](https://github.com/gufo-org/gufo/issues/1282)) ([cee5076](https://github.com/gufo-org/gufo/commit/cee507679c6e6743e2b1de5d48c2c5c497b5d924))
+* **ext:** preserve available memory when meminfo byte counts overflow ([#1335](https://github.com/gufo-org/gufo/issues/1335)) ([bcb05bc](https://github.com/gufo-org/gufo/commit/bcb05bc5ba2017af8adfb70bb1b888f8dd797bc4))
+* **mem:** avoid overflow when checking state segment strides ([#1341](https://github.com/gufo-org/gufo/issues/1341)) ([a4d3970](https://github.com/gufo-org/gufo/commit/a4d3970d5de0b7c8457e720e0297bd9c6834805b))
+* **mem:** finish eager HIP clears before publishing state regions ([#1311](https://github.com/gufo-org/gufo/issues/1311)) ([9cde650](https://github.com/gufo-org/gufo/commit/9cde650fa7e514b45ebcd756f9d02f3fdd2b06c4))
+* **nix:** declare Qwen3-TTS and MiniMax H3 model installs ([#1300](https://github.com/gufo-org/gufo/issues/1300)) ([9a6e01a](https://github.com/gufo-org/gufo/commit/9a6e01ad7088e80adbbc0e61b5cb62c5a0d71756))
+* **qwen-image:** accept every recommended Qwen-Image-2.1 size ([#1330](https://github.com/gufo-org/gufo/issues/1330)) ([dff44d2](https://github.com/gufo-org/gufo/commit/dff44d2b8aa8e70886fe4340692d22b723d6a1e6))
+* **qwen38-flash-next:** release wide prefill scratch when the server goes idle ([#1274](https://github.com/gufo-org/gufo/issues/1274)) ([425e351](https://github.com/gufo-org/gufo/commit/425e3513cfe62d99646f0222c471b24506223505))
+* **serve:** bound the gap before a required tagged call and count reasoning in emitted text ([#1302](https://github.com/gufo-org/gufo/issues/1302)) ([5afa525](https://github.com/gufo-org/gufo/commit/5afa525909c688f63fc1d808c4fbe62d08c1a692))
+* **serve:** execute a capped reply's final token when its state is retained ([#1248](https://github.com/gufo-org/gufo/issues/1248)) ([2e13e68](https://github.com/gufo-org/gufo/commit/2e13e68c602b819c0ce7a13794a364d85c8e108f))
+* **serve:** keep the host reserve inside free CMA pages instead of subtracting both ([#1273](https://github.com/gufo-org/gufo/issues/1273)) ([390639b](https://github.com/gufo-org/gufo/commit/390639b3ec32122b9b90caa58826d1604c62f1d6))
+* **serve:** omit Content-Length from 204 responses ([#1336](https://github.com/gufo-org/gufo/issues/1336)) ([4a74354](https://github.com/gufo-org/gufo/commit/4a743543795ed75450ba7fd836aefc15f43150d1))
+* **windows:** pass -O3 to HIP device code through clang-cl ([#1246](https://github.com/gufo-org/gufo/issues/1246)) ([d6fc549](https://github.com/gufo-org/gufo/commit/d6fc5495ac71f499286f3058ce4263c7e3d36527))
+
+
+### Performance
+
+* **cache:** commit backing for a disk restore's capture before the restore ([#1285](https://github.com/gufo-org/gufo/issues/1285)) ([11a51d2](https://github.com/gufo-org/gufo/commit/11a51d2f124477cf6082c732b9b13660b412f1a5))
+* **cache:** keep session pages for checkpoints and restore them by mapping ([#1308](https://github.com/gufo-org/gufo/issues/1308)) ([c3018d6](https://github.com/gufo-org/gufo/commit/c3018d642eeb8986fa450bcf0ba0b3337417fd39))
+* **cache:** learn a shared branch point after 192 common tokens ([#1270](https://github.com/gufo-org/gufo/issues/1270)) ([fdbc654](https://github.com/gufo-org/gufo/commit/fdbc654eb03ceb0d02477166877c51e80ff72a99))
+* **cache:** read disk checkpoints in parallel and ahead of admission ([#1271](https://github.com/gufo-org/gufo/issues/1271)) ([f5c0b20](https://github.com/gufo-org/gufo/commit/f5c0b20b144638cfa9bd7d5b158cdbfe4456925a))
+* **core:** map session state on demand and lend it to the RAM cache ([#1251](https://github.com/gufo-org/gufo/issues/1251)) ([842295e](https://github.com/gufo-org/gufo/commit/842295e45ba31a7462a1bc0fc0c9fb83fb93b044))
+* **ds4:** apply IQ2/IQ3 signs with SWAR __vcmpne4 and __vsub4 ([#1295](https://github.com/gufo-org/gufo/issues/1295)) ([8327275](https://github.com/gufo-org/gufo/commit/8327275cc4d43bb5bb5473e04dac59ed6e789999))
+* **ds4:** keep DeepSeek V4 Flash compressed KV in shared demand-mapped state ([#1264](https://github.com/gufo-org/gufo/issues/1264)) ([eb9dea3](https://github.com/gufo-org/gufo/commit/eb9dea37e1d9da71a61b68da50514c002f021b3c))
+* **qwen38-flash-next:** add wave32 MoE, packed-K16 Q8 WMMA, batch HIP graphs, and cached GPU grammar bitmasks ([#1321](https://github.com/gufo-org/gufo/issues/1321)) ([0ec80e5](https://github.com/gufo-org/gufo/commit/0ec80e5a7e38ca11408d0c5784ed1359bde9b0bf))
+* **qwen38-flash-next:** run lone prompts in 14K-row passes on transient scratch ([#1265](https://github.com/gufo-org/gufo/issues/1265)) ([2e50748](https://github.com/gufo-org/gufo/commit/2e50748fdace17f4a0fd5a23c014f91abbf490d7))
+* **serve:** keep decoders stepping through a restore's capture backing and deep short prefill passes ([#1299](https://github.com/gufo-org/gufo/issues/1299)) ([46500f8](https://github.com/gufo-org/gufo/commit/46500f82614b75f59c1514b7ed49ac9399a71a4e))
+* **serve:** reduce HTTP and SSE client-visible latency ([#1332](https://github.com/gufo-org/gufo/issues/1332)) ([48d28b0](https://github.com/gufo-org/gufo/commit/48d28b0834d7c343ea622fe3f2ea1c0507d45446))
+* **serve:** restore checkpoints beside running decoders on the GPU's copy engine ([#1291](https://github.com/gufo-org/gufo/issues/1291)) ([49e5ae8](https://github.com/gufo-org/gufo/commit/49e5ae81613fe6d259632197ee7c9f8313a1354e))
+
+
+### Documentation
+
+* explain core vs extension, add contributing, conduct and security policies ([#1344](https://github.com/gufo-org/gufo/issues/1344)) ([f7e35dd](https://github.com/gufo-org/gufo/commit/f7e35ddeb215dddee9c1cd6a76d8014a8dad546b))
+
+
+### Code Refactoring
+
+* **cache:** encode disk manifests and compute CRC-64 in Rust ([#1305](https://github.com/gufo-org/gufo/issues/1305)) ([029a156](https://github.com/gufo-org/gufo/commit/029a156976867ba25021fd934636cfafe29149f6))
+* **core:** compile JSON Schema patterns and lexemes in Rust ([#1304](https://github.com/gufo-org/gufo/issues/1304)) ([8a4068f](https://github.com/gufo-org/gufo/commit/8a4068f951af054d7324a0b75b03aaa7b5d6c88e))
+* **core:** parse GGUF headers in Rust ([#1261](https://github.com/gufo-org/gufo/issues/1261)) ([1b4bc1c](https://github.com/gufo-org/gufo/commit/1b4bc1c2348bed62e9a4c9daee7ffa6b9e25f59c))
+* **core:** parse JSON in Rust ([#1294](https://github.com/gufo-org/gufo/issues/1294)) ([75575e5](https://github.com/gufo-org/gufo/commit/75575e5f7e8f455cf6f9af4181b8b32d0d98a617))
+
+
+### Build System
+
+* **core:** decode JPEG images in Rust ([#1312](https://github.com/gufo-org/gufo/issues/1312)) ([99b91dc](https://github.com/gufo-org/gufo/commit/99b91dc2765595a587b32a7c799566d61d8f9cbd))
+
+## [0.35.0](https://github.com/gufo-org/gufo/compare/v0.34.0...v0.35.0) (2026-11-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **serve:** parse multipart/form-data bodies per RFC 7578 ([#1176](https://github.com/gufo-org/gufo/issues/1176))
+
+### Features
+
+* **ext:** trim the reasoning separator after a block the prompt closed ([#1210](https://github.com/gufo-org/gufo/issues/1210)) ([d69ceda](https://github.com/gufo-org/gufo/commit/d69ceda987d5d71e85f5878af1e987d98549dd19))
+* **model:** download extension-provided model weights with gufo model ([#1203](https://github.com/gufo-org/gufo/issues/1203)) ([dec06b8](https://github.com/gufo-org/gufo/commit/dec06b8319c13ae6444fdce9be9853edfcf316b1))
+* **npu:** run EmbeddingGemma 2, Qwen3-ASR and Qwen3-TTS on the XDNA NPU (--npu) ([#1216](https://github.com/gufo-org/gufo/issues/1216)) ([a27bbf9](https://github.com/gufo-org/gufo/commit/a27bbf9820d125ef1532fd7154f33415e677064f))
+* **npu:** run XDNA NPU programs through XRT from core and extensions ([#1186](https://github.com/gufo-org/gufo/issues/1186)) ([e671f85](https://github.com/gufo-org/gufo/commit/e671f85e90f6e44b902375007aa9f5375e559b1f))
+* **qwen-image:** true CFG, image to image, and multi-reference CFG edits that fit into GPU memory ([#1212](https://github.com/gufo-org/gufo/issues/1212)) ([cae8759](https://github.com/gufo-org/gufo/commit/cae8759ac3c8290c061500f5d2c9f043febf83ce))
+* **sched:** require a text scheduling profile and remove the legacy prefill budget ([#1175](https://github.com/gufo-org/gufo/issues/1175)) ([0d238d4](https://github.com/gufo-org/gufo/commit/0d238d4f5fee49720d6be45c2c27795100922d5c))
+* **serve:** add the A1111 (sdapi) image API ([#1214](https://github.com/gufo-org/gufo/issues/1214)) ([58ec079](https://github.com/gufo-org/gufo/commit/58ec0797abe2cde931e61e8283ed5d6fda4cc490))
+
+
+### Bug Fixes
+
+* **cache:** count recovered manifest storage once during startup ([#1194](https://github.com/gufo-org/gufo/issues/1194)) ([07e1191](https://github.com/gufo-org/gufo/commit/07e1191f36885c144b34566aac8eaa9777d8fa78))
+* **cache:** retain generated frontiers and coordinate RAM and disk retention ([#1183](https://github.com/gufo-org/gufo/issues/1183)) ([48aeeee](https://github.com/gufo-org/gufo/commit/48aeeee992a754f06ccf6ffe93995e5de446c184))
+* **cmake:** discover only XRT coreutil ([#1227](https://github.com/gufo-org/gufo/issues/1227)) ([91d3993](https://github.com/gufo-org/gufo/commit/91d3993a5a94c5a677b0e8cc723d716e9f0b7ccc))
+* **core:** keep GPU-visible host buffers out of compaction ([#1249](https://github.com/gufo-org/gufo/issues/1249)) ([6ecfa50](https://github.com/gufo-org/gufo/commit/6ecfa504312c1b7ee428a6abaf685f43c3984e88))
+* **hip:** match Clang 23 value-style WMMA builtin signatures on gfx1151 ([#945](https://github.com/gufo-org/gufo/issues/945)) ([fc26f52](https://github.com/gufo-org/gufo/commit/fc26f52c9b5d2047f917897a880d9e087f1078e5))
+* **npu:** load XRT from a module on first NPU use on Linux ([#1229](https://github.com/gufo-org/gufo/issues/1229)) ([11e1cf3](https://github.com/gufo-org/gufo/commit/11e1cf38e6ae06dd93dd01e41338df29128d9a69))
+* **qwen38-flash-next:** keep compacted MTP inject rows out of the norm buffer ([#1230](https://github.com/gufo-org/gufo/issues/1230)) ([800ce32](https://github.com/gufo-org/gufo/commit/800ce3280201e94104cfff9d310837ab6a6f3d95))
+* **qwen:** add missing 0 return in benchmark lambdas ([#1222](https://github.com/gufo-org/gufo/issues/1222)) ([466d1bc](https://github.com/gufo-org/gufo/commit/466d1bc9cf54d2446f308d440d3a94447afbe014))
+* **qwen:** define the SSM post-norm kernel in the shared kernels library ([#1190](https://github.com/gufo-org/gufo/issues/1190)) ([e74e16b](https://github.com/gufo-org/gufo/commit/e74e16b5d99efee52b9a08fc9574883ac1456846))
+* **serve:** bind the listener exclusively on Windows so a second server fails at bind() ([#1191](https://github.com/gufo-org/gufo/issues/1191)) ([4f2ecf1](https://github.com/gufo-org/gufo/commit/4f2ecf12861347a6ec4b7e9451ba26f28242d9ec))
+* **serve:** do not split prefill passes for runners without prefix reuse ([#1184](https://github.com/gufo-org/gufo/issues/1184)) ([bc35aa8](https://github.com/gufo-org/gufo/commit/bc35aa81fe851ced7d6ec96cc5c906d7bf1b3775))
+* **serve:** let --max-pending 0 reject when every session is busy ([#1207](https://github.com/gufo-org/gufo/issues/1207)) ([6858788](https://github.com/gufo-org/gufo/commit/6858788b7cbd20519b5bb7ab16706f244f3fabbd))
+* **serve:** parse multipart/form-data bodies per RFC 7578 ([#1176](https://github.com/gufo-org/gufo/issues/1176)) ([5ace393](https://github.com/gufo-org/gufo/commit/5ace393c42025cfe2e6f26642705d425aa2360be))
+* **serve:** resume captured prefills before repeating peer work ([#1181](https://github.com/gufo-org/gufo/issues/1181)) ([77621b2](https://github.com/gufo-org/gufo/commit/77621b27db0e4518adeaed012873ffb6d46cc953))
+* **windows:** pass GCC-style math and vectorizer flags through clang-cl ([#1215](https://github.com/gufo-org/gufo/issues/1215)) ([192f9ac](https://github.com/gufo-org/gufo/commit/192f9ac51a6d9db6bde571fd598597c9e75bd055))
+* **windows:** use the NPU driver's XRT and Xilinx's XRT Windows SDK ([#1204](https://github.com/gufo-org/gufo/issues/1204)) ([eabda7a](https://github.com/gufo-org/gufo/commit/eabda7acffe94a9c07b9285a61e25a700f9ee997))
+
+
+### Performance
+
+* **cache:** reuse dependency metadata during disk recovery ([#1196](https://github.com/gufo-org/gufo/issues/1196)) ([e8f2fe0](https://github.com/gufo-org/gufo/commit/e8f2fe0e066faa658972b835ee53eaf8bcd23585))
+* **cache:** share native transfer streams in Flash-Next ([#1195](https://github.com/gufo-org/gufo/issues/1195)) ([7674e71](https://github.com/gufo-org/gufo/commit/7674e71afbd3f23616d6890adf09a85a0a88ce62))
+* **cache:** sync new disk checkpoint payloads concurrently ([#1205](https://github.com/gufo-org/gufo/issues/1205)) ([70bd0fd](https://github.com/gufo-org/gufo/commit/70bd0fdaf313de517c641d6698e38fc32ef0651c))
+* **npu:** cut host overhead of EmbeddingGemma 2 on the NPU ([#1225](https://github.com/gufo-org/gufo/issues/1225)) ([e8e60cb](https://github.com/gufo-org/gufo/commit/e8e60cbf53edda24bb4050d0ae18a1652f14dd7c))
+* **npu:** run each Q8Gemm matrix as one job and tile host attention ([#1237](https://github.com/gufo-org/gufo/issues/1237)) ([9a198f4](https://github.com/gufo-org/gufo/commit/9a198f46ca5391d0bad1e047f9adbb9c1e10f97a))
+* **qwen27b:** capture prompt checkpoints inside the prefill step ([#1224](https://github.com/gufo-org/gufo/issues/1224)) ([a59df29](https://github.com/gufo-org/gufo/commit/a59df2913dd0b1c7765bef41ea251d84917077ca))
+* **qwen27b:** share KV tiles across verification rows in split-K attention ([#1185](https://github.com/gufo-org/gufo/issues/1185)) ([e39a314](https://github.com/gufo-org/gufo/commit/e39a314e6fd60ee3d0ae849295a23cdddcb64e59))
+* **qwen38-flash-next:** draft MTP proposals with a Q4_K copy of the head prefix ([#1209](https://github.com/gufo-org/gufo/issues/1209)) ([a33323f](https://github.com/gufo-org/gufo/commit/a33323f2581cb5db0f0922f108a20b070a4aa034))
+* **qwen:** fuse the vision encoder attention into one WMMA kernel ([#1236](https://github.com/gufo-org/gufo/issues/1236)) ([6bd1051](https://github.com/gufo-org/gufo/commit/6bd1051f7850286a64acdc1fd64569fe4f3952a0))
+
+
+### Documentation
+
+* add a recipe for running third-party extensions ([#1163](https://github.com/gufo-org/gufo/issues/1163)) ([7b277d6](https://github.com/gufo-org/gufo/commit/7b277d6a0d0462c55749fdf6b4c0d36bd02f0613))
+* **install:** keep the NPU out of runtime suspend ([#1226](https://github.com/gufo-org/gufo/issues/1226)) ([8541cd4](https://github.com/gufo-org/gufo/commit/8541cd43a5b2cec7d5d7c0b8ccc4e98ac072ddda))
+
+
+### Code Refactoring
+
+* **rust:** share ABI guards and run unit tests in CI ([#1182](https://github.com/gufo-org/gufo/issues/1182)) ([580d053](https://github.com/gufo-org/gufo/commit/580d053b92569755efda88f926aa119c15856825))
+
+## [0.34.0](https://github.com/gufo-org/gufo/compare/v0.33.0...v0.34.0) (2026-11-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **audio:** decode EmbeddingGemma 2 audio in Rust and drop libsndfile and soxr ([#1118](https://github.com/gufo-org/gufo/issues/1118))
+
+### Features
+
+* **cli:** deprecate --draft-tokens, --min-draft-tokens and --draft-policy ([#1124](https://github.com/gufo-org/gufo/issues/1124)) ([f4bc1ad](https://github.com/gufo-org/gufo/commit/f4bc1adbba91a09788d71523c3212b4fdcb01c16))
+* **extensions:** record the source revision of external extensions ([#1162](https://github.com/gufo-org/gufo/issues/1162)) ([5253acc](https://github.com/gufo-org/gufo/commit/5253acc43ddcd4c0bfe17843d6cb7841e7e10c6d))
+* **h3:** add FL2VA first- and last-frame keyframe conditioning ([#998](https://github.com/gufo-org/gufo/issues/998)) ([92b3f1b](https://github.com/gufo-org/gufo/commit/92b3f1b9ddbaf3f247f6ceb8711198073b64d244))
+
+
+### Bug Fixes
+
+* **cache:** remove disk-only metadata admission limits ([#934](https://github.com/gufo-org/gufo/issues/934)) ([12e8b99](https://github.com/gufo-org/gufo/commit/12e8b99f1e01f336a00b1aef5db55ba4a1da18de))
+* **cache:** size disk publication validation by the candidate, not the whole tier ([#1121](https://github.com/gufo-org/gufo/issues/1121)) ([b97f3b5](https://github.com/gufo-org/gufo/commit/b97f3b5cf5f507cbfa86a061b9dd380104e84547))
+* **ext:** install extension sources that contain file symlinks ([#1151](https://github.com/gufo-org/gufo/issues/1151)) ([7c9328d](https://github.com/gufo-org/gufo/commit/7c9328dca8aa283154bafd547abd5c4be787f54e))
+* **qwen38-flash-next:** recover stale MTP backoff after batch observations ([#912](https://github.com/gufo-org/gufo/issues/912)) ([49b5df1](https://github.com/gufo-org/gufo/commit/49b5df18923ad0445b9ff69b3cd9bda213715ff3))
+* **serve:** continue the live frontier after a re-tokenized answer ([#1154](https://github.com/gufo-org/gufo/issues/1154)) ([#1158](https://github.com/gufo-org/gufo/issues/1158)) ([850b527](https://github.com/gufo-org/gufo/commit/850b5271258f050847b928d68ab4bbb7c8d83c96))
+* **serve:** deprecate the unused shared-byte cache metric ([#1129](https://github.com/gufo-org/gufo/issues/1129)) ([b62b167](https://github.com/gufo-org/gufo/commit/b62b1674ca7f8134a5c1f6487d3dd7690565296c))
+* **serve:** do not charge prompt state for preallocated session runners ([#1164](https://github.com/gufo-org/gufo/issues/1164)) ([be3a81a](https://github.com/gufo-org/gufo/commit/be3a81af6283b28641652d231c0e551db8343a97))
+* **serve:** refuse prompts that exceed the host prompt-state budget ([#1083](https://github.com/gufo-org/gufo/issues/1083)) ([017e924](https://github.com/gufo-org/gufo/commit/017e92490899d4b5b28ded6eaeb2a25f4f597fee))
+* **serve:** return tool-call numbers as the model wrote them ([#1146](https://github.com/gufo-org/gufo/issues/1146)) ([4e95aec](https://github.com/gufo-org/gufo/commit/4e95aecbaec2c61bd2c06900d35c6a51ee4b9f24))
+* **tools:** cap JSON numbers at llama.cpp's 16 digits ([#1168](https://github.com/gufo-org/gufo/issues/1168)) ([5319381](https://github.com/gufo-org/gufo/commit/53193819c5fa7e8d01771a3a9e65e0a5f2520a4f))
+* **tools:** match llama.cpp nested object defaults ([#1128](https://github.com/gufo-org/gufo/issues/1128)) ([bd6b0fd](https://github.com/gufo-org/gufo/commit/bd6b0fdd083568d5eb485a2f3ba37a118a0a15c4))
+
+
+### Performance
+
+* **core:** reduce CPU overhead in sampling and n-gram lookups ([#1127](https://github.com/gufo-org/gufo/issues/1127)) ([ca6955c](https://github.com/gufo-org/gufo/commit/ca6955c4c87bd7b2fe67ad3d878424812c0ef807))
+* **qwen38:** reuse Q8 activations from batched HC mixing ([#958](https://github.com/gufo-org/gufo/issues/958)) ([5f12c75](https://github.com/gufo-org/gufo/commit/5f12c75390437253366229bfe269a3999b366d0b))
+* **qwen:** fuse the batched target FFN HC pair ([#969](https://github.com/gufo-org/gufo/issues/969)) ([f01a457](https://github.com/gufo-org/gufo/commit/f01a457022a3abd180f5eb1bc4315f918b1bdc24))
+* **qwen:** Windows table for the Qwen3.8-27B verification GEMM shapes ([#1122](https://github.com/gufo-org/gufo/issues/1122)) ([b1899cf](https://github.com/gufo-org/gufo/commit/b1899cfac066358fcbce2e09030ebd7bc6e9a96d))
+
+
+### Documentation
+
+* log the first HRX runtime experiments ([#1145](https://github.com/gufo-org/gufo/issues/1145)) ([2e8098f](https://github.com/gufo-org/gufo/commit/2e8098f0d65049e6b0f9a7255241bf363f9b266b))
+* **qwen27b:** pin the Unsloth Dynamic 3.1 Q4_K_XL revision ([#1167](https://github.com/gufo-org/gufo/issues/1167)) ([dbfe834](https://github.com/gufo-org/gufo/commit/dbfe834daf92ddf002c9a6872f63bc8a371dce03))
+
+
+### Code Refactoring
+
+* **audio:** decode EmbeddingGemma 2 audio in Rust and drop libsndfile and soxr ([#1118](https://github.com/gufo-org/gufo/issues/1118)) ([77b6ccf](https://github.com/gufo-org/gufo/commit/77b6ccf6ebf9a5841b44bc4ba1ee914906a85e9d))
+* **serve:** parse WebSocket frames and base64 in Rust ([#1149](https://github.com/gufo-org/gufo/issues/1149)) ([b50ef15](https://github.com/gufo-org/gufo/commit/b50ef15966d5ac73fbe63914f583daf80da73f09))
+
+## [0.33.0](https://github.com/gufo-org/gufo/compare/v0.32.0...v0.33.0) (2026-11-09)
+
+
+### Features
+
+* **ext:** add image provider startup options and request capability validation ([#1050](https://github.com/gufo-org/gufo/issues/1050)) ([00d7ccb](https://github.com/gufo-org/gufo/commit/00d7ccb0939f415df151418cc03f7667e9ee5c7e))
+* **ext:** let component caches set their transfer stream count ([#1108](https://github.com/gufo-org/gufo/issues/1108)) ([2fd9e46](https://github.com/gufo-org/gufo/commit/2fd9e460973399befa7da01eeba9ce3db7ededbf))
+
+
+### Bug Fixes
+
+* **cache:** keep snapshot copies inside one host registration ([#1117](https://github.com/gufo-org/gufo/issues/1117)) ([3016d65](https://github.com/gufo-org/gufo/commit/3016d6520585027916f844292aa1d019f9a04cc2))
+* **cache:** let optional copies displace conversations unused for one record turnover ([#1104](https://github.com/gufo-org/gufo/issues/1104)) ([fe2694b](https://github.com/gufo-org/gufo/commit/fe2694bce83008910fe135d6f800846b5d5673cb))
+* **ds4:** keep DSpark greedy output equal to plain decoding ([#1105](https://github.com/gufo-org/gufo/issues/1105)) ([8c332a0](https://github.com/gufo-org/gufo/commit/8c332a023d522f9c8ad9ad75717d66259deabdd7))
+* **functional:** let the text suites run models without a Qwen or DeepSeek preset ([#1103](https://github.com/gufo-org/gufo/issues/1103)) ([718a388](https://github.com/gufo-org/gufo/commit/718a388d031364e5707f11fc21890b6b4f54c24a))
+* **qwen38-flash-next:** measure the decode shared-expert overlap before using it ([#1107](https://github.com/gufo-org/gufo/issues/1107)) ([#1112](https://github.com/gufo-org/gufo/issues/1112)) ([365cc5a](https://github.com/gufo-org/gufo/commit/365cc5a5f8f16f8c83d585d7d794a5b2983be900))
+* **serve:** read the DXGI budget for state capacity on Windows iGPUs ([#910](https://github.com/gufo-org/gufo/issues/910)) ([3a89a05](https://github.com/gufo-org/gufo/commit/3a89a056ba660aee54413443aa8e78b80b5992c6))
+
+
+### Performance
+
+* **ds4:** faster DeepSeek V4 Flash decode from two HC kernel changes ([#1106](https://github.com/gufo-org/gufo/issues/1106)) ([5f9612c](https://github.com/gufo-org/gufo/commit/5f9612c3b19ab6676b842095bc88bb9b32da5cf0))
+
+
+### Documentation
+
+* rewrite the README as a short front page ([#1115](https://github.com/gufo-org/gufo/issues/1115)) ([2dac5ee](https://github.com/gufo-org/gufo/commit/2dac5eeb470f5939243375674efab2ae70ec4b85))
+
+
+### Code Refactoring
+
+* **audio:** decode WAV with one Rust decoder for serve, Qwen3-ASR and Qwen3-TTS ([#1110](https://github.com/gufo-org/gufo/issues/1110)) ([768a482](https://github.com/gufo-org/gufo/commit/768a482f780bc17c08a740855d35de2de5846e09))
+
+## [0.32.0](https://github.com/gufo-org/gufo/compare/v0.31.0...v0.32.0) (2026-11-08)
+
+
+### Features
+
+* **ds4:** split prompt passes by layers so other sessions keep decoding ([#1080](https://github.com/gufo-org/gufo/issues/1080)) ([cf68c63](https://github.com/gufo-org/gufo/commit/cf68c63f1e9e370dd6f799dc468ff5bd2b4c2516))
+* **ext:** add optional text hidden-state encoding to text runners ([#1073](https://github.com/gufo-org/gufo/issues/1073)) ([aac3f84](https://github.com/gufo-org/gufo/commit/aac3f843f9348dcf474e8bc4c126dbcb3a0e9d75))
+* **ext:** deliver declared provider options to text runners and commands ([#1046](https://github.com/gufo-org/gufo/issues/1046)) ([832ecdb](https://github.com/gufo-org/gufo/commit/832ecdbbd3d6f4886f25ae19cc2a8b157f5dece9))
+* **ext:** experiment with extensions built as loadable modules ([#1077](https://github.com/gufo-org/gufo/issues/1077)) ([0fb50ce](https://github.com/gufo-org/gufo/commit/0fb50ce436044a9687c78635e7afbc2bb65fc6f4))
+* **ext:** let text providers declare their speculation defaults ([#1047](https://github.com/gufo-org/gufo/issues/1047)) ([4938016](https://github.com/gufo-org/gufo/commit/49380168782f37d3967c3687ea07d7c78d86b3b9))
+* **ext:** let text runners see the whole prompt end during prefill ([#1069](https://github.com/gufo-org/gufo/issues/1069)) ([fb619ba](https://github.com/gufo-org/gufo/commit/fb619ba141ae4fcf70c43e27de43662622c94ddf))
+* **ext:** let text runners split prompt passes by layers so other sessions keep decoding ([#1039](https://github.com/gufo-org/gufo/issues/1039)) ([1e74ffa](https://github.com/gufo-org/gufo/commit/1e74ffa49188eee250e5ebd1a11b08975c0f1318))
+* **ext:** open GGUF tensors core cannot size for providers that accept them ([#966](https://github.com/gufo-org/gufo/issues/966)) ([e120193](https://github.com/gufo-org/gufo/commit/e1201933cac8e243a92777515c340fcdffb3490a))
+* **qwen27b:** split prompt passes by layers so other sessions keep decoding ([#1079](https://github.com/gufo-org/gufo/issues/1079)) ([90b9745](https://github.com/gufo-org/gufo/commit/90b9745fd6692b53eb3359458fc933cdb2037615))
+* **qwen38-flash-next:** split prompt passes by layers so other sessions keep decoding ([#1042](https://github.com/gufo-org/gufo/issues/1042)) ([3888e22](https://github.com/gufo-org/gufo/commit/3888e22eff4f63851c46c51107a82ca892f494a9))
+* **serve:** add llama-server's /tokenize ([#1082](https://github.com/gufo-org/gufo/issues/1082)) ([6d79381](https://github.com/gufo-org/gufo/commit/6d79381486b6213c726cd9f57ecedde75645b649))
+* **server:** deprecate --prefill-chunk now that prompts beside decoders are split by layers ([#1095](https://github.com/gufo-org/gufo/issues/1095)) ([12f8d8a](https://github.com/gufo-org/gufo/commit/12f8d8ab9a944b2df3efe388b44246ec37923c53))
+
+
+### Bug Fixes
+
+* **bench:** let model-bench measure models without a speculative mode ([#1099](https://github.com/gufo-org/gufo/issues/1099)) ([17d6fa2](https://github.com/gufo-org/gufo/commit/17d6fa256158096b3452d31fd157b2e78134ff32))
+* **ds4:** build the Q8 to F16 weight cache in one pass so output never depends on free memory ([#1045](https://github.com/gufo-org/gufo/issues/1045)) ([211dba4](https://github.com/gufo-org/gufo/commit/211dba49fa736466d55feb66870aeeff05bef38a))
+* **ds4:** compare GGUF float metadata with a relative tolerance ([#1065](https://github.com/gufo-org/gufo/issues/1065)) ([800eb68](https://github.com/gufo-org/gufo/commit/800eb68d1245098553619df4ccc1ace3d71495d8))
+* **json:** accept annotation keywords such as $schema in strict schemas ([#1059](https://github.com/gufo-org/gufo/issues/1059)) ([de29d6a](https://github.com/gufo-org/gufo/commit/de29d6a7b2f95ecb2fb756d8f8ad632e5569061a))
+* **json:** accept general type unions in strict tool schemas ([#1052](https://github.com/gufo-org/gufo/issues/1052)) ([0f251d4](https://github.com/gufo-org/gufo/commit/0f251d4a850328b3e4e76eda4170e5cab730c014))
+* **qwen38_flash_next:** decline checkpoints with unsupported expert formats in the probe ([#1041](https://github.com/gufo-org/gufo/issues/1041)) ([b7cf081](https://github.com/gufo-org/gufo/commit/b7cf081da29d8757de139399989ee6849c24b173))
+* **sampling:** end a reasoning budget when the constraint grammar leaves reasoning ([#1064](https://github.com/gufo-org/gufo/issues/1064)) ([f07fd2f](https://github.com/gufo-org/gufo/commit/f07fd2fefcc72f538beed6bcd7c8f4d88b788f3e))
+* **serve:** keep a tool opener's leading separator out of required structured replies ([#1043](https://github.com/gufo-org/gufo/issues/1043)) ([1175eeb](https://github.com/gufo-org/gufo/commit/1175eebeb8eb069809fd5fe2582d7bcb448adaa2))
+* **serve:** refuse a RAM cache the host cannot hold with the remedies instead of bad_alloc ([#1063](https://github.com/gufo-org/gufo/issues/1063)) ([0d12f7b](https://github.com/gufo-org/gufo/commit/0d12f7b7f2e1518375d5b649026997f030b29cd6))
+
+
+### Performance
+
+* **ds4:** faster DeepSeek V4 Flash decode at long context ([#1062](https://github.com/gufo-org/gufo/issues/1062)) ([0e2cab6](https://github.com/gufo-org/gufo/commit/0e2cab6cc2e86a03082df4381662d66b4317384f))
+* **image:** decode PNG with new Rust png crate ([#913](https://github.com/gufo-org/gufo/issues/913)) ([c229292](https://github.com/gufo-org/gufo/commit/c229292182781568ec10c769ef6315f064a0f21f))
+* **qwen38-flash-next:** overlap the shared expert with routed experts on decode ([#1048](https://github.com/gufo-org/gufo/issues/1048)) ([80786f7](https://github.com/gufo-org/gufo/commit/80786f73d9287abc9a00a68207b387383242ef89))
+
+
+### Documentation
+
+* keep installed extensions in a container volume ([#1094](https://github.com/gufo-org/gufo/issues/1094)) ([53cc9a5](https://github.com/gufo-org/gufo/commit/53cc9a51bbd1a41bceb63ec3b4c5303c99f31877))
+* rework documentation into public and internal pages ([#1090](https://github.com/gufo-org/gufo/issues/1090)) ([cf86cb2](https://github.com/gufo-org/gufo/commit/cf86cb2717ef1275ddbf1506ff3ab7a6df88785c))
+* say where each documentation version is published ([#1093](https://github.com/gufo-org/gufo/issues/1093)) ([8d72025](https://github.com/gufo-org/gufo/commit/8d7202502ba816d14278673f72c0095c194a9987))
+
+
+### Code Refactoring
+
+* **sched:** move the text scheduler's work-unit policy into src/sched ([#1037](https://github.com/gufo-org/gufo/issues/1037)) ([6cc8a42](https://github.com/gufo-org/gufo/commit/6cc8a42ca84438a0566ee498a315f35c6190dc8e))
+
+## [0.31.0](https://github.com/gufo-org/gufo/compare/v0.30.0...v0.31.0) (2026-11-05)
+
+
+### Features
+
+* **cache:** add window-row components for sliding-window attention ([#1010](https://github.com/gufo-org/gufo/issues/1010)) ([555f859](https://github.com/gufo-org/gufo/commit/555f859fc3f6d4dd0c74cb42f4a3f7fbca8bef3a))
+* **ext:** add public link targets for extension executables ([#1032](https://github.com/gufo-org/gufo/issues/1032)) ([55c21af](https://github.com/gufo-org/gufo/commit/55c21af0753a9baff538373078f753b5878ae15f))
+* **ext:** keep indivisible prompt spans whole across prefill stops and checkpoints ([#1011](https://github.com/gufo-org/gufo/issues/1011)) ([d02a1d2](https://github.com/gufo-org/gufo/commit/d02a1d2d5fe36f6e5683b762cda05618283d13f5))
+* **ext:** let text providers declare their reasoning delimiters ([#1008](https://github.com/gufo-org/gufo/issues/1008)) ([2728aa7](https://github.com/gufo-org/gufo/commit/2728aa7e221f01e85792b4f9745834c76651a6f4))
+* **ext:** let text providers register native tool dialects ([#1013](https://github.com/gufo-org/gufo/issues/1013)) ([2c97b72](https://github.com/gufo-org/gufo/commit/2c97b72d8671ddd0c74ae7d517b8cef4ebb78871))
+* **ext:** let text providers supply sampling defaults and restore them in prompt and chat ([#1009](https://github.com/gufo-org/gufo/issues/1009)) ([3115315](https://github.com/gufo-org/gufo/commit/311531543e0470cc666097eabf1940be61378218))
+
+
+### Bug Fixes
+
+* **gguf:** open tensorless split shards that end without data padding ([#1021](https://github.com/gufo-org/gufo/issues/1021)) ([118b7c6](https://github.com/gufo-org/gufo/commit/118b7c63f825bb9dde2e6de2285ed2c9be005019))
+
+
+### Code Refactoring
+
+* **ext:** make the component cache the only continuation contract ([#1026](https://github.com/gufo-org/gufo/issues/1026)) ([65fe68a](https://github.com/gufo-org/gufo/commit/65fe68a9f39650a98a65ba80d6adcc80129992de))
+
+## [0.30.0](https://github.com/gufo-org/gufo/compare/v0.29.0...v0.30.0) (2026-11-04)
+
+
+### Features
+
+* **cache:** migrate DeepSeek V4 Flash to the component cache ([#1003](https://github.com/gufo-org/gufo/issues/1003)) ([b29229e](https://github.com/gufo-org/gufo/commit/b29229e349c8a36ac284c8ff0134b9e0c1cf808f))
+* **cache:** remove the legacy continuation cache ([#1014](https://github.com/gufo-org/gufo/issues/1014)) ([4fc4a22](https://github.com/gufo-org/gufo/commit/4fc4a2236b5421b8feb13269c2acd55b30b5a804))
+* **ext:** add a public link target for the component cache ([#1006](https://github.com/gufo-org/gufo/issues/1006)) ([346db1d](https://github.com/gufo-org/gufo/commit/346db1d075fcb7fd47964b155ab9dda6bd7354a9))
+
+
+### Bug Fixes
+
+* **json:** keep tool argument schemas beside arrays without items ([#1012](https://github.com/gufo-org/gufo/issues/1012)) ([da04ba5](https://github.com/gufo-org/gufo/commit/da04ba521b801398facede6d323a6b2b77c3e9bc))
+* **qwen38-flash-next:** end capacity-limited prefill steps on the selection block ([#1016](https://github.com/gufo-org/gufo/issues/1016)) ([186a507](https://github.com/gufo-org/gufo/commit/186a507da77bcbb3e8f0cfbd49f688f88535e9e2))
+
+
+### Performance
+
+* **qwen38-flash-next:** capture prompt checkpoints inside prefill passes without splitting them ([#963](https://github.com/gufo-org/gufo/issues/963)) ([6667372](https://github.com/gufo-org/gufo/commit/6667372738422619691663e9afefd6e0d4c16c3d))
 
 ## [0.29.0](https://github.com/gufo-org/gufo/compare/v0.28.1...v0.29.0) (2026-11-04)
 

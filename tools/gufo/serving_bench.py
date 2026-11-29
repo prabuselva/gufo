@@ -323,6 +323,16 @@ def benchmark_sampling(temperature: float, endpoint_profile: str) -> dict[str, A
     return config
 
 
+def _completion_sha256(reasoning: list[str], content: list[str]) -> str:
+    """Hash of a completion's text. A model that streamed reasoning (one that
+    thinks even with thinking off) hashes it too, so its exactness checks are
+    not vacuous; text-only completions keep their plain content hash."""
+    text = "".join(content)
+    if reasoning:
+        text = "reasoning:" + "".join(reasoning) + "\ncontent:" + text
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def run_request(
     *,
     base_url: str,
@@ -380,6 +390,7 @@ def run_request(
     timings: dict[str, Any] | None = None
     useful_event_times: list[float] = []
     completion_parts: list[str] = []
+    reasoning_parts: list[str] = []
     saw_done = False
     try:
         with urllib.request.urlopen(
@@ -410,6 +421,9 @@ def run_request(
                     if isinstance(delta, dict):
                         content = delta.get("content")
                         tool_calls = delta.get("tool_calls")
+                        reasoning = delta.get("reasoning_content")
+                        if isinstance(reasoning, str) and reasoning:
+                            reasoning_parts.append(reasoning)
                         if isinstance(content, str) and content:
                             completion_parts.append(content)
                         if content or tool_calls:
@@ -587,9 +601,7 @@ def run_request(
         ),
         case_id=case_id,
         category=category,
-        completion_sha256=hashlib.sha256(
-            "".join(completion_parts).encode("utf-8")
-        ).hexdigest(),
+        completion_sha256=_completion_sha256(reasoning_parts, completion_parts),
         prefill_tokens_per_second=(
             None if prefill_ms is None else _rate(prefill_tokens, prefill_ms)
         ),
@@ -623,6 +635,24 @@ def _round_from_samples(
         ),
         samples=samples,
     )
+
+
+def _run_workers(
+    execute: Callable[[int], RequestObservation],
+    concurrency: int,
+    start_gate: threading.Barrier,
+) -> tuple[RequestObservation, ...]:
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=concurrency
+    ) as executor:
+        try:
+            futures = [executor.submit(execute, index) for index in range(concurrency)]
+            start_gate.wait()
+        except BaseException:
+            # Release any workers already waiting before the executor joins them.
+            start_gate.abort()
+            raise
+        return tuple(future.result() for future in futures)
 
 
 def _run_round(
@@ -662,12 +692,7 @@ def _run_round(
             cache_prompt=cache_prompt,
         )
 
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=concurrency
-    ) as executor:
-        futures = [executor.submit(execute, index) for index in range(concurrency)]
-        start_gate.wait()
-        samples = tuple(future.result() for future in futures)
+    samples = _run_workers(execute, concurrency, start_gate)
     return _round_from_samples(concurrency, repetition, samples)
 
 
@@ -714,12 +739,7 @@ def _run_corpus_round(
             extra_body={"id_slot": index} if pin_slots else None,
         )
 
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=concurrency
-    ) as executor:
-        futures = [executor.submit(execute, index) for index in range(concurrency)]
-        start_gate.wait()
-        samples = tuple(future.result() for future in futures)
+    samples = _run_workers(execute, concurrency, start_gate)
     return _round_from_samples(concurrency, repetition, samples)
 
 
@@ -1370,8 +1390,9 @@ def run_corpus_benchmark(
                 "individual rounds"
             ),
             "completion_sha256": (
-                "SHA-256 of generated text for cross-concurrency exactness "
-                "checks; generated text itself is omitted"
+                "SHA-256 of generated text (and of the reasoning, when the "
+                "model streamed any) for cross-concurrency exactness checks; "
+                "generated text itself is omitted"
             ),
         },
         "results": results,
@@ -1512,12 +1533,15 @@ def print_human(report: dict[str, Any]) -> None:
             for category, summary in categories.items():
                 acceptance = summary["acceptance"]
                 rendered = "-" if acceptance is None else f"{acceptance * 100:.1f}%"
+                drafted_per_output = summary["draftedPerOutputToken"]
+                drafted_rate = (
+                    "-" if drafted_per_output is None else f"{drafted_per_output:.2f}"
+                )
                 print(
                     f"   {category}: {rendered} "
                     f"({summary['acceptedTokens']}/"
                     f"{summary['draftedTokens']}), "
-                    f"draft/output="
-                    f"{summary['draftedPerOutputToken']:.2f}, "
+                    f"draft/output={drafted_rate}, "
                     f"decode p50={_median(summary['decode_tokens_per_second'])}"
                 )
     reference = report.get("reference")

@@ -2,7 +2,7 @@
 #define GUFO_MODELS_DEEPSEEK_V4_FLASH_CONTINUATION_ADAPTER_HPP_
 
 #include <gufo/ext/adapter.hpp>
-#include <gufo/ext/experimental/transfer_pool.hpp>
+#include <gufo/ext/transfer_pool.hpp>
 
 #include "src/models/deepseek_v4_flash/continuation_layout.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
@@ -22,6 +22,7 @@ public:
       std::size_t ram_bytes) const override {
     return layout_.BackingPlan(ram_bytes);
   }
+  [[nodiscard]] std::optional<cache::CostEstimate> Cost() const override;
   [[nodiscard]] cache::Capabilities GetCapabilities() const override;
   [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
       const override;

@@ -29,6 +29,8 @@ class GenerateInfrastructureTest(unittest.TestCase):
         expected = [
             "deepseek_v4_flash",
             "embedding_gemma2",
+            "inkling2",
+            "loom",
             "minimax_h3",
             "qwen",
             "qwen38_flash_next",
@@ -96,6 +98,27 @@ class GenerateInfrastructureTest(unittest.TestCase):
                 GEN.load_manifests(root)
             self.assertIn("Duplicate provider id 'shared-provider'", str(ctx.exception))
 
+    def test_dependencies_must_exist_and_be_acyclic(self):
+        cases = [
+            ({"a": ["b"], "b": []}, None),
+            ({"a": ["absent"]}, "unknown dependency 'absent'"),
+            ({"a": ["a"]}, "Cyclic extension dependency: a -> a"),
+            ({"a": ["b"], "b": ["c"], "c": ["b"]}, "Cyclic extension dependency: b -> c -> b"),
+        ]
+        for graph, error in cases:
+            with self.subTest(graph=graph), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for name, depends in graph.items():
+                    (root / "src/models" / name).mkdir(parents=True)
+                    (root / "src/models" / name / "extension.json").write_text(
+                        json.dumps({"name": name, "depends": depends}), encoding="utf-8")
+                if error is None:
+                    self.assertEqual([m["name"] for m in GEN.load_manifests(root)], ["a", "b"])
+                    continue
+                with self.assertRaises(ValueError) as ctx:
+                    GEN.load_manifests(root)
+                self.assertIn(error, str(ctx.exception))
+
     def test_conditional_metadata_omissions(self):
         """Extensions without docs or tests are handled gracefully without breaking."""
         manifests = [
@@ -112,7 +135,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
                 "docs": {
                     "title": "Full Model",
                     "inputs": "SafeTensors",
-                    "guide": "docs/models/full-model/README.md",
+                    "guide": "docs/models/full-model.md",
                 },
                 "tests": [
                     {"target": "full_test", "check_pr": True},
@@ -178,7 +201,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
 
             # Generate README.md
             readme = GEN.generate_models_readme(root, manifests)
-            self.assertIn("| Full Model | SafeTensors | [Usage](full-model/README.md) |", readme)
+            self.assertIn("| Full Model | SafeTensors | [Usage](full-model.md) |", readme)
 
     def test_drift_detection_detects_changes(self):
         """Simulate drift in a managed file and verify check_targets flags it."""
@@ -195,7 +218,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
                         "docs": {
                             "title": "M1 Model",
                             "inputs": "SafeTensors",
-                            "guide": "docs/models/m1/README.md",
+                            "guide": "docs/models/m1.md",
                         },
                     }
                 ),

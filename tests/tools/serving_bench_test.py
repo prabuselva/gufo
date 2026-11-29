@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
 import json
+from contextlib import redirect_stdout
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,6 +26,55 @@ from gufo.model_bench.servers import HipMemory, Server
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+# A subprocess keeps the suite bounded if executor shutdown ever deadlocks.
+subprocess.run(
+    [sys.executable, "-c", """
+import sys
+import threading
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from gufo import serving_bench
+
+def check_partial_launch(run, **kwargs):
+    original_start = threading.Thread.start
+    started = False
+    passed_gate = threading.Event()
+    error = RuntimeError("worker creation failed")
+
+    def wait_for_start(*, start_gate, **kwargs):
+        start_gate.wait()
+        passed_gate.set()
+
+    def start(thread):
+        nonlocal started
+        if started:
+            raise error
+        original_start(thread)
+        started = True
+
+    with patch.object(threading.Thread, "start", start), \\
+         patch.object(serving_bench, "run_request", wait_for_start):
+        try:
+            run(base_url="http://localhost", model="test", max_tokens=1,
+                temperature=0, timeout_seconds=1, concurrency=2,
+                repetition=0, **kwargs)
+        except RuntimeError as caught:
+            assert caught is error
+        else:
+            raise AssertionError("the original launch failure must propagate")
+        assert not passed_gate.is_set()
+
+check_partial_launch(serving_bench._run_round, prompt="test", run_nonce="test")
+check_partial_launch(
+    serving_bench._run_corpus_round, group_index=0,
+    cases=[serving_bench.PromptCase("id", "test", "test")] * 2,
+)
+""", str(ROOT / "tools")],
+    check=True,
+    timeout=10,
+)
 
 
 with tempfile.TemporaryDirectory() as temporary:
@@ -732,6 +783,15 @@ check(
     "external reference identity is recorded without hashes",
 )
 
+# Empty completions have no draft-per-output rate, even within a report that
+# also contains measured categories.
+summary = diverging_report["results"]["c1"]["categories"]["code"]
+with patch.dict(summary, {"draftedPerOutputToken": None}):
+    printed = io.StringIO()
+    with redirect_stdout(printed):
+        serving_bench.print_human(diverging_report)
+    check("draft/output=-" in printed.getvalue(), "missing category rate renders as '-'")
+
 # Suite category filters.
 with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
     json.dump(
@@ -994,6 +1054,33 @@ with tempfile.TemporaryDirectory() as directory:
           "loading records its actual speculative execution mode")
     session.reference_version.assert_called_once_with("mtp")
 
+# A model without a speculative mode omits the block: its loading table
+# loads autoregressively and its cards still render.
+with tempfile.TemporaryDirectory() as directory:
+    config = load_config(ROOT, "qwen3.8-flash-next")
+    del config.data["speculative"]
+    config.artifacts_override = Path(directory)
+    config.files = {"gguf": {"default": Path(__file__)}}
+    session = Session(
+        config, "gufo", gufo_binary=Path("gufo"), reference_binary="llama-server",
+        source={"revision": "a" * 40, "dirty": False}, fingerprint={},
+        log_dir=Path(directory), document="", todo_only=False,
+    )
+    server = MagicMock(ready_seconds=0.25)
+    server.command = ["gufo"]
+    session.server = MagicMock(return_value=server)
+    session.reference_version = MagicMock(return_value=None)
+    session.store = MagicMock()
+    with patch("gufo.model_bench.llm.drop_file_cache"), \
+            patch("gufo.model_bench.llm.wait_process_exit"), \
+            patch("sys.stdout", new=io.StringIO()):
+        run_loading(session, config.table("loading"))
+    check(session.server.call_args.kwargs["mode"] == "ar"
+          and session.store.call_args.args[1]["mode"] == "ar",
+          "loading without a speculative block runs autoregressively")
+    for table_id in ("single-ar", "multi-ar", "loading", "memory"):
+        layout_for(config, config.table(table_id))
+
 # Single-user d0 and concurrency C1 must send the same pp2048 prompt.
 with tempfile.TemporaryDirectory() as directory:
     config = load_config(ROOT, "qwen3.8-flash-next")
@@ -1167,5 +1254,14 @@ cohort = {"samples": [sample.public(), sample.public()], "rounds": [{"sampleCoun
 cohort_metrics(log + log.replace("0.010s", "0.020s"), cohort, 2)
 check(_serving_rate({"results": {"c2": cohort}}, 2) == 300,
       "concurrency sums logged per-request rates without inventing client/log ID mapping")
+
+import hashlib
+plain = serving_bench._completion_sha256([], ["Hel", "lo"])
+check(plain == hashlib.sha256(b"Hello").hexdigest(),
+      "a completion without reasoning keeps its plain content hash")
+thought = serving_bench._completion_sha256(["think"], [])
+check(thought != hashlib.sha256(b"").hexdigest()
+      and thought != serving_bench._completion_sha256(["other"], []),
+      "streamed reasoning is part of the hash, so thought-only completions differ")
 
 print("Serving benchmark harness tests passed.")

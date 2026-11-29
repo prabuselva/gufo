@@ -2,7 +2,7 @@
   "assets": {
     "qwen27": {
       "repo": "unsloth/Qwen3.8-27B-GGUF",
-      "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
+      "revision": "ce331efc48d5722b4b8041f72793e530eae18d9b",
       "patterns": [
         "Qwen3.8-27B-UD-Q4_K_XL.gguf",
         "mmproj-BF16.gguf"
@@ -34,7 +34,31 @@
       "draft": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
       "draft_option": "--dflash-model",
       "mode": "dflash2",
-      "sampling": "qwen38"
+      "sampling": "qwen38",
+      "cache_disk_bytes": 25769803776,
+      "suites": [
+        "logprobs",
+        "discovery",
+        "stops",
+        "conversation",
+        "image-inputs",
+        "structured",
+        "tool-streaming",
+        "tools",
+        "sampling-defaults",
+        "batch",
+        "long-context",
+        "state-edges",
+        "prefill-scheduling",
+        "cache-edits",
+        "cache-growth",
+        "cache-depth",
+        "cache-rotation",
+        "cache-concurrency",
+        "cache-shared-prefix",
+        "cache-bridge",
+        "cache"
+      ]
     }
   },
   "rules": [

@@ -6,9 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/families/qwen/hip_common/rope.hpp>
 #include <gufo/ext/sampling.hpp>
 
-#include "src/families/qwen/hip_common/rope.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 
 /// Model-private HIP launchers for everything outside the quantized GEMM
@@ -32,6 +32,24 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
   return row == 0 ? std::size_t{v_heads} * dim * dim
                   : std::size_t{k_heads} * dim + v_heads * (dim + 2);
 }
+/// Rollback inputs of every linear-attention layer (RestoreGdnLayers).
+struct GdnRestoreLayers {
+  static constexpr int kMax = 40;
+  float* state[kMax]{};
+  RollbackRows rows[kMax]{};
+  float* conv[kMax]{};
+  const float* conv_src[kMax]{};
+  int count{0};
+};
+
+/// RestoreGdnState of every layer plus its convolution history copy
+/// (conv_src to conv, conv_elems floats) in one launch. False, with nothing
+/// queued, when an address is not 16-byte aligned or there are too many
+/// layers; the caller then restores the layers one by one.
+bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
+                      std::uint32_t k_heads, std::uint32_t v_heads,
+                      std::uint32_t conv_elems, hipStream_t stream);
+
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
@@ -46,6 +64,20 @@ enum class WeightType : std::uint32_t {
   kQ5_K = 13,
   kBF16 = 30,
 };
+
+/// Byte ranges a decode pass reads soon (weights): PrefetchRanges reads them
+/// so that their later reads hit the last-level cache (MALL).
+struct PrefetchRanges {
+  static constexpr int kMax = 4;
+  const void* data[kMax]{};
+  std::size_t bytes[kMax]{};
+  int count{0};
+};
+
+/// Reads every range of `ranges` with `blocks` blocks; the values are
+/// discarded. Only the cache state changes.
+void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
+                                std::uint32_t blocks, hipStream_t stream);
 
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
 void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
@@ -691,7 +723,16 @@ void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
 void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
                             std::uint32_t* ids, std::uint32_t* scratch_ids,
                             sampling::LogitCandidate* out, std::uint32_t rows,
-                            std::uint32_t vocab, hipStream_t stream);
+                            std::uint32_t vocab, hipStream_t stream,
+                            const std::uint32_t* allowed_masks = nullptr,
+                            std::uint32_t mask_stride = 0,
+                            std::uint32_t mask_active = 0);
+
+/// GGML Q4_K bytes for Q8_0 rows (cols a multiple of 256), computed with
+/// ggml's reference quantize_row_q4_K_ref arithmetic on the dequantized
+/// values. One launch; the result depends only on the input bytes.
+void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream);
 
 /// Draft logits of empty table slots (table[i] < 0) become -infinity.
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,

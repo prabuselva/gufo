@@ -4,7 +4,8 @@
 # the consumer's final link, so this target does not link them back.
 add_library(gufo_staging_integration STATIC
   staging_backend.cpp
-  staging_cli.cpp)
+  staging_cli.cpp
+  staging_dialects.cpp)
 target_include_directories(gufo_staging_integration
   PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_staging_integration

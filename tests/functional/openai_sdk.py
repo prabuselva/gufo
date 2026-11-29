@@ -21,10 +21,13 @@ from typing import Literal
 import zlib
 from urllib.parse import urlsplit
 
+import httpx
 import openai
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient, DefaultHttpxClient, OpenAI
 from openai.types import Completion, CompletionChoice
 from metrics import CaseComplete, Recorder
+from thinking import answer_room, bound_thought, no_reasoning
+from thinking import configure as configure_thinking
 from tool_reasoning import check_reasoning_separator, check_tool_reasoning, response_result
 from tool_streaming import check_tool_streaming
 from discovery import check_discovery
@@ -33,7 +36,7 @@ from image_inputs import check_image_count, check_image_detail, check_image_inpu
 from tool_images import check_tool_images
 from tool_choice import check_tool_choice_cache
 from tool_parameter_order import check_tool_parameter_order
-from tool_native import check_finite_argument_types, check_native_tool_schemas
+from tool_native import check_finite_argument_types, check_native_tool_schemas, check_tool_type_unions
 from tool_agent import (check_tool_agent, check_tool_agent_loop, check_tool_history,
                         check_untyped_agent_tools, check_mixed_tool_schemas,
                         check_tool_schema_edges)
@@ -45,7 +48,9 @@ from cache_compaction import check_cache_compaction
 from cache_workloads import check_cache_transforms, check_cache_pressure
 from cache_messages_loop import check_cache_messages_loop
 from system_injection import check_system_injection
-from cache_growth import check_cache_growth, check_unchanged_retry, log_offset
+from suites import NOT_IN_ALL, SDK_SUITES, VISION
+from cache_growth import (check_cache_growth, check_unchanged_retry, log_offset,
+                          retry_copy_refused)
 from messages_tools import check_messages_tools
 from reasoning_budget import check_reasoning_budget
 from messages_count_tokens import check_messages_count_tokens, check_messages_image_counts
@@ -145,14 +150,32 @@ def chat_result(client, request, streaming=False, on_chunk=None, on_open=None):
     return result
 
 
-def check_stops(client, model, checks):
+def expected_cut(baseline, stops):
+    """The (reasoning, text) of `baseline` cut at its first stop. Stops apply to
+    everything the model writes: a model that thinks with thinking off
+    (thinking.py) stops inside its thought when the thought holds a stop.
+    Buffered chat trims reasoning and streamed deltas keep whitespace, so the
+    reasoning is compared stripped."""
+    sequences = [stops] if isinstance(stops, str) else list(stops or [])
+    reasoning, text = baseline["reasoning"], baseline["text"]
+    for value in (reasoning, text):
+        hits = [(value.index(s) + len(s), value.index(s)) for s in sequences if s in value]
+        if hits:
+            cut = min(hits)[1]
+            if value is reasoning:
+                return reasoning[:cut].strip(), ""
+            return reasoning.strip(), text[:cut]
+    return reasoning.strip(), text
+
+
+def check_stops(client, model, checks, server_log=None):
     # Start from actual greedy output: this tests filtering independently of
     # whether a particular quantization obeys a verbatim-copy instruction.
     request = dict(
         model=model,
         messages=[{"role": "user", "content":
                    "Copy exactly, without explanation: ALPHA BETA GAMMA DELTA"}],
-        temperature=0, seed=42, max_completion_tokens=32,
+        temperature=0, seed=42, max_completion_tokens=answer_room(32),
         extra_body={"chat_template_kwargs": {"enable_thinking": False},
                     "cache_prompt": False},
     )
@@ -167,7 +190,8 @@ def check_stops(client, model, checks):
 
     baseline = run("stop_baseline", request)
     text = baseline["text"]
-    assert len(text) > 15 and not baseline["reasoning"] and not baseline["tools"], baseline
+    assert (len(text) > 15 and no_reasoning(baseline["reasoning"])
+            and not baseline["tools"]), baseline
     marker = text[6:12]
     for streaming in (False, True):
         suffix = "stream" if streaming else "buffered"
@@ -177,13 +201,10 @@ def check_stops(client, model, checks):
             ("overlap", [text[6:12], text[6:9]]),
             ("empty_answer", text[0]),
         ):
-            sequences = [stops] if isinstance(stops, str) else stops
-            matches = [(text.index(s) + len(s), text.index(s))
-                       for s in sequences if s in text]
-            _, cut = min(matches)
+            reasoning, cut = expected_cut(baseline, stops)
             result = run(f"stop_{label}_{suffix}", {**request, "stop": stops}, streaming)
-            assert result["text"] == text[:cut] and result["finish"] == "stop", result
-            assert not result["tools"] and not result["reasoning"], result
+            assert result["text"] == cut and result["finish"] == "stop", result
+            assert not result["tools"] and result["reasoning"].strip() == reasoning, result
         # The withheld prefix must be flushed when EOS/length wins.
         for label, stops in (
             ("partial_prefix", text[-4:] + "__NEVER_MATCH__"),
@@ -199,7 +220,7 @@ def check_stops(client, model, checks):
     for streaming in (False, True):
         result = run(f"stop_unicode_{streaming}",
                      {**unicode_request, "stop": "乙"}, streaming)
-        assert result["text"] == unicode_full["text"].split("乙")[0], result
+        assert result["text"] == expected_cut(unicode_full, "乙")[1], result
         assert result["finish"] == "stop", result
 
     sampled = {**request, "temperature": .7, "top_p": .9,
@@ -209,7 +230,7 @@ def check_stops(client, model, checks):
     assert len(full["text"]) > 8, full
     marker_sampled = full["text"][4:8]
     result = run("stop_sampled", {**sampled, "stop": marker_sampled}, True)
-    assert result["text"] == full["text"].split(marker_sampled)[0], result
+    assert result["text"] == expected_cut(full, marker_sampled)[1], result
 
     thinking = {
         **request, "messages": [{"role": "user", "content": "Compute 123 times 456."}],
@@ -228,7 +249,7 @@ def check_stops(client, model, checks):
         assert not result["text"] and not result["tools"] and result["finish"] == "stop", result
 
     tool_request = {
-        **request, "max_completion_tokens": 96,
+        **request, "max_completion_tokens": answer_room(96),
         "messages": [{"role": "user", "content":
                       "Call echo once with text exactly 'alpha SDK_STOP omega'."}],
         "tools": [{"type": "function", "function": {
@@ -244,13 +265,14 @@ def check_stops(client, model, checks):
                      {**tool_request, "stop": "SDK_STOP"}, streaming)
         assert not result["tools"] and result["finish"] == "stop", result
         # DSML may have whitespace before the call; stopping must preserve it.
-        assert not result["text"].strip() and not result["reasoning"], result
+        assert not result["text"].strip() and no_reasoning(result["reasoning"]), result
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         stopped = pool.submit(chat_result, client, {**request, "stop": marker}, True)
         peer = pool.submit(chat_result, client, request, True)
         stopped, peer = stopped.result(), peer.result()
-    assert stopped["text"] == text.split(marker)[0] and stopped["finish"] == "stop", stopped
+    assert (stopped["text"] == expected_cut(baseline, marker)[1]
+            and stopped["finish"] == "stop"), stopped
     assert peer["text"] == text and peer["finish"] == baseline["finish"], peer
     record("stop_concurrent_isolation", [stopped, peer])
 
@@ -258,21 +280,33 @@ def check_stops(client, model, checks):
               "messages": [{"role": "system", "content":
                             "The secret keyword is LANTERN. Follow instructions accurately. " * 32},
                            *request["messages"]]}
+    window_start = log_offset(server_log)
     full = run("stop_cache_baseline", cached)
     assert len(full["text"]) > 12, full
     stopped_request = {**cached, "stop": full["text"][6:12]}
     stopped = run("stop_cached", stopped_request)
     replay = run("stop_cached_replay", stopped_request, True)
     assert replay["text"] == stopped["text"] and replay["usage"]["cached_tokens"] > 0, replay
-    continuation = {**cached, "max_completion_tokens": 16, "messages": [
+    continuation = {**cached, "max_completion_tokens": answer_room(16), "messages": [
         *cached["messages"], {"role": "assistant", "content": stopped["text"]},
         {"role": "user", "content": "Reply with only the secret keyword."},
     ]}
     warm = run("stop_continuation_warm", continuation)
+    window_end = log_offset(server_log)
     cold = run("stop_continuation_cold", {
         **continuation, "extra_body": {**continuation["extra_body"], "cache_prompt": False},
     })
-    assert warm["usage"]["cached_tokens"] > 0, warm
+    # Suites run in shuffled order, so earlier suites may have filled the cache.
+    # Under memory pressure the baseline's complete-prompt copy is refused rather
+    # than displace another conversation's checkpoint (docs/internal/cache.md).
+    # The stopped request then restores the stable boundary and its own copy
+    # replaces it, leaving nothing the continuation can extend. Require that
+    # refusal before accepting a cold continuation.
+    if warm["usage"]["cached_tokens"] == 0:
+        assert retry_copy_refused(server_log, window_start, window_end,
+                                  full["usage"]["prompt_tokens"]), warm
+        print("NOTE stop_continuation_warm: baseline copy refused under memory "
+              "pressure; continuation prefilled cold", file=sys.stderr, flush=True)
     assert (warm["text"], warm["finish"]) == (cold["text"], cold["finish"]), (warm, cold)
 
     for value in ("", ["x"] * 5, ["ok", 1], 1):
@@ -310,9 +344,36 @@ def image_content(color):
     }
 
 
+# What /props reports in default_generation_settings.params, by request field.
+PROVIDER_SAMPLING = ("temperature", "top_p", "presence_penalty", "frequency_penalty",
+                     "top_k", "min_p", "repeat_penalty", "repeat_last_n")
+
+
+def provider_sampling(base_url):
+    """The served model's own defaults, for a model without an in-tree preset.
+
+    /props reports them for the server's default thinking mode; the suite
+    expects the same values with thinking on and off.
+    """
+    root = base_url.rstrip("/").removesuffix("/v1")
+    with httpx.Client(trust_env=False, timeout=30) as http:
+        response = http.get(root + "/props")
+    response.raise_for_status()
+    params = response.json()["default_generation_settings"]["params"]
+    return {key: params[key] for key in PROVIDER_SAMPLING}
+
+
 def check_sampling_defaults(client, model, checks, preset, overrides, vision=False,
-                            server_thinking=None):
-    """Omission and explicit presets must replay within each execution mode."""
+                            server_thinking=None, provider=None):
+    """Omission and explicit presets must replay within each execution mode.
+
+    With the provider preset, `provider` holds the defaults the server reports
+    (see provider_sampling); the in-tree presets keep independent values.
+    """
+    if (preset == "provider") != (provider is not None):
+        raise ValueError("pass the reported defaults with, and only with, the provider preset")
+    if provider is not None:
+        checks["provider_sampling_defaults"] = provider
     def signature(value):
         return value["text"].strip(), value["reasoning"].strip(), value["finish"]
 
@@ -332,7 +393,12 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
             "extra_body": {"cache_prompt": False},
         }
         default = chat_result(client, request)
-        explicit = chat_result(client, {**request, "reasoning_effort": effort}, True)
+        # No preset names another model's default effort; its thinking mode
+        # is still explicit.
+        written = ({"extra_body": {**request["extra_body"],
+                                   "chat_template_kwargs": {"enable_thinking": thinking}}}
+                   if provider is not None else {"reasoning_effort": effort})
+        explicit = chat_result(client, {**request, **written}, True)
         assert bool(default["reasoning"]) == thinking, default
         assert signature(default) == signature(explicit), (default, explicit)
         record("default_thinking_effort", default)
@@ -354,8 +420,13 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
                   "min_p": 0., "min_keep": 0, "repeat_penalty": 1.,
                   "repeat_last_n": 64}
         assert overrides.keys() <= (expected.keys() | native.keys()), overrides
+        if provider is not None:
+            # /props omits min_keep; it is left unwritten unless overridden.
+            expected.update({key: provider[key] for key in expected if key in provider})
+            native = {key: provider[key] for key in native if key in provider}
         expected.update({key: value for key, value in overrides.items() if key in expected})
-        native.update({key: value for key, value in overrides.items() if key in native})
+        native.update({key: value for key, value in overrides.items()
+                       if key in native or key == "min_keep"})
         # A server seeded from entropy has no replay contract until a request
         # supplies a seed. Still test that explicit request seed overrides -1.
         inherited_seed = "seed" in overrides and overrides["seed"] >= 0
@@ -438,7 +509,7 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
                  "Reply with exactly two English color names in image order, separated by a comma."},
             ]}]
             # Allow a complete visual answer; reasoning remains deliberately bounded.
-            response_request["max_output_tokens"] = 8 if thinking else 32
+            response_request["max_output_tokens"] = 8 if thinking else answer_room(32)
         if not inherited_seed:
             response_request["extra_body"]["seed"] = 73
         explicit_response = {
@@ -501,7 +572,7 @@ def check_sampling_defaults(client, model, checks, preset, overrides, vision=Fal
         schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
                   "required": ["ok"], "additionalProperties": False}
         constrained = {
-            **request, "max_completion_tokens": 32 if not thinking else 2,
+            **request, "max_completion_tokens": answer_room(32) if not thinking else 2,
             "messages": [{"role": "user", "content": "Return a JSON object with ok true."}],
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": "sampling_defaults", "strict": True, "schema": schema}},
@@ -830,7 +901,7 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
         request["extra_body"] = {"cache_prompt": False}
         request["reasoning_effort"] = effort
         r = chat("effort_" + effort, request, True)
-        assert bool(r["reasoning"]) == (effort != "off"), r
+        assert (r["reasoning"] if effort != "off" else no_reasoning(r["reasoning"])), r
     for enabled in (False, True):
         for shape in ("kwargs", "thinking"):
             request = body(thinking=enabled)
@@ -840,7 +911,7 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
                     "thinking": {"type": "enabled" if enabled else "disabled"},
                 }
             r = chat(f"{shape}_{enabled}", request)
-            assert bool(r["reasoning"]) == enabled, r
+            assert (r["reasoning"] if enabled else no_reasoning(r["reasoning"])), r
     for override in (
         {"reasoning_effort": "bogus"},
         {
@@ -863,7 +934,7 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
                 if thinking
                 else "Count from one to one hundred, separated by commas.",
                 thinking=thinking,
-                max_completion_tokens=128,
+                max_completion_tokens=128 if thinking else answer_room(128),
             )
             request["messages"].insert(
                 0,
@@ -928,7 +999,7 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
                         "text": "Name the dominant color in the image in a full sentence.",
                     },
                 ],
-                max_completion_tokens=24,
+                max_completion_tokens=answer_room(24),
             )
             request["messages"].insert(
                 0,
@@ -938,7 +1009,7 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
                 },
             )
             cold = chat("vision_" + color + "_cold", request)
-            assert color in cold["text"].lower() and not cold["reasoning"], cold
+            assert color in cold["text"].lower() and no_reasoning(cold["reasoning"]), cold
             request["extra_body"]["cache_prompt"] = True
             replay_start = log_offset(server_log)
             warm = chat("vision_" + color + "_warm", request)
@@ -971,7 +1042,7 @@ def check_conversations(client, model, checks, vision=False, server_log=None):
         assert marker
         r = chat("vision_stop", {**request, "stop": marker}, True)
         assert (
-            r["text"] == expected["text"].split(marker)[0] and r["finish"] == "stop"
+            r["text"] == expected_cut(expected, marker)[1] and r["finish"] == "stop"
         ), r
 
         # Close after SSE headers, before consuming output from a longer image
@@ -1015,7 +1086,7 @@ def check_long_context(client, model, checks, context, vision=False, server_log=
              "top_k": 20, "min_p": 0}
     request = dict(model=model, messages=messages, temperature=0, top_p=.95,
                    presence_penalty=0, frequency_penalty=0, seed=42,
-                   max_completion_tokens=32, extra_body=extra,
+                   max_completion_tokens=answer_room(32), extra_body=extra,
                    response_format={"type": "json_schema", "json_schema": {
                        "name": "remembered_keyword", "strict": True, "schema": schema}})
 
@@ -1055,8 +1126,8 @@ def check_long_context(client, model, checks, context, vision=False, server_log=
     history += [{"role": "assistant", "content": first["text"]},
                 {"role": "user", "content": "Give the same keyword again as JSON."}]
     responses = dict(model=model, input=history, temperature=.7, top_p=.9,
-                     presence_penalty=0, seed=42, max_output_tokens=32, store=False,
-                     reasoning={"effort": "none"}, extra_body={"top_k": 20},
+                     presence_penalty=0, seed=42, max_output_tokens=answer_room(32),
+                     store=False, reasoning={"effort": "none"}, extra_body={"top_k": 20},
                      text={"format": {"type": "json_schema", "name": "remembered_keyword",
                                       "strict": True, "schema": schema}})
     # seed/presence are Gufo extensions on Responses, not SDK keyword arguments.
@@ -1108,7 +1179,7 @@ def check_long_context(client, model, checks, context, vision=False, server_log=
     assert signature(resumed) == signature(repeated), (resumed, repeated)
     stopped = chat("long_json_stop", {**request, "stop": "TERN"}, True)
     assert stopped["finish"] == "stop" and "TERN" not in stopped["text"], stopped
-    assert stopped["text"] == first["text"].split("TERN")[0], stopped
+    assert stopped["text"] == expected_cut(first, "TERN")[1], stopped
 
 
 def check_structured_outputs(client, model, checks, vision=False):
@@ -1135,7 +1206,7 @@ def check_structured_outputs(client, model, checks, vision=False):
 
     common = dict(model=model, messages=[{"role": "user", "content":
                   "Return one item named cat with count 1, and a null note."}],
-                  temperature=0, seed=31, max_completion_tokens=128,
+                  temperature=0, seed=31, max_completion_tokens=answer_room(128),
                   extra_body={"chat_template_kwargs": {"enable_thinking": False}})
     for label, options in (
         ("greedy", {}),
@@ -1170,6 +1241,19 @@ def check_structured_outputs(client, model, checks, vision=False):
         result = client.chat.completions.parse(**body, response_format=Measurement)
         assert result.choices[0].message.parsed is not None, result
         record(f"schema_bounds_thinking_{thinking}", sdk_result(result))
+
+    class Person(BaseModel):
+        name: str
+        age: int
+
+    # The model's default reasoning under a schema (Inkling 2 Mini's grammar
+    # once kept its thought from opening, and the answer was lost).
+    result = client.chat.completions.parse(
+        model=model, messages=[{"role": "user", "content": "Invent a person named Ada who is 36."}],
+        temperature=0, seed=31, max_completion_tokens=768, response_format=Person)
+    parsed = result.choices[0].message.parsed
+    assert parsed is not None and (parsed.name, parsed.age) == ("Ada", 36), result
+    record("schema_default_reasoning", sdk_result(result))
     response = client.responses.parse(
         model=model, input=measured["messages"][0]["content"],
         text_format=Measurement, reasoning={"effort": "none"},
@@ -1207,6 +1291,26 @@ def check_structured_outputs(client, model, checks, vision=False):
     assert result["finish"] == "stop" and json.loads(result["text"]) == {"numbers": [1, 2]}, result
     record("schema_unbounded_array", result)
 
+    # The Vercel AI SDK always declares the dialect and keeps annotations
+    # (#1057); they describe the schema without constraining the reply.
+    annotated = {
+        **common,
+        "messages": [{"role": "user", "content": "Greet me and label the sentiment neutral."}],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "Greeting", "strict": True, "schema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$comment": "generated", "type": "object", "properties": {
+                    "greeting": {"type": "string", "default": "hi", "examples": ["hello"]},
+                    "sentiment": {"type": "string", "enum": ["positive", "negative", "neutral"],
+                                  "deprecated": False}},
+                "required": ["greeting", "sentiment"], "additionalProperties": False}}},
+    }
+    result = chat_result(client, annotated, True)
+    reply = json.loads(result["text"])
+    assert result["finish"] == "stop" and set(reply) == {"greeting", "sentiment"}, result
+    assert isinstance(reply["greeting"], str) and reply["sentiment"] == "neutral", result
+    record("schema_annotations", result)
+
     def constant(text):
         return {"type": "json_schema", "json_schema": {"name": "constant", "strict": True,
                 "schema": {"type": "object", "properties": {
@@ -1220,7 +1324,7 @@ def check_structured_outputs(client, model, checks, vision=False):
     for streaming in (False, True):
         result = chat_result(client, constrained, streaming)
         assert result["finish"] == "stop" and json.loads(result["text"]) == {"text": literal}, result
-        assert not result["reasoning"] and not result["tools"], result
+        assert no_reasoning(result["reasoning"]) and not result["tools"], result
         record(f"schema_literal_{streaming}", result)
 
     # A new grammar starts at its root even when prompt/model state is reused.
@@ -1868,7 +1972,7 @@ def check_state_edges(client, model, checks, speculative, vision=False, server_l
     options["extra_body"] = {key: value for key, value in common["extra_body"].items()
                              if key != "chat_template_kwargs"}
     options["extra_body"]["seed"] = common["seed"]
-    options.update(reasoning={"effort": "none"}, store=False, max_output_tokens=96)
+    options.update(reasoning={"effort": "none"}, store=False, max_output_tokens=answer_room(96))
     with client.responses.stream(**{
             **options, "input": "Call ping.", "tools": [{"type": "function", **empty}],
             "tool_choice": {"type": "function", "name": "ping"}}) as events:
@@ -1909,7 +2013,7 @@ def check_state_edges(client, model, checks, speculative, vision=False, server_l
     request = {**common, "messages": [{"role": "user", "content": content}],
                "tools": [{"type": "function", "function": function("alpha")}],
                "tool_choice": {"type": "function", "function": {"name": "record"}},
-               "parallel_tool_calls": False, "max_completion_tokens": 96}
+               "parallel_tool_calls": False, "max_completion_tokens": answer_room(96)}
     stopped = chat_result(client, {**request, "stop": "alpha"}, True)
     assert stopped["finish"] == "stop" and not stopped["tools"], stopped
     checks["tool_argument_stop"] = stopped
@@ -1926,7 +2030,7 @@ def check_state_edges(client, model, checks, speculative, vision=False, server_l
     quoted_request = {**common, "messages": [{"role": "user", "content": "Call record."}],
                       "tools": [{"type": "function", "function": quoted}],
                       "tool_choice": {"type": "function", "function": {"name": "record"}},
-                      "max_completion_tokens": 96}
+                      "max_completion_tokens": answer_room(96)}
     for stream in (False, True):
         result = chat_result(client, {**quoted_request, "stop": "ZZSTOP"}, stream)
         assert result["finish"] == "stop" and not result["tools"], result
@@ -2311,7 +2415,7 @@ def check_response(response, reasoning):
     assert usage.input_tokens_details.cache_write_tokens >= 0
     count = usage.output_tokens_details.reasoning_tokens
     assert 0 <= count <= usage.output_tokens
-    assert (count > 0) == reasoning, usage
+    assert count > 0 if reasoning else no_reasoning(count), usage
     if response.status == "completed":
         assert response.output_text.strip(), response
     else:
@@ -2397,7 +2501,7 @@ def check_responses(client, model, checks, options, async_local_only, expect_rea
     checks["after_disconnect"] = check_response(after, expect_reasoning)
     chat_request = dict(
         model=model, messages=[{"role": "user", "content": prompt}],
-        temperature=0, max_completion_tokens=16,
+        temperature=0, max_completion_tokens=answer_room(16),
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
     )
     chat = client.chat.completions.create(**chat_request)
@@ -2570,11 +2674,16 @@ def check_prompt_progress(client, model, checks, width, vision, allow_missing, s
 def check_server_metrics(client, model, checks, width, context, speculative, server_log=None):
     from server_metrics import (ServerMetrics, assert_accounting, PROMPT, GENERATED,
                                 PROCESSING, DEFERRED, PROMPT_SPEED, GENERATED_SPEED,
-                                KV_USAGE, DRAFT_ROUNDS, DRAFTS, ACCEPTED, assert_slots)
+                                KV_USAGE, DRAFT_ROUNDS, DRAFTS, ACCEPTED, assert_slots,
+                                PROMPT_BUDGET, PROMPT_AVAILABLE)
 
     metrics = ServerMetrics(client.base_url)
     initial = metrics.idle()
-    assert metrics.read("/v1/metrics") == initial
+    alias = metrics.read("/v1/metrics")
+    # Live host headroom may change between otherwise idle scrapes.
+    volatile = {PROMPT_BUDGET, PROMPT_AVAILABLE}
+    assert {k: v for k, v in alias.items() if k not in volatile} == {
+        k: v for k, v in initial.items() if k not in volatile}
     def slots(path="/slots", *, idle=False):
         snapshot = metrics.slots(path)
         assert_slots(snapshot, width, model, context, speculative != "off")
@@ -2757,11 +2866,6 @@ def check_server_metrics(client, model, checks, width, context, speculative, ser
     assert proposed > 0 if speculative != "off" else proposed == 0, final
 
 
-SDK_SUITES = ("discovery", "openai-count-tokens", "messages-count-tokens", "messages-image-counts", "responses", "stops", "conversation", "image-inputs", "image-count", "tool-images", "image-detail", "structured", "structured-limits",
-              "tool-reasoning", "tool-streaming", "reasoning-separator", "reasoning-budget",
-              "tools", "auto-tools", "tool-edges", "tool-agent", "tool-agent-loop", "tool-history", "messages-tools", "tool-untyped", "tool-mixed", "tool-native-schemas", "tool-native-types", "tool-choice-cache", "tool-parameter-order", "tool-schema-edges", "sampling-defaults", "sampling-ranges", "logprobs", "responses-logprobs", "batch",
-              "long-context", "state-edges", "progress", "stream-start", "prefill-scheduling", "metrics", "cache-edits", "cache-growth", "cache-depth", "cache-rotation", "cache-concurrency", "cache-shared-prefix",
-              "cache-bridge", "cache-compaction", "cache-transforms", "cache-pressure", "cache-messages-loop", "cache-stalls", "system-injection")
 
 
 def main():
@@ -2776,12 +2880,15 @@ def main():
     parser.add_argument("--suite", choices=("all", *SDK_SUITES), default="all")
     parser.add_argument("--vision", action="store_true",
                         help="Add image checks; the server needs its matching --mmproj")
-    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek4"),
-                        help="Expected text defaults; required for all/sampling-defaults")
+    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek4", "provider"),
+                        help="Expected text defaults; required for all/sampling-defaults. "
+                             "provider reads the served model's own from /props")
     parser.add_argument("--sampling-overrides", type=json.loads, default={},
                         help="JSON object of explicit server sampling CLI values")
     parser.add_argument("--server-thinking", choices=("on", "off"),
                         help="Explicit --think setting on the server, if any")
+    parser.add_argument("--thinking-off-reasons", action="store_true",
+                        help="The model still thinks with thinking off (see thinking.py)")
     parser.add_argument("--output", type=Path, help="Write a partial report after every case")
     parser.add_argument("--through-case",
                         help="Replay the suite prefix and stop before the next request")
@@ -2798,6 +2905,7 @@ def main():
     parser.add_argument("--server-log", type=Path,
                         help="Server log; shows retry copies refused under memory pressure")
     args = parser.parse_args()
+    configure_thinking(args.thinking_off_reasons)
     if args.suite in ("discovery", "openai-count-tokens", "messages-image-counts", "all") and args.expected_input_modalities is None:
         parser.error("discovery, openai-count-tokens and messages-image-counts require --expected-input-modalities text or text,image")
     if args.suite in ("image-inputs", "image-count", "tool-images", "image-detail") and not args.vision:
@@ -2838,7 +2946,8 @@ def main():
     report["checks"] = checks
     checks.save()
     with OpenAI(**options, http_client=DefaultHttpxClient(
-        trust_env=False, event_hooks={"request": [local_only, recorder.request_hook],
+        trust_env=False, event_hooks={"request": [local_only, bound_thought,
+                                                  recorder.request_hook],
                                      "response": [recorder.response_hook]}
     )) as client:
         suites = {
@@ -2855,7 +2964,7 @@ def main():
                 args.expected_input_modalities.split(",")),
             "responses": lambda: check_responses(client, args.model, checks, options,
                                                    async_local_only, args.expect_reasoning),
-            "stops": lambda: check_stops(client, args.model, checks),
+            "stops": lambda: check_stops(client, args.model, checks, args.server_log),
             "conversation": lambda: check_conversations(
                 client, args.model, checks, args.vision, args.server_log),
             "image-inputs": lambda: check_image_inputs(
@@ -2902,13 +3011,16 @@ def main():
                 client, args.model, checks, chat_result, args.server_log),
             "tool-parameter-order": lambda: check_tool_parameter_order(
                 client, args.model, checks, chat_result),
+            "tool-type-unions": lambda: check_tool_type_unions(
+                client, args.model, checks, chat_result),
             "tool-schema-edges": lambda: check_tool_schema_edges(
                 client, args.model, checks, chat_result, args.vision, image_content, args.server_log),
             "state-edges": lambda: check_state_edges(
                 client, args.model, checks, args.speculative, args.vision, args.server_log),
             "sampling-defaults": lambda: check_sampling_defaults(
                 client, args.model, checks, args.sampling_preset, args.sampling_overrides,
-                args.vision, args.server_thinking),
+                args.vision, args.server_thinking,
+                provider_sampling(args.base_url) if args.sampling_preset == "provider" else None),
             "logprobs": lambda: check_logprobs(client, args.model, checks, CompletionStreamFrame),
             "responses-logprobs": lambda: check_responses_logprobs(client, args.model, checks),
             "sampling-ranges": lambda: check_sampling_ranges(client, args.model, checks),
@@ -2953,12 +3065,12 @@ def main():
             "system-injection": lambda: check_system_injection(
                 client, args.model, checks, chat_result),
         }
-        selected = ([name for name in suites if name not in ("tool-native-types", "cache-bridge", "cache-compaction", "cache-transforms", "cache-pressure", "cache-messages-loop", "cache-stalls", "prefill-scheduling")
-                     and (name not in ("image-inputs", "image-count", "tool-images", "image-detail") or args.vision)]
+        selected = ([name for name in suites if name not in ("tool-native-types", *NOT_IN_ALL)
+                     and (name not in VISION or args.vision)]
                     if args.suite == "all" else
                     ["native-tools", "auto-tools"] if args.suite == "tools" else [args.suite])
         for name in selected:
-            started = time.monotonic()
+            started = time.perf_counter()
             try:
                 suites[name]()
                 report["suites"][name] = {"status": "passed"}
@@ -2972,7 +3084,7 @@ def main():
                 report["status"] = "interrupted"
                 checks.save()
                 raise
-            report["suites"][name]["seconds"] = round(time.monotonic() - started, 3)
+            report["suites"][name]["seconds"] = round(time.perf_counter() - started, 3)
             checks.save()
             if args.through_case and args.through_case in checks:
                 break

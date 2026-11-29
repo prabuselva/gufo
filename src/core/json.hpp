@@ -19,7 +19,11 @@
 
 namespace gufo::json {
 
-/// Minimal, ordered JSON value with a recursive-descent parser and serializer.
+namespace detail {
+struct Parser;
+}  // namespace detail
+
+/// Minimal, ordered JSON value with a parser and serializer.
 /// Object member order is preserved via a vector of (key, value) pairs.
 class Value {
 public:
@@ -35,6 +39,12 @@ public:
   using Array = std::vector<Value>;
   using Member = std::pair<std::string, Value>;
   using Object = std::vector<Member>;
+
+  /// How dump() and tojson() write numbers read by parse(). kCanonical
+  /// spells every number from its double; kAsParsed writes the token parse()
+  /// read, as llama.cpp returns tool-call arguments. Numbers built from C++
+  /// values are always canonical.
+  enum class Numbers : std::uint8_t { kCanonical, kAsParsed };
 
   Value() = default;
   Value(std::nullptr_t) {}
@@ -182,24 +192,26 @@ public:
     return is_string() ? str_ : def;
   }
 
-  std::string dump() const {
+  std::string dump(Numbers numbers = Numbers::kCanonical) const {
     std::ostringstream o;
-    dump_to(o, false);
+    dump_to(o, false, numbers);
     return o.str();
   }
 
   /// Jinja's `tojson` spelling, as Python's json.dumps(ensure_ascii=False)
   /// writes it: ", " between items and ": " after keys. Chat templates render
   /// non-string tool arguments this way, so models generate it.
-  std::string tojson() const {
+  std::string tojson(Numbers numbers = Numbers::kCanonical) const {
     std::ostringstream o;
-    dump_to(o, true);
+    dump_to(o, true, numbers);
     return o.str();
   }
 
 private:
+  friend struct detail::Parser;
+
   // NOLINTNEXTLINE(misc-no-recursion)
-  void dump_to(std::ostream& os, bool spaced) const {
+  void dump_to(std::ostream& os, bool spaced, Numbers numbers) const {
     switch (type_) {
       case Type::kNull:
         os << "null";
@@ -208,6 +220,10 @@ private:
         os << (bool_ ? "true" : "false");
         break;
       case Type::kNumber: {
+        if (numbers == Numbers::kAsParsed && !str_.empty()) {
+          os << str_;
+          break;
+        }
         if (!std::isfinite(num_)) {
           throw std::invalid_argument("JSON numbers must be finite");
         }
@@ -238,7 +254,7 @@ private:
         for (std::size_t i = 0; i < arr_.size(); ++i) {
           if (i)
             os << (spaced ? ", " : ",");
-          arr_[i].dump_to(os, spaced);
+          arr_[i].dump_to(os, spaced, numbers);
         }
         os << ']';
         break;
@@ -249,7 +265,7 @@ private:
           if (i)
             os << (spaced ? ", " : ",");
           os << '"' << escape(obj_[i].first) << (spaced ? "\": " : "\":");
-          obj_[i].second.dump_to(os, spaced);
+          obj_[i].second.dump_to(os, spaced, numbers);
         }
         os << '}';
         break;
@@ -299,300 +315,17 @@ private:
   Type type_ = Type::kNull;
   bool bool_ = false;
   double num_ = 0.0;
+  // A string's payload, or the validated token of a number read by parse().
   std::string str_;
   Array arr_;
   Object obj_;
 };
 
-namespace detail {
-struct Parser {
-  std::string_view s;
-  std::size_t i = 0;
-
-  [[noreturn]] void fail(const char* msg) const {
-    throw std::runtime_error(std::string("JSON parse error: ") + msg);
-  }
-  void skip_ws() {
-    while (i < s.size()) {
-      const char c = s[i];
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-        ++i;
-      } else {
-        break;
-      }
-    }
-  }
-  // NOLINTNEXTLINE(misc-no-recursion)
-  Value parse_value(std::size_t depth = 0) {
-    skip_ws();
-    if (i >= s.size())
-      fail("unexpected end of input");
-    const char c = s[i];
-    if ((c == '{' || c == '[') && depth >= 128) {
-      fail("maximum nesting depth exceeded");
-    }
-    if (c == '{')
-      return parse_object(depth + 1);
-    if (c == '[')
-      return parse_array(depth + 1);
-    if (c == '"')
-      return Value(parse_string());
-    if (c == 't' || c == 'f')
-      return parse_bool();
-    if (c == 'n')
-      return parse_null();
-    return parse_number();
-  }
-  // NOLINTNEXTLINE(misc-no-recursion)
-  Value parse_object(std::size_t depth) {
-    Value v = Value::object();
-    std::unordered_set<std::string> keys;
-    ++i;  // {
-    skip_ws();
-    if (i < s.size() && s[i] == '}') {
-      ++i;
-      return v;
-    }
-    while (true) {
-      skip_ws();
-      if (i >= s.size() || s[i] != '"')
-        fail("expected object key string");
-      const std::string key = parse_string();
-      skip_ws();
-      if (i >= s.size() || s[i] != ':')
-        fail("expected ':' after key");
-      ++i;
-      if (!keys.emplace(key).second)
-        fail("duplicate object key");
-      v.append_member(key, parse_value(depth));
-      skip_ws();
-      if (i >= s.size())
-        fail("unterminated object");
-      if (s[i] == ',') {
-        ++i;
-        continue;
-      }
-      if (s[i] == '}') {
-        ++i;
-        return v;
-      }
-      fail("expected ',' or '}' in object");
-    }
-  }
-  // NOLINTNEXTLINE(misc-no-recursion)
-  Value parse_array(std::size_t depth) {
-    Value v = Value::array();
-    ++i;  // [
-    skip_ws();
-    if (i < s.size() && s[i] == ']') {
-      ++i;
-      return v;
-    }
-    while (true) {
-      v.push_back(parse_value(depth));
-      skip_ws();
-      if (i >= s.size())
-        fail("unterminated array");
-      if (s[i] == ',') {
-        ++i;
-        continue;
-      }
-      if (s[i] == ']') {
-        ++i;
-        return v;
-      }
-      fail("expected ',' or ']' in array");
-    }
-  }
-  unsigned parse_hex_quad() {
-    if (i + 4 > s.size())
-      fail("bad \\u");
-    unsigned code = 0;
-    for (int k = 0; k < 4; ++k) {
-      const char h = s[i++];
-      code <<= 4;
-      if (h >= '0' && h <= '9')
-        code |= h - '0';
-      else if (h >= 'a' && h <= 'f')
-        code |= h - 'a' + 10;
-      else if (h >= 'A' && h <= 'F')
-        code |= h - 'A' + 10;
-      else
-        fail("bad hex");
-    }
-    return code;
-  }
-  std::string parse_string() {
-    ++i;  // opening quote
-    std::string out;
-    while (i < s.size()) {
-      const char c = s[i++];
-      if (c == '"')
-        return out;
-      if (c == '\\') {
-        if (i >= s.size())
-          fail("bad escape");
-        const char e = s[i++];
-        switch (e) {
-          case '"':
-            out += '"';
-            break;
-          case '\\':
-            out += '\\';
-            break;
-          case '/':
-            out += '/';
-            break;
-          case 'b':
-            out += '\b';
-            break;
-          case 'f':
-            out += '\f';
-            break;
-          case 'n':
-            out += '\n';
-            break;
-          case 'r':
-            out += '\r';
-            break;
-          case 't':
-            out += '\t';
-            break;
-          case 'u': {
-            unsigned code = parse_hex_quad();
-            if (code >= 0xD800 && code <= 0xDBFF) {
-              if (i + 2 > s.size() || s[i] != '\\' || s[i + 1] != 'u')
-                fail("unpaired high surrogate");
-              i += 2;
-              const unsigned low = parse_hex_quad();
-              if (low < 0xDC00 || low > 0xDFFF)
-                fail("invalid low surrogate");
-              code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-            } else if (code >= 0xDC00 && code <= 0xDFFF) {
-              fail("unpaired low surrogate");
-            }
-            if (code < 0x80) {
-              out += static_cast<char>(code);
-            } else if (code < 0x800) {
-              out += static_cast<char>(0xC0 | (code >> 6));
-              out += static_cast<char>(0x80 | (code & 0x3F));
-            } else if (code < 0x10000) {
-              out += static_cast<char>(0xE0 | (code >> 12));
-              out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-              out += static_cast<char>(0x80 | (code & 0x3F));
-            } else {
-              out += static_cast<char>(0xF0 | (code >> 18));
-              out += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
-              out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-              out += static_cast<char>(0x80 | (code & 0x3F));
-            }
-            break;
-          }
-          default:
-            fail("bad escape");
-        }
-      } else {
-        const auto lead = static_cast<unsigned char>(c);
-        if (lead < 0x20)
-          fail("unescaped control character");
-        if (lead < 0x80) {
-          out += c;
-          continue;
-        }
-        const unsigned length = lead >= 0xC2 && lead <= 0xDF   ? 2
-                                : lead >= 0xE0 && lead <= 0xEF ? 3
-                                : lead >= 0xF0 && lead <= 0xF4 ? 4
-                                                               : 0;
-        if (length == 0 || length - 1 > s.size() - i)
-          fail("invalid UTF-8");
-        for (unsigned j = 1; j < length; ++j) {
-          const auto byte = static_cast<unsigned char>(s[i + j - 1]);
-          if (byte < 0x80 || byte > 0xBF ||
-              (j == 1 && ((lead == 0xE0 && byte < 0xA0) ||
-                          (lead == 0xED && byte > 0x9F) ||
-                          (lead == 0xF0 && byte < 0x90) ||
-                          (lead == 0xF4 && byte > 0x8F))))
-            fail("invalid UTF-8");
-        }
-        out.append(s.substr(i - 1, length));
-        i += length - 1;
-      }
-    }
-    fail("unterminated string");
-  }
-  Value parse_bool() {
-    if (s.compare(i, 4, "true") == 0) {
-      i += 4;
-      return Value(true);
-    }
-    if (s.compare(i, 5, "false") == 0) {
-      i += 5;
-      return Value(false);
-    }
-    fail("bad literal");
-  }
-  Value parse_null() {
-    if (s.compare(i, 4, "null") == 0) {
-      i += 4;
-      return Value();
-    }
-    fail("bad literal");
-  }
-  Value parse_number() {
-    const std::size_t start = i;
-    if (i < s.size() && s[i] == '-')
-      ++i;
-    if (i >= s.size())
-      fail("bad number");
-    if (s[i] == '0') {
-      ++i;
-      if (i < s.size() && s[i] >= '0' && s[i] <= '9')
-        fail("bad number");
-    } else if (s[i] >= '1' && s[i] <= '9') {
-      while (i < s.size() && s[i] >= '0' && s[i] <= '9')
-        ++i;
-    } else {
-      fail("bad number");
-    }
-    if (i < s.size() && s[i] == '.') {
-      ++i;
-      if (i >= s.size() || s[i] < '0' || s[i] > '9')
-        fail("bad number");
-      while (i < s.size() && s[i] >= '0' && s[i] <= '9')
-        ++i;
-    }
-    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
-      ++i;
-      if (i < s.size() && (s[i] == '-' || s[i] == '+'))
-        ++i;
-      if (i >= s.size() || s[i] < '0' || s[i] > '9')
-        fail("bad number");
-      while (i < s.size() && s[i] >= '0' && s[i] <= '9')
-        ++i;
-    }
-    const std::string tok(s.substr(start, i - start));
-    double value = 0.0;
-    const auto [end, error] =
-        std::from_chars(tok.data(), tok.data() + tok.size(), value);
-    if (error != std::errc{} || end != tok.data() + tok.size() ||
-        !std::isfinite(value)) {
-      fail("bad number");
-    }
-    return Value(value);
-  }
-};
-}  // namespace detail
-
-/// Parses `text` into a Value. Throws std::runtime_error on malformed input.
-[[nodiscard]] inline Value parse(std::string_view text) {
-  detail::Parser p;
-  p.s = text;
-  Value value = p.parse_value();
-  p.skip_ws();
-  if (p.i != text.size())
-    p.fail("trailing input");
-  return value;
-}
+/// Parses `text` into a Value. Throws std::runtime_error on malformed input,
+/// std::bad_alloc when memory runs out and std::logic_error on a parser bug.
+/// src/core/json.cpp builds it from the events of the Rust parser in
+/// src/core/json.
+[[nodiscard]] Value parse(std::string_view text);
 
 }  // namespace gufo::json
 

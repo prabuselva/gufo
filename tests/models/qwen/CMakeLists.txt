@@ -17,6 +17,8 @@ add_qwen_cpu_test(qwen_vision_cache_test
 add_qwen_cpu_test(qwen_tokenizer_test
   tests/models/qwen/tokenization/tokenizer_test.cpp
   "cpu;tokenization;qwen")
+target_compile_definitions(qwen_tokenizer_test PRIVATE
+  GUFO_QWEN3_SPLIT_GOLDENS="${PROJECT_SOURCE_DIR}/tests/fixtures/tokenization/qwen3_split_goldens.json")
 add_qwen_cpu_test(qwen_chat_template_test
   tests/models/qwen/tokenization/chat_template_test.cpp
   "cpu;tokenization;chat_template")
@@ -85,6 +87,11 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_prompt_hidden_buffer_test
     tests/models/qwen/hip/prompt_hidden_buffer_test.cpp
     "hip;gpu;qwen")
+  # TextModelRunner::EncodeHiddenStates on GUFO_QWEN_HIDDEN_MODEL, optionally
+  # against tools/qwen27b/hidden_state_reference.py output.
+  add_qwen_hip_test(qwen_text_hidden_states_test
+    tests/models/qwen/hip/text_hidden_states_test.cpp
+    "hip;gpu;qwen;external-model")
 
   add_qwen_hip_test(qwen_gpu_ops_test
     tests/models/qwen/hip/basic/blas_ops_test.cpp

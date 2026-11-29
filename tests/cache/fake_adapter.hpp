@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -16,7 +17,7 @@ namespace gufo::cache::testing {
 struct FakeTransfer;
 struct FakeStreamState;
 
-inline constexpr ComponentId kTarget{1}, kDraft{2}, kRecurrent{3};
+inline constexpr ComponentId kTarget{1}, kDraft{2}, kRecurrent{3}, kWindow{4};
 
 // Deterministic single-threaded FIFO stream. A delayed stream advances only
 // through Advance, Wait, Synchronize or completion destruction; no wall clock.
@@ -24,7 +25,9 @@ inline constexpr ComponentId kTarget{1}, kDraft{2}, kRecurrent{3};
 // the same stream is a programming error and terminates instead of deadlocking.
 class FakeStream final : public Stream {
 public:
-  explicit FakeStream(bool delayed = false);
+  explicit FakeStream(bool delayed = false,
+                      std::shared_ptr<void> lease_owner = {},
+                      std::function<void()> before_transfer = {});
   ~FakeStream() override;
   [[nodiscard]] TransferResult Synchronize() noexcept override;
   [[nodiscard]] TransferResult Advance() noexcept;
@@ -42,10 +45,24 @@ private:
   bool fail_submission_{false};
 };
 
-class FakeAdapter final : public Adapter {
+class FakeAdapter : public Adapter {
 public:
   // Wider chunks need less capture metadata for the same row bytes.
   explicit FakeAdapter(Rows rows_per_chunk = 4);
+  // Wide rows: target and draft rows take row_bytes each (the token, then
+  // filler derived from it), so payload outweighs token metadata as on a
+  // real model. Their rows live in fixed buffers of max_rows rows, so
+  // appending guards only the rows it writes, as a device cache does, and a
+  // borrowed or observed view survives decode until a restore or reset.
+  FakeAdapter(Rows rows_per_chunk, std::size_t row_bytes, Rows max_rows);
+  // Opt in to a fourth, windowed component (kWindow) that mirrors the target
+  // tokens in a ring of ring_rows slots, like sliding-window attention: a
+  // continuation reads the last window_rows, and appending past the ring
+  // evicts the oldest rows. Requires ring_rows % 4 == 0 and room for a whole
+  // window plus a partial leading chunk. Without private state the recurrent
+  // component is dropped, the shape of a model that has only attention, and
+  // the hash chains are rebuilt from the restored rows.
+  FakeAdapter(Rows window_rows, Rows ring_rows, bool private_state = true);
   [[nodiscard]] Capabilities GetCapabilities() const override;
   [[nodiscard]] std::span<const ComponentDescriptor> Components()
       const override;
@@ -95,8 +112,16 @@ public:
   void GuardRows(Slot&, ComponentId, Rows first, Rows end);
   void FailNextAllocation() noexcept;
   void FailNextTransfer() noexcept;
+  // Window rows a continuation reads, from the ring; throws if any of them
+  // were evicted or never loaded.
+  [[nodiscard]] std::vector<Token> WindowTokens(const Slot&) const;
   [[nodiscard]] std::size_t Invalidations() const noexcept {
     return invalidations_.load(std::memory_order_relaxed);
+  }
+  // Prefill and restore costs the cache may plan with; none by default.
+  std::optional<CostEstimate> cost;
+  [[nodiscard]] std::optional<CostEstimate> Cost() const override {
+    return cost;
   }
 
 private:
@@ -104,9 +129,14 @@ private:
                                       std::function<TransferResult()>);
   [[nodiscard]] Completion SubmitLoad(Slot&, Stream&,
                                       std::function<TransferResult()>);
-  std::array<ComponentDescriptor, 3> components_;
-  bool fail_allocation_{false};
-  bool fail_transfer_{false};
+  std::vector<ComponentDescriptor> components_;
+  Rows ring_rows_{0};
+  // Wide rows (row_bytes_ > sizeof(Token)) and their buffers' row capacity.
+  std::size_t row_bytes_{sizeof(Token)};
+  Rows max_rows_{0};
+  bool private_state_{true};
+  std::atomic<bool> fail_allocation_{false};
+  std::atomic<bool> fail_transfer_{false};
   std::atomic<std::size_t> invalidations_{};
   Rows prefill_pass_rows_{2048};
 };

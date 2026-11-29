@@ -5,6 +5,7 @@
 add_library(gufo_ling3_0 STATIC
   chat_template.cpp
   config.cpp
+  tool_calls.cpp
   tool_syntax.cpp
   weights.cpp)
 

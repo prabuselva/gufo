@@ -74,7 +74,7 @@ gufo serve  --model .../Ling-3.0-flash-Q4_K_M-00001-of-00002.gguf --port 8083
 
 ## Tests
 
-Configure per [docs/TESTING.md](../../TESTING.md), then (inside `nix develop`
+Configure per [testing.md](../../internal/testing.md), then (inside `nix develop`
 for the GPU targets):
 
 ```sh

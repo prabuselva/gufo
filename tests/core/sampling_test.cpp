@@ -13,7 +13,9 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
+#include "src/core/sampling_logit_row.hpp"
 
 namespace {
 
@@ -29,6 +31,37 @@ void Expect(bool condition, std::string_view message) {
   if (!condition) {
     std::cerr << "FAILED: " << message << '\n';
     std::exit(1);
+  }
+}
+
+void TestBlockMaximum() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  // Start unaligned and end at the allocation boundary. Exercise every
+  // masked tail, NaNs in either max operand, infinities and negative rows.
+  for (std::size_t n = 0; n <= 129; ++n) {
+    std::vector<float> values(n + 1, nan);
+    auto block = std::span(values).subspan(1);
+    for (int kind = 0; kind < 4; ++kind) {
+      for (std::size_t i = 0; i < n; ++i)
+        block[i] = kind == 0    ? nan
+                   : kind == 1  ? -inf
+                   : i % 7 == 0 ? nan
+                                : -static_cast<float>(i + 1);
+      if (kind == 3 && n != 0)
+        block[n - 1] = inf;
+      float expected = -inf;
+      for (float value : block)
+        expected = value > expected ? value : expected;
+      Expect(gufo::sampling::BlockMaximum(block) == expected,
+             "block maximum ignores NaN and handles every tail");
+    }
+    for (std::size_t winner = 0; winner < n; ++winner) {
+      std::fill(block.begin(), block.end(), -inf);
+      block[winner] = winner % 2 == 0 ? 0.0F : -0.0F;
+      Expect(gufo::sampling::BlockMaximum(block) == 0.0F,
+             "block maximum finds each lane including signed zero");
+    }
   }
 }
 
@@ -87,6 +120,51 @@ void TestReasoningBudgetForcesTheEnd() {
   Expect(copy.Sample(Logits(6)) == 6, "the answer is sampled normally");
   copy.ResetHistory({});
   Expect(!copy.ForcedToken(), "a restart resets the reasoning budget");
+}
+
+void TestReasoningBudgetWaitsForOpener() {
+  auto budget = std::make_shared<ReasoningBudget>(*Budget(2));
+  budget->opener = 9;
+  budget->blank = std::make_shared<std::vector<bool>>(
+      std::vector<bool>{false, true, false});
+  SamplingConfig config;
+  config.reasoning_budget = budget;
+  SamplerState opened(config);
+  opened.Accept(1);
+  opened.Accept(9);
+  Expect(!opened.ForcedToken(), "the opener itself spends no budget");
+  opened.Accept(2);
+  opened.Accept(2);
+  Expect(opened.ForcedToken() == TokenId{3},
+         "a self-opened block spends the budget");
+
+  SamplerState text(config);
+  text.Accept(2);
+  text.Accept(9);
+  text.Accept(2);
+  text.Accept(2);
+  Expect(!text.ForcedToken(), "an opener after text does not start a budget");
+
+  SamplerState closed(config);
+  closed.Accept(9);
+  closed.Accept(3);
+  closed.Accept(2);
+  closed.Accept(2);
+  Expect(!closed.ForcedToken(), "a closed block ends a self-opened budget");
+
+  auto zero = std::make_shared<ReasoningBudget>(*budget);
+  zero->tokens = 0;
+  config.reasoning_budget = zero;
+  SamplerState immediate(config);
+  Expect(!immediate.ForcedToken(), "no budget is spent before the opener");
+  immediate.Accept(9);
+  Expect(immediate.ForcedToken() == TokenId{3},
+         "a zero budget forces after the opener");
+
+  SamplerState copied(immediate);
+  Expect(copied.ForcedToken() == TokenId{3}, "a copy keeps the opened budget");
+  copied.ResetHistory({});
+  Expect(!copied.ForcedToken(), "a reset waits for the opener again");
 }
 
 void TestEarlyEndAndNoBudget() {
@@ -204,6 +282,77 @@ void TestReasoningBudgetWithGrammar() {
   Expect(!sampler.ForcedToken() &&
              sampler.Sample(std::vector<float>{5, 0, 1, 0, 4, 0}) == 2,
          "after the forced end the answer still follows the grammar");
+}
+
+// The grammar decides when reasoning ends: the close spelled as ordinary
+// text, or a native call header, ends it before the budget runs out, and the
+// budget must not force its close into the answer afterwards.
+void TestReasoningBudgetFollowsGrammarEnd() {
+  const auto generate = [](std::shared_ptr<const JsonConstraint> grammar,
+                           const std::vector<std::string>& pieces,
+                           std::size_t tokens,
+                           const std::vector<TokenId>& reasoning,
+                           const std::vector<TokenId>& preferred) {
+    auto binding = std::make_shared<TokenConstraint>();
+    binding->grammar = std::move(grammar);
+    binding->vocabulary = std::make_shared<ConstraintVocabulary>(
+        pieces.size(), [&](std::uint32_t i) {
+          return ConstraintVocabulary::Piece{pieces[i], pieces[i].empty()};
+        });
+    SamplingConfig config;
+    config.constraint = binding;
+    auto budget = std::make_shared<ReasoningBudget>();
+    budget->tokens = tokens;
+    budget->forced = {1};
+    budget->ends = {1};
+    config.reasoning_budget = budget;
+    SamplerState sampler(config);
+    std::string text;
+    try {
+      sampler.Accept(reasoning);
+      for (const auto token : reasoning)
+        text += pieces[token];
+      for (const auto token : preferred) {
+        std::vector<float> logits(pieces.size(), 0.0F);
+        logits[token] = 5.0F;
+        const auto sampled = sampler.Sample(logits);
+        sampler.Accept(sampled);
+        text += pieces[sampled];
+      }
+    } catch (const std::exception& error) {
+      text += std::string("[") + error.what() + "]";
+    }
+    return text;
+  };
+
+  const auto json = JsonConstraint::WithReasoning(JsonConstraint::Object());
+  const std::vector<std::string> pieces{"thinking", "</think>", "</", "think>",
+                                        "{\"x\":",  "true}",    ""};
+  const auto spelled = generate(json, pieces, 4, {0, 2, 3, 4}, {5, 6});
+  Expect(spelled == "thinking</think>{\"x\":true}",
+         "a close spelled as text ends the budget too, got " + spelled);
+  const auto spent = generate(json, pieces, 4, {0, 0, 0, 2}, {4, 4, 5, 6});
+  Expect(spent == "thinkingthinkingthinking</</think>{\"x\":true}",
+         "a partial close still reasons and the budget forces the end, got " +
+             spent);
+
+  const auto arguments = JsonConstraint::ToolParameters(
+      gufo::json::parse(R"({"type":"object",
+        "properties":{"value":{"type":"string","const":"42"}},
+        "required":["value"],"additionalProperties":false})"),
+      true, JsonConstraint::ToolFormat::kDeepSeek);
+  const auto tools = JsonConstraint::WithReasoning(
+      JsonConstraint::WithTools(nullptr, {{"record", arguments}}, true, false,
+                                JsonConstraint::ToolFormat::kDeepSeek));
+  const std::vector<std::string> native{
+      "thinking", "</think>",
+      "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n",
+      "<｜DSML｜parameter name=\"value\" string=\"true\">42"
+      "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+      ""};
+  const auto called = generate(tools, native, 2, {0, 2}, {3, 4});
+  Expect(called == native[0] + native[2] + native[3],
+         "a native call header ends the budget too, got " + called);
 }
 
 void TestCompactTargetContract() {
@@ -399,13 +548,205 @@ void TestRawLogprobs() {
   }
 }
 
+// The constrained top-k fast path and the compact-candidate path must equal
+// masking the full row and sampling it without the constraint.
+void TestConstrainedTopKMatchesMaskedRow() {
+  using gufo::sampling::LogitCandidate;
+  std::uint64_t rng = 0x1234567;
+  const auto next = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+  };
+  const std::vector<std::string> fragments{
+      "{",     "}", "\"x\"", ":",        "1",       "2",       "true",
+      "false", ",", " ",     "\"",       "a",       "{\"x\":", "null",
+      "[",     "]", "prose", "</think>", "thinking"};
+  std::size_t compared = 0, compact = 0;
+  for (int trial = 0; trial < 600; ++trial) {
+    const std::size_t vocab = 64 + next() % 3000;
+    std::vector<std::string> pieces(vocab);
+    for (std::size_t i = 0; i + 1 < vocab; ++i)
+      pieces[i] = fragments[next() % fragments.size()];
+    auto binding = std::make_shared<TokenConstraint>();
+    binding->grammar =
+        trial % 2 == 0
+            ? JsonConstraint::Object()
+            : JsonConstraint::WithReasoning(JsonConstraint::Object());
+    binding->vocabulary =
+        std::make_shared<ConstraintVocabulary>(vocab, [&](std::uint32_t i) {
+          return ConstraintVocabulary::Piece{pieces[i], i + 1 == vocab};
+        });
+    SamplingConfig config;
+    config.temperature = 0.2F + static_cast<float>(next() % 100) / 100.0F;
+    config.top_k = static_cast<std::int32_t>(1 + next() % 80);
+    if (next() % 2)
+      config.top_p = 0.5F + static_cast<float>(next() % 50) / 100.0F;
+    if (next() % 3 == 0)
+      config.min_p = static_cast<float>(next() % 20) / 100.0F;
+    config.min_keep = next() % 4;
+    if (next() % 2)
+      config.presence_penalty = static_cast<float>(next() % 41) / 10.0F - 2.0F;
+    if (next() % 2)
+      config.frequency_penalty = static_cast<float>(next() % 41) / 10.0F - 2.0F;
+    if (next() % 3 == 0)
+      config.repeat_penalty = 1.0F + static_cast<float>(next() % 5) / 10.0F;
+    config.constraint = binding;
+    std::vector<TokenId> prompt(next() % 40);
+    for (auto& token : prompt)
+      token = static_cast<TokenId>(next() % vocab);
+    SamplerState sampler(config, prompt);
+    // Walk a few grammar steps through allowed tokens.
+    const std::size_t steps = next() % 6;
+    for (std::size_t step = 0; step < steps; ++step) {
+      std::vector<TokenId> allowed;
+      for (TokenId t = 0; t < vocab; ++t)
+        if (sampler.AllowsToken(t))
+          allowed.push_back(t);
+      if (allowed.empty())
+        break;
+      sampler.Accept(allowed[next() % allowed.size()]);
+    }
+    std::vector<float> logits(vocab);
+    const bool ties = next() % 2;
+    for (auto& v : logits)
+      v = ties ? static_cast<float>(next() % 16) / 4.0F - 2.0F
+               : static_cast<float>(
+                     static_cast<double>(next() % 100000) / 10000.0 - 5.0);
+    if (next() % 4 == 0)
+      logits[next() % vocab] = -std::numeric_limits<float>::infinity();
+    std::vector<float> masked(logits);
+    bool any = false;
+    for (TokenId t = 0; t < vocab; ++t) {
+      if (!sampler.AllowsToken(t))
+        masked[t] = -std::numeric_limits<float>::infinity();
+      else
+        any = any || std::isfinite(masked[t]);
+    }
+    if (!any || sampler.ForcedToken())
+      continue;
+    const auto expected = sampler.WithoutConstraint().Distribution(masked);
+    const auto same = [&](const gufo::sampling::SamplingDistribution& actual,
+                          std::string_view what) {
+      Expect(expected.entries().size() == actual.entries().size(), what);
+      for (std::size_t i = 0; i < expected.entries().size(); ++i)
+        Expect(expected.entries()[i].token == actual.entries()[i].token &&
+                   std::bit_cast<std::uint64_t>(expected.entries()[i].value) ==
+                       std::bit_cast<std::uint64_t>(actual.entries()[i].value),
+               what);
+    };
+    same(sampler.Distribution(logits), "constrained top-k equals masked row");
+    ++compared;
+    // GPU candidate layout: the top 64 unpenalized logits (optionally only
+    // allowed ones), then every penalized token with its raw logit.
+    std::vector<bool> penalized(vocab, false);
+    for (const auto& penalty : sampler.penalties())
+      penalized[penalty.token] = true;
+    const bool gpu_mask = next() % 2;
+    std::vector<LogitCandidate> pool;
+    for (TokenId t = 0; t < vocab; ++t)
+      if (!penalized[t] && (!gpu_mask || sampler.AllowsToken(t)))
+        pool.push_back({t, std::isfinite(logits[t])
+                               ? logits[t]
+                               : -std::numeric_limits<float>::infinity()});
+    std::stable_sort(pool.begin(), pool.end(),
+                     [](auto a, auto b) { return a.value > b.value; });
+    std::vector<LogitCandidate> candidates;
+    for (std::size_t i = 0; i < 64; ++i)
+      candidates.push_back(
+          i < pool.size() && std::isfinite(pool[i].value)
+              ? pool[i]
+              : LogitCandidate{UINT32_MAX,
+                               -std::numeric_limits<float>::infinity()});
+    for (const auto& penalty : sampler.penalties())
+      candidates.push_back({penalty.token, logits[penalty.token]});
+    if (const auto actual =
+            sampler.TryDistributionFromCandidates(candidates, 64)) {
+      same(*actual, "constrained compact candidates equal masked row");
+      ++compact;
+    }
+  }
+  std::cout << "constrained fuzz: " << compared << " rows, " << compact
+            << " compact\n";
+  Expect(compared > 300 && compact > 50, "fuzz covered both paths");
+}
+
+// Sample() draws the whole-row (temperature and min-p only) case without
+// building the distribution: token and RNG state must equal
+// Distribution(logits).Sample() for every row, including rows with one
+// surviving token (no draw), masked entries, penalties and rows long enough
+// for the threaded pass.
+void TestLinearSampleMatchesDistribution() {
+  std::uint64_t rng = 0x243F6A8885A308D3ULL;
+  const auto next = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+  };
+  std::size_t draws = 0, single = 0;
+  for (int trial = 0; trial < 400; ++trial) {
+    const std::size_t vocab = trial % 8 == 0   ? 200058
+                              : trial % 8 == 1 ? 16384 + next() % 40000
+                                               : 2 + next() % 5000;
+    SamplingConfig config;
+    config.temperature = 0.1F + static_cast<float>(next() % 200) / 100.0F;
+    if (next() % 3 == 0)
+      config.min_p = static_cast<float>(1 + next() % 30) / 100.0F;
+    config.min_keep = next() % 2;
+    if (next() % 3 == 0)
+      config.presence_penalty = static_cast<float>(next() % 41) / 10.0F - 2.0F;
+    if (next() % 3 == 0)
+      config.frequency_penalty = static_cast<float>(next() % 41) / 10.0F - 2.0F;
+    if (next() % 4 == 0)
+      config.repeat_penalty = 1.0F + static_cast<float>(next() % 5) / 10.0F;
+    config.seed = static_cast<std::int64_t>(next() % 100000);
+    std::vector<TokenId> prompt(next() % 60);
+    for (auto& token : prompt)
+      token = static_cast<TokenId>(next() % vocab);
+    std::vector<float> logits(vocab);
+    const int shape = static_cast<int>(next() % 4);
+    for (auto& v : logits)
+      v = shape == 0
+              ? static_cast<float>(next() % 16) / 4.0F - 2.0F
+              : static_cast<float>(
+                    static_cast<double>(next() % 600000) / 10000.0 - 30.0);
+    if (shape == 2)  // one token far above the rest
+      logits[next() % vocab] = 2000.0F;
+    if (shape == 3)
+      for (std::size_t i = 0; i < vocab; i += 1 + next() % 7)
+        logits[i] = -std::numeric_limits<float>::infinity();
+    logits[next() % vocab] = 1.0F;  // at least one finite entry
+    SamplerState fast(config, prompt), reference(config, prompt);
+    for (int step = 0; step < 3; ++step) {
+      const auto before = reference.rng_state();
+      const TokenId expected =
+          reference.Distribution(logits).Sample(reference.mutable_rng_state());
+      const TokenId token = fast.Sample(logits);
+      Expect(token == expected, "linear sample differs from its distribution");
+      Expect(fast.rng_state() == reference.rng_state(),
+             "linear sample advanced the RNG differently");
+      (reference.rng_state() == before ? single : draws) += 1;
+      fast.Accept(token);
+      reference.Accept(expected);
+    }
+  }
+  Expect(draws > 600 && single > 30, "linear sample cases not covered");
+}
+
 int main() {
+  TestLinearSampleMatchesDistribution();
+  TestConstrainedTopKMatchesMaskedRow();
+  TestBlockMaximum();
   TestRawLogprobs();
   TestReasoningBudgetForcesTheEnd();
+  TestReasoningBudgetWaitsForOpener();
   TestEarlyEndAndNoBudget();
   TestReasoningBudgetMatchesLlamaCpp();
   TestReasoningBudgetKeepsLiteralAnswer();
   TestReasoningBudgetWithGrammar();
+  TestReasoningBudgetFollowsGrammarEnd();
   TestCompactTargetContract();
   TestTopPOverLargeVocabularyMatchesDefinition();
   std::cout << "sampling_test passed\n";

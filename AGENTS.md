@@ -5,7 +5,7 @@
 Production packages target Linux x86-64 AMD Strix Halo (`gfx1151`); Windows
 is a supported native build target for development. CMake owns
 compiler flags, dependencies and installation; Nix supplies the pinned toolchain.
-Linux source-build prerequisites are in [README.md](README.md#build-from-source).
+Linux source-build prerequisites are in [docs/install.md](docs/install.md#build-from-source).
 
 ```sh
 nix build                              # development package, all discovered extensions
@@ -23,6 +23,12 @@ cmake --build --preset release --parallel 4
 Stage only task-owned paths before Nix builds; flakes include tracked files.
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
+
+For NPU designs, keep repeated runtime work in IRON `range_` loops; Python
+`range` expands the IR and can make verification and generated C++ compilation
+expensive. Time a cold affected-design build as well as cache reuse. Preserve
+verification and compiler optimization; check phase layouts and emitted
+instructions against the original. See [docs/internal/npu.md](docs/internal/npu.md).
 
 ## Focused tests
 
@@ -53,12 +59,13 @@ The same CMake/CTest commands work outside Nix. `cmake --build --preset pr`
 runs the focused contract subset after configuring `cpu-test`; `nix flake check`
 runs the canonical CPU/repository gate. Full CPU checks,
 sanitisers, GPU/operator/model checks and H3 quality tools remain available
-locally; see [docs/TESTING.md](docs/TESTING.md). Do not run full model sweeps,
+locally; see [docs/internal/testing.md](docs/internal/testing.md). Do not run full model sweeps,
 video generation or duplicate suites for routine edits. A missing-model skip
 is not a quality pass. Broaden checks when shared behavior changes or failures
 expose risk.
 
-Text API functional/regression tests live in [tests/functional/](tests/functional/README.md).
+Text API functional/regression tests live in [tests/functional/](tests/functional/README.md);
+follow [tests/functional/AGENTS.md](tests/functional/AGENTS.md) when adding or changing them.
 Select suites explicitly. Model-specific changes need the affected model/modes;
 use all four profiles only for shared behavior changes. Run correctness on the
 candidate; use main for matched affected timing controls and suspected regressions,
@@ -91,6 +98,8 @@ quality; successful optimizations become the default, without extra switches.
 ## Development
 
 - Keep model code, tests, tools and numerical contracts with their model.
+- Follow [src/core/rust/AGENTS.md](src/core/rust/AGENTS.md) for Rust components.
+- Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.
 - Use the shared Qwen control-token constants for framing; see
   [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their definitions
   when reviewing or changing behavior, and keep reference fixtures independent.
@@ -104,7 +113,7 @@ quality; successful optimizations become the default, without extra switches.
 - Use one canonical long option and backend name per behavior; avoid aliases.
 - Use `gh` for GitHub operations after checking `gh auth status`.
 - Follow Conventional Commits with a single-line message. Title pull requests
-  according to [the release policy](docs/RELEASING.md); squash merging retains
+  according to [the release policy](docs/internal/releasing.md); squash merging retains
   that title on `main`. Mark breaking changes with `!` in the title, and leave
   version and changelog updates to the release workflow.
 - Prefer `jj` when available (`jj version`); otherwise use Git.
@@ -113,6 +122,9 @@ quality; successful optimizations become the default, without extra switches.
   forwarded core/cache headers), the metadata schema and public CMake contracts
   require an `ext-api` PR label and one new, uniquely named Markdown record under
   `include/gufo/ext/changes/<major>.<minor>/` when declarations/contracts change.
+  Paths reachable only through the no-promise `experimental/` and `families/`
+  headers (generated `include/gufo/ext/NO_PROMISE`) stay in `SURFACE` and the
+  build ID but need no label or record; shared paths keep the rule.
   Records are permanent and immutable. CMake derives the API revision from the
   active series in `include/gufo/ext/api-series.json` plus its revision-record
   count. The `baseline.md` record documents the initial contracts without advancing
@@ -125,5 +137,5 @@ quality; successful optimizations become the default, without extra switches.
   and add a record in the new series, retaining all historical records. Extension
   API and the future experimental flake `extensions` argument are excluded from Gufo's
   release compatibility surface; CLI/HTTP/public existing flake breaks still
-  require `!`. See [the release policy](docs/RELEASING.md).
+  require `!`. See [the release policy](docs/internal/releasing.md).
 - Follow the user's remote workflow and preserve unrelated work.

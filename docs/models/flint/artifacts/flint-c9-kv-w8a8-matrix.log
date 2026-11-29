@@ -1,0 +1,57 @@
+# C9 KV-projection W8A8 dispatch: shipped W8A8 vs mmq dense at attn_kv(512x2048)
+# and shexp_gu(1024x2048), 8 reps, batches {512,1024,2048,4096} (redacted)
+# host: gfx1151 Strix Halo, exclusive GPU, 2026-10-29. tools/bench/
+# flint_w8a8_bench.hip (production prefill_quant_gemm.hip included directly),
+# bench binary /tmp/flint_w8a8_bench SHA-256 prefix 54731d072c24f9eb, built at
+# rev 0371a1fd + bench tooling. Maxrel/relL2 compare both candidates against
+# the bench's exact dequantized reference (same Q8_0 weights, same tiled Q8_1
+# activations); nan_ref/nan_mmq count non-finite entries on either side.
+# NOTE: this bench's weight writer previously packed 36-byte float-scale blocks
+# against the kernels' packed 34-byte block_q8_0, which corrupted every pre-fix
+# run (deterministic +/-1e-38/NaN, content-independent); the fix is part of
+# this commit and all numbers below/post-fix stand.
+START 2026-10-29T22:38:10+08:00 name=c9fix inner_timeout=420s pid=54979 pgid=54979
+CMD: env FLINT_W8A8_SHAPES=attn_kv,shexp_gu FLINT_W8A8_KEEP=_none_ /tmp/flint_w8a8_bench 8 512 1024 2048 4096
+
+=== [gpu_exclusive] captured serve command for respawn -> /tmp/gufo_serve_cmdline ===
+
+=== [gpu_exclusive] stopping gufo serve (pid 54218) ===
+
+=== [gpu_exclusive] server stopped; VRAM released ===
+
+=== [gpu_exclusive] running benchmark: env FLINT_W8A8_SHAPES=attn_kv,shexp_gu FLINT_W8A8_KEEP=_none_ /tmp/flint_w8a8_bench 8 512 1024 2048 4096 ===
+
+attn_kv  m=512 k=2048 batch=512  (1.1 GFLOP/call)
+  shipped                     0.097 ms    11.1 TF/s   (baseline)
+  mmq dense                   0.063 ms    17.0 TF/s    +53.2%  maxrel=1.013e-04 relL2=3.444e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 36028797018963967 row 511) rows[18446744073709551615..0]
+
+shexp_gu m=1024 k=2048 batch=512  (2.1 GFLOP/call)
+  shipped                     0.093 ms    23.0 TF/s   (baseline)
+  mmq dense                   0.203 ms    10.6 TF/s    -54.1%  maxrel=9.239e-05 relL2=2.343e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 18014398509481983 row 1023) rows[18446744073709551615..0]
+
+attn_kv  m=512 k=2048 batch=1024  (2.1 GFLOP/call)
+  shipped                     0.092 ms    23.4 TF/s   (baseline)
+  mmq dense                   0.192 ms    11.2 TF/s    -52.2%  maxrel=1.134e-04 relL2=5.423e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 36028797018963967 row 511) rows[18446744073709551615..0]
+
+shexp_gu m=1024 k=2048 batch=1024  (4.3 GFLOP/call)
+  shipped                     0.151 ms    28.4 TF/s   (baseline)
+  mmq dense                   0.257 ms    16.7 TF/s    -41.0%  maxrel=1.022e-04 relL2=4.802e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 18014398509481983 row 1023) rows[18446744073709551615..0]
+
+attn_kv  m=512 k=2048 batch=2048  (4.3 GFLOP/call)
+  shipped                     0.155 ms    27.7 TF/s   (baseline)
+  mmq dense                   0.222 ms    19.4 TF/s    -30.2%  maxrel=1.044e-04 relL2=4.727e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 36028797018963967 row 511) rows[18446744073709551615..0]
+
+shexp_gu m=1024 k=2048 batch=2048  (8.6 GFLOP/call)
+  shipped                     0.300 ms    28.7 TF/s   (baseline)
+  mmq dense                   0.395 ms    21.7 TF/s    -24.2%  maxrel=1.041e-04 relL2=4.957e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 18014398509481983 row 1023) rows[18446744073709551615..0]
+
+attn_kv  m=512 k=2048 batch=4096  (8.6 GFLOP/call)
+  shipped                     0.309 ms    27.8 TF/s   (baseline)
+  mmq dense                   0.669 ms    12.8 TF/s    -53.9%  maxrel=1.022e-04 relL2=4.491e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 36028797018963967 row 511) rows[18446744073709551615..0]
+
+shexp_gu m=1024 k=2048 batch=4096  (17.2 GFLOP/call)
+  shipped                     0.579 ms    29.7 TF/s   (baseline)
+  mmq dense                   1.023 ms    16.8 TF/s    -43.4%  maxrel=1.024e-04 relL2=4.722e-06 nan_ref=0 nan_mmq=0 first=18446744073709551615(tok 18014398509481983 row 1023) rows[18446744073709551615..0]
+
+=== [gpu_exclusive] done (benchmark exit 0) ===
+END 2026-10-29T22:38:16+08:00 rc=0

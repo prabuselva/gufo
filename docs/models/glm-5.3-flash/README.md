@@ -9,7 +9,7 @@ self-regression fixture (see [BENCHMARKS.md](BENCHMARKS.md#fixtures));
 `gufo serve` registration and decode tuning are still open. Track
 progress in [PLAN.md](PLAN.md) and the engine design in
 [IMPLEMENTATION.md](IMPLEMENTATION.md). The shared technique catalogue for
-kernel work is [../../COMMON_OPTIMIZATION_STRIX_HALO.md](../../COMMON_OPTIMIZATION_STRIX_HALO.md).
+kernel work is [../../internal/common-optimization-strix-halo.md](../../internal/common-optimization-strix-halo.md).
 
 This model combines almost every component Gufo already ships: the
 DeepSeek-V4 family engine (MLA, mHC, DSA indexer, MoE) and the Flash-Next
@@ -82,5 +82,5 @@ banned (55× slower per MAC on gfx1151).
 - [ ] Phase 4 — long-context objectives, quality and benchmark docs
 
 [BENCHMARKS.md](BENCHMARKS.md) carries the llama.cpp reference timings and
-the fixture provenance contract. No [QUALITY.md](QUALITY.md) yet: a
+the fixture provenance contract. No `QUALITY.md` yet: a
 missing-model skip is not a quality pass.

@@ -18,6 +18,7 @@
 #include "src/core/reasoning.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "staging/integration/staging_dialects.hpp"
 #include "staging/models/gemma4/cli_runner.hpp"
 #include "staging/models/glm5_next/cli_runner.hpp"
 #include "staging/models/ling3_0/cli_runner.hpp"
@@ -129,6 +130,7 @@ int RejectOnCpu(std::string_view name,
 std::optional<int> StagingRunPrompt(
     const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     std::chrono::steady_clock::time_point model_load_start) {
+  server::RegisterStagingToolDialects();
 #if defined(ENGINE_ENABLE_HIP)
   if (models::gemma4::IsGemma4(reader)) {
     return models::gemma4::RunGemma4Prompt(opt, reader, model_load_start);
@@ -179,6 +181,7 @@ std::optional<int> StagingRunPrompt(
 std::optional<int> StagingRunChat(
     const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     std::chrono::steady_clock::time_point model_load_start) {
+  server::RegisterStagingToolDialects();
 #if defined(ENGINE_ENABLE_HIP)
   if (models::gemma4::IsGemma4(reader)) {
     return models::gemma4::RunGemma4Chat(opt, reader, model_load_start);
@@ -209,6 +212,7 @@ std::optional<int> StagingRunBenchmark(
     const ext::TextBenchOptions& opt,
     const std::shared_ptr<const core::GgufReader>& reader,
     std::chrono::steady_clock::time_point model_load_start) {
+  server::RegisterStagingToolDialects();
 #if defined(ENGINE_ENABLE_HIP)
   if (models::qwen36_a3b::IsQwen36A3B(*reader)) {
     return models::qwen36_a3b::RunQwen36A3BBenchmark(opt, reader,

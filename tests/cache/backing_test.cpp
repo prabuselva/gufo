@@ -16,13 +16,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "src/core/hip/committed_backing.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "tests/cache/fake_adapter.hpp"
 
@@ -589,6 +592,55 @@ void OnDemandBacking() {
   exact.GrowAhead(std::numeric_limits<std::size_t>::max());
   exact.WaitForGrowth();
   assert(exact.BlockCount() == many);
+  // A larger reserve asked while the ahead thread still grows a smaller one
+  // raises its target instead of being dropped. The first segment is held
+  // until the raise is asked, so the thread is still growing then.
+  std::atomic<bool> segment_asked{}, segment_open{};
+  cache::ResourceLedger raised_ledger(Limits(many_capacity));
+  hip::CommittedBackingPool raised(raised_ledger,
+                                   {many_capacity, block_bytes, many_headroom,
+                                    3 * block_bytes, [&](std::size_t) {
+                                      segment_asked.store(true);
+                                      while (!segment_open.load())
+                                        std::this_thread::yield();
+                                      return true;
+                                    }});
+  raised.GrowAhead(3 * block_bytes);
+  while (!segment_asked.load())
+    std::this_thread::yield();
+  raised.GrowAhead(9 * block_bytes);
+  segment_open.store(true);
+  raised.WaitForGrowth();
+  assert(raised.BlockCount() == 9);
+  raised.GrowAhead(3 * block_bytes);
+  raised.WaitForGrowth();
+  assert(raised.BlockCount() == 9);
+  // A restore's worker waits for the reserve without a lock: while it does,
+  // and the thread still grows, the serving thread asks for more unblocked.
+  std::atomic<bool> waited_asked{}, waited_open{}, waited{};
+  cache::ResourceLedger waited_ledger(Limits(many_capacity));
+  hip::CommittedBackingPool waiting(waited_ledger,
+                                    {many_capacity, block_bytes, many_headroom,
+                                     3 * block_bytes, [&](std::size_t) {
+                                       waited_asked.store(true);
+                                       while (!waited_open.load())
+                                         std::this_thread::yield();
+                                       return true;
+                                     }});
+  waiting.WaitWhileGrowingAhead();
+  waiting.GrowAhead(3 * block_bytes);
+  while (!waited_asked.load())
+    std::this_thread::yield();
+  std::thread waiter([&] {
+    waiting.WaitWhileGrowingAhead();
+    waited.store(true);
+  });
+  waiting.GrowAhead(6 * block_bytes);
+  assert(!waited.load() && waiting.BlockCount() == 0);
+  waited_open.store(true);
+  waiter.join();
+  assert(waited.load() && waiting.BlockCount() == 6);
+  waiting.WaitWhileGrowingAhead();
 }
 void HeapReserveSegments() {
   // #781: 2.9 GiB of heap free, where registered pages are not charged.
@@ -661,6 +713,11 @@ void CaptureCapacity() {
   const auto physical = allocations.load(), host = host_allocations.load();
   assert(pool.CanFit(capture));
   assert(pool.CanFit({}));
+  // Budget that payloads outside the pool hold (rows sharing session pages)
+  // is capacity the pool cannot grow into: the capture needs four blocks.
+  assert(pool.CanFit(capture, 2 * block_bytes));
+  assert(!pool.CanFit(capture, 2 * block_bytes + 1));
+  assert(!pool.CanFit(capture, std::numeric_limits<std::size_t>::max()));
   // Capacity checks must neither commit pages nor allocate metadata.
   assert(pool.BlockCount() == 0 && ledger.Snapshot() == before);
   assert(allocations.load() == physical && host_allocations.load() == host);
@@ -1147,7 +1204,33 @@ void LargeBacking() {
   fail_alloc = false;
   assert(ledger.Snapshot().total_bytes == 0);
 }
+// The hooks' transfer_streams sets how many streams the resources lease, and
+// the default keeps the previous 64.
+void ConfiguredTransferStreams() {
+  const auto leased = [](std::optional<std::size_t> count) {
+    cache::ResourceLedger ledger{{1ULL << 30, 1ULL << 30, 0, 1ULL << 30}};
+    hip::ComponentCacheHooks hooks{[] { return std::size_t{1} << 30; },
+                                   [](std::string_view) {},
+                                   [](std::string_view) {}};
+    if (count)
+      hooks.transfer_streams = *count;
+    auto resources = hip::CreateHipComponentCacheResources(
+        std::make_unique<cache::testing::FakeAdapter>(), ledger, hooks);
+    std::vector<std::unique_ptr<cache::Stream>> streams;
+    while (auto stream = resources->stream())
+      streams.push_back(std::move(stream));
+    const auto size = streams.size();
+    streams.clear();
+    assert(resources->stream());
+    return size;
+  };
+  assert(leased(1) == 1);
+  assert(leased(3) == 3);
+  assert(leased(std::nullopt) == 64);
+  Throws<std::invalid_argument>([&] { (void)leased(0); });
+}
 }  // namespace
+
 int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--deny-long-term-pins") == 0) {
     // Match restrictive container policies in this process only, before HIP
@@ -1187,10 +1270,11 @@ int main(int argc, char** argv) {
   LongTermPagePins();
   PopulationFailure();
   LargeBacking();
+  ConfiguredTransferStreams();
   std::puts(
       "PASS: precommitted and on-demand blocks, accounting, racing "
       "borrowers, pinned lifetime, bounded copies, leases and failure "
-      "drains");
+      "drains, configured transfer streams");
   if (pins_denied)
     std::puts("PASS: restricted io_uring retains registered cache backing");
 }

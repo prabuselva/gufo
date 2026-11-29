@@ -49,7 +49,7 @@ Objective: load the real IQ1_M shards and produce correct CPU logits.
 
 ## Phase 2 — GPU kernels (staging, then promote)
 
-Port, do not invent (see [../../COMMON_OPTIMIZATION_STRIX_HALO.md](../../COMMON_OPTIMIZATION_STRIX_HALO.md)):
+Port, do not invent (see [../../internal/common-optimization-strix-halo.md](../../internal/common-optimization-strix-halo.md)):
 
 | Component | Source kernel family | GLM-specific change |
 | --- | --- | --- |
@@ -218,7 +218,7 @@ fixtures byte-identical (or the recorded oracle budget re-approved).
 ## Phase 4 — Long context, speculation, multimodal
 
 1. 1M-context objectives: latent KV 13.8 KB/token + indexer pool math in
-   [KV-CACHE.md](../../KV-CACHE.md) style; confirm indexer build cost at
+   [cache.md](../../internal/cache.md) style; confirm indexer build cost at
    128K/1M against `a·n + b·n²` fits.
 2. MTP nextn (1 layer) wired 2026-11-15: adaptive k ≤ 4 chain like
    Flash-Next's policy, greedy-lossless, +15.6 % serve decode median —
@@ -226,7 +226,7 @@ fixtures byte-identical (or the recorded oracle budget re-approved).
    [BENCHMARKS.md](BENCHMARKS.md).
 3. Vision: `glm5v` projector + 24-layer ViT as a follow-up (qwen-image
    pattern), out of scope for the text gates.
-4. Then add [BENCHMARKS.md](BENCHMARKS.md)/[QUALITY.md](QUALITY.md),
+4. Then add [BENCHMARKS.md](BENCHMARKS.md)/`QUALITY.md`,
    functional tests in `tests/functional/`, and ctest goldens; select the
    affected profiles only.
 

@@ -1,0 +1,48 @@
+# C7 native/depth-matched sweep (redacted to basenames), host: gfx1151 Strix Halo, exclusive GPU
+# rev 062c616d, binary build/release/gufo, gufo-bench scope, 2026-10-29
+## sweep1 full-prompt contexts
+rev 062c616d
+=== RUN ctx2048 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |             pp2048 |       2677.90 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.05 ± 0.00 |
+=== RUN ctx8192 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |             pp8192 |       2159.85 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         41.81 ± 0.00 |
+=== RUN ctx16384 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |            pp16384 |       1628.35 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.69 ± 0.00 |
+=== RUN ctx32768 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |            pp32768 |       1077.38 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.66 ± 0.00 |
+=== RUN ctx65536 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |            pp65536 |        642.31 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.22 ± 0.00 |
+=== RUN ctx131072 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |           pp131072 |        332.55 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.37 ± 0.00 |
+## sweep2 llama-bench-matched (pp512 @ depth=ctx-640, tg128 @ frontier)
+rev 062c616d
+=== RUN ctx2048 depth1408 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |             pp1408 |       2529.96 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              pp512 |       2043.02 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         41.81 ± 0.00 |
+=== RUN ctx8192 depth7552 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |             pp7552 |       2178.28 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              pp512 |       2056.97 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.40 ± 0.00 |
+=== RUN ctx16384 depth15744 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |            pp15744 |       1639.22 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              pp512 |       2013.30 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         41.74 ± 0.00 |
+=== RUN ctx32768 depth32128 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |            pp32128 |       1081.08 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              pp512 |       2004.04 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.80 ± 0.00 |
+=== RUN ctx65536 depth64896 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |            pp64896 |        606.95 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              pp512 |       1960.51 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         42.52 ± 0.00 |
+=== RUN ctx131072 depth130432 ===
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |           pp130432 |        334.44 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              pp512 |       1966.43 ± 0.00 |
+| Flint Preview                    |  39.40 GiB | ROCm (HIP) |              tg128 |         41.26 ± 0.00 |

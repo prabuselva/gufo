@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/base64.hpp"
 #include "src/core/json.hpp"
 
 namespace gufo::server {
@@ -68,24 +69,6 @@ HttpResponse BadRequest(std::string message, std::string code) {
   return Error(400, std::move(message), std::move(code));
 }
 
-std::string Base64(std::span<const std::uint8_t> bytes) {
-  constexpr std::string_view alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string output;
-  output.reserve((bytes.size() + 2U) / 3U * 4U);
-  for (std::size_t i = 0; i < bytes.size(); i += 3U) {
-    const std::uint32_t word =
-        (std::uint32_t{bytes[i]} << 16U) |
-        (i + 1U < bytes.size() ? std::uint32_t{bytes[i + 1U]} << 8U : 0U) |
-        (i + 2U < bytes.size() ? std::uint32_t{bytes[i + 2U]} : 0U);
-    output += alphabet[(word >> 18U) & 63U];
-    output += alphabet[(word >> 12U) & 63U];
-    output += i + 1U < bytes.size() ? alphabet[(word >> 6U) & 63U] : '=';
-    output += i + 2U < bytes.size() ? alphabet[word & 63U] : '=';
-  }
-  return output;
-}
-
 /// Little-endian IEEE-754 binary32, as OpenAI's base64 format specifies.
 std::string EncodeBase64Floats(std::span<const float> values) {
   std::vector<std::uint8_t> bytes;
@@ -96,7 +79,7 @@ std::string EncodeBase64Floats(std::span<const float> values) {
       bytes.push_back(static_cast<std::uint8_t>((bits >> shift) & 0xFFU));
     }
   }
-  return Base64(bytes);
+  return core::EncodeBase64(bytes);
 }
 
 /// Shortest decimal text that parses back to the same float.
@@ -116,22 +99,18 @@ void AppendFloats(std::string* out, std::span<const float> values) {
 }
 
 /// Matryoshka truncation keeps the leading components and renormalizes them.
-/// Returns false when the prefix has no usable norm.
-bool TruncateAndNormalize(std::span<const float> full, std::size_t dimensions,
+/// The service has already checked that the prefix has a usable norm.
+void TruncateAndNormalize(std::span<const float> full, std::size_t dimensions,
                           std::vector<float>* out) {
   double sum = 0.0;
   for (std::size_t i = 0; i < dimensions; ++i) {
     sum += static_cast<double>(full[i]) * static_cast<double>(full[i]);
-  }
-  if (!(sum > 0.0) || !std::isfinite(sum)) {
-    return false;
   }
   const double scale = 1.0 / std::sqrt(sum);
   out->resize(dimensions);
   for (std::size_t i = 0; i < dimensions; ++i) {
     (*out)[i] = static_cast<float>(static_cast<double>(full[i]) * scale);
   }
-  return true;
 }
 
 /// Whether a base64 `multimodal_data` file looks like audio, as llama.cpp's
@@ -551,7 +530,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
   EmbeddingBatch batch;
   std::string error;
   switch (service.EmbedInputs(inputs, request.is_cancelled, &batch, &error,
-                              options)) {
+                              options, dimensions)) {
     case EmbeddingStatus::kOk:
       break;
     case EmbeddingStatus::kCancelled:
@@ -576,15 +555,7 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
     case EmbeddingStatus::kDeviceLost:
       return Error(503, "GPU device lost; restart the server", "device_lost");
   }
-  if (request.is_cancelled && request.is_cancelled()) {
-    return Error(499, "embedding request cancelled", "cancelled");
-  }
 
-  if (batch.embeddings.size() != inputs.size() ||
-      batch.token_counts.size() != inputs.size()) {
-    return Error(500, "embedding runtime returned an inconsistent batch",
-                 "embedding_failed");
-  }
   std::size_t prompt_tokens = 0;
   for (const std::size_t count : batch.token_counts) {
     prompt_tokens += count;
@@ -596,21 +567,8 @@ HttpResponse Embed(const HttpRequest& request, EmbeddingService& service,
   std::vector<float> truncated;
   for (std::size_t index = 0; index < batch.embeddings.size(); ++index) {
     std::span<const float> values = batch.embeddings[index];
-    if (values.empty()) {
-      return Error(500, "embedding runtime returned an empty embedding",
-                   "embedding_failed");
-    }
-    for (const float value : values) {
-      if (!std::isfinite(value)) {
-        return Error(500, "embedding runtime returned a non-finite value",
-                     "embedding_failed");
-      }
-    }
     if (dimensions != 0 && dimensions < values.size()) {
-      if (!TruncateAndNormalize(values, dimensions, &truncated)) {
-        return Error(500, "embedding cannot be truncated to the requested size",
-                     "embedding_failed");
-      }
+      TruncateAndNormalize(values, dimensions, &truncated);
       values = truncated;
     }
     if (index != 0) {

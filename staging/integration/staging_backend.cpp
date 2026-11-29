@@ -5,6 +5,7 @@
 #include <memory>
 #include <utility>
 
+#include "staging/integration/staging_dialects.hpp"
 #include "staging/models/flint/engine.hpp"
 #include "staging/models/flint/serve_runner.hpp"
 #include "staging/models/gemma4/engine.hpp"
@@ -37,6 +38,7 @@ std::optional<StagingLoadedModel> StagingLoadModel(
     const TextDiskCacheConfig& disk_cache_config,
     const std::string& vision_model_path, std::uint32_t attn_window,
     std::uint32_t attn_sink, std::string* error) {
+  RegisterStagingToolDialects();
   const auto architecture =
       reader.GetMetadataString("general.architecture").value_or("");
   if (architecture != "qwen35moe" && architecture != "gemma4" &&
