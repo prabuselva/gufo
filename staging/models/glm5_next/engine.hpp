@@ -18,7 +18,7 @@
 namespace gufo::core {
 class GgufReader;
 class Image;
-}
+}  // namespace gufo::core
 
 namespace gufo::models::glm5_next {
 
@@ -48,7 +48,7 @@ class Session;
 /// conv rings and recurrent states, latent MLA rows, indexer pool) lives in
 /// the one session object, so the model supports exactly one session.
 class Model final : public std::enable_shared_from_this<Model> {
- public:
+public:
   ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
@@ -60,10 +60,8 @@ class Model final : public std::enable_shared_from_this<Model> {
   [[nodiscard]] std::shared_ptr<Session> CreateSession(
       std::uint32_t max_context, std::string* error_msg = nullptr);
 
-  [[nodiscard]] std::vector<std::int32_t> Tokenize(
-      std::string_view text) const;
-  [[nodiscard]] std::string Decode(
-      std::span<const std::int32_t> tokens) const;
+  [[nodiscard]] std::vector<std::int32_t> Tokenize(std::string_view text) const;
+  [[nodiscard]] std::string Decode(std::span<const std::int32_t> tokens) const;
   [[nodiscard]] std::string TokenText(std::int32_t token) const;
   [[nodiscard]] std::int32_t EosToken() const noexcept;
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept;
@@ -80,10 +78,10 @@ class Model final : public std::enable_shared_from_this<Model> {
   /// Cache bytes one session consumes at `context` (caches plus the
   /// capacity-sized selection scratch).
   [[nodiscard]] std::size_t SessionBytes(std::uint32_t context) const noexcept;
+  /// Tokens one prefill pass runs (the executor's chunk width).
+  [[nodiscard]] std::uint32_t PrefillChunk() const noexcept;
   /// The executor scratch is allocated at Load; nothing is deferred.
-  [[nodiscard]] std::size_t DeferredScratchBytes() const noexcept {
-    return 0;
-  }
+  [[nodiscard]] std::size_t DeferredScratchBytes() const noexcept { return 0; }
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] const GlmTokenizer& tokenizer() const noexcept {
     return *tokenizer_;
@@ -97,13 +95,13 @@ class Model final : public std::enable_shared_from_this<Model> {
   [[nodiscard]] vision::PreparedPrompt EncodeChatVision(
       std::span<const tokenization::ChatMessage> messages,
       std::span<const tokenization::ChatTool> tools,
-      const ChatRenderOptions& options,
-      const std::vector<core::Image>& images, std::string* error_msg) const;
+      const ChatRenderOptions& options, const std::vector<core::Image>& images,
+      std::string* error_msg) const;
 
   /// True when a `glm5v` vision tower was loaded and image prompts work.
   [[nodiscard]] bool HasVision() const noexcept { return vision_ != nullptr; }
 
- private:
+private:
   friend class Session;
   Model() = default;
 
@@ -118,13 +116,33 @@ class Model final : public std::enable_shared_from_this<Model> {
   std::weak_ptr<Session> live_session_;
 };
 
+/// The live device planes backing one session's caches, in creation order:
+/// `latent`/`pool` hold one plane per DSA layer (latent rows are
+/// `kv_lora_rank` binary16 values, pool rows the `[ik | gate]` pairs of
+/// `2 * indexer_key_len` F32 values) and the draft block's pair last, when
+/// the artifact ships it; `conv`/`kda` hold one plane per KDA layer with
+/// fixed per-layer sizes. Raw pointers keep HIP types out of this header;
+/// the component-cache adapter copies through them.
+struct SessionCacheViews {
+  std::uint32_t capacity{0};
+  std::vector<void*> latent;
+  std::vector<void*> pool;
+  std::vector<void*> conv;
+  std::vector<void*> kda;
+  std::size_t conv_bytes{0};
+  std::size_t state_bytes{0};
+  /// Writable device row for the draft block's seed hidden (the trunk's
+  /// last-row normed output); null only if no trunk scratch exists.
+  void* draft_hidden{nullptr};
+};
+
 /// One conversation's context. Sync feeds a prompt (appending the tail the
 /// session has not seen yet); the caches cannot be truncated mid-history, so
 /// any prompt divergence resets and replays it. Evaluate appends one token.
 /// The logits of the last token are kept in host order (the executor leaves
 /// them on the device; Sync/Evaluate copy them once at the end of the pass).
 class Session final {
- public:
+public:
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -167,9 +185,8 @@ class Session final {
                                 std::string* error_msg = nullptr,
                                 bool stop_at_eos = true);
   [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ && pending_token_ < 0
-               ? std::span<const float>(logits_)
-               : std::span<const float>{};
+    return valid_ && pending_token_ < 0 ? std::span<const float>(logits_)
+                                        : std::span<const float>{};
   }
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept {
@@ -192,7 +209,34 @@ class Session final {
   /// block entirely.
   void SetMtpEnabled(bool enabled);
 
- private:
+  /// Number of tokens in the session's token ledger (`ContextSize` semantics
+  /// while the session is valid). The component-cache runner compares it
+  /// against its tracked position to detect a restored session whose caches
+  /// were installed but whose ledger was rewound to empty.
+  [[nodiscard]] std::size_t TokenLedgerSize() const noexcept {
+    return tokens_.size();
+  }
+
+  /// The live device cache planes of this session for the component cache.
+  /// `draft_hidden` is the executor's writable seed row, valid even before
+  /// the session's first run.
+  [[nodiscard]] SessionCacheViews CacheViews() const;
+
+  /// Installs a restored frontier as the session state: rewinds the cache
+  /// cursors to `rows` committed tokens, clears the token ledger and the
+  /// deferred correction, and loads the frontier logits (`logits_count` may
+  /// be 0, leaving `Logits()` empty until the next pass). The adapter has
+  /// already installed the device rows, KDA state and draft hidden.
+  void AdoptRestoredFrontier(std::uint32_t rows, const float* logits,
+                             std::uint32_t logits_count);
+
+  /// Seeds the empty ledger of a restored session with the prompt prefix the
+  /// restored frontier covers, so the next Sync appends its tail instead of
+  /// treating the empty ledger as an early divergence and replaying the
+  /// whole prompt. Throws unless the cache position matches the prefix.
+  void AdoptKnownPrefix(std::span<const std::int32_t> known);
+
+private:
   friend class Model;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> state,
           std::uint32_t max_context);

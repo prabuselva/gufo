@@ -365,6 +365,28 @@ std::size_t Executor::SessionBytes(std::uint32_t max_context) const noexcept {
   return bytes;
 }
 
+void Executor::RefreshF16Mirrors(Session& session, std::uint32_t rows,
+                                 std::uint32_t mtp_rows) const {
+  const Config& c = model_.config();
+  const std::size_t kv_row =
+      static_cast<std::size_t>(c.num_kv_heads) * c.head_dim;
+  if (rows != 0) {
+    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+      if (c.IsLinearLayer(il)) {
+        continue;
+      }
+      KvCacheWriteF16(session.k_cache_[il], session.v_cache_[il],
+                      session.k_cache_f16_[il], session.v_cache_f16_[il], 0,
+                      static_cast<std::size_t>(rows) * kv_row, nullptr);
+    }
+  }
+  if (mtp_rows != 0 && session.has_mtp_) {
+    KvCacheWriteF16(session.mtp_k_cache_, session.mtp_v_cache_,
+                    session.mtp_k_cache_f16_, session.mtp_v_cache_f16_, 0,
+                    static_cast<std::size_t>(mtp_rows) * kv_row, nullptr);
+  }
+}
+
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                            std::uint32_t max_context,
                                            std::string* error_msg,

@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -15,9 +16,13 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/adapter.hpp"
+#include "src/cache/identity.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
+#include "staging/models/flint/cache_adapter.hpp"
 #include "staging/models/flint/chat_template.hpp"
 
 namespace gufo::models::flint {
@@ -30,7 +35,8 @@ using server::TextPromptContext;
 using server::TextRunnerState;
 using server::TextRunnerToken;
 
-constexpr std::string_view kFlintStateAbi = "flint-rocm-session-v1";
+constexpr std::string_view kFlintStateAbi = "flint-cache-v1";
+constexpr std::size_t kPrefillChunk = 4096;
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -52,19 +58,46 @@ std::vector<std::int32_t> EngineTokens(
   return converted;
 }
 
+/// Canonical compatibility bytes: the restored state's meaning depends on the
+/// artifact, its architecture scalars and the serving context, so two loads
+/// only share cached rows when every one of them matches.
+cache::Identity FlintCompatibilityIdentity(const Model& model,
+                                           std::uint32_t max_context) {
+  const Config& c = model.config();
+  cache::Identity id;
+  const auto put = [&id](std::uint64_t value) {
+    for (int i = 0; i < 8; ++i)
+      id.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu));
+  };
+  for (const char ch : kFlintStateAbi)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  const std::string name = model.ModelName();
+  for (const char ch : name)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  put(c.num_layers);
+  put(c.vocab_size);
+  put(c.AttentionKvDim());
+  put(c.head_dim);
+  put(c.context_length);
+  put(max_context);
+  return id;
+}
+
+/// A runner state bound to the cache's execution slot. The component cache
+/// owns the slot and drives restore/capture through the adapter; the state
+/// only drives generation on the slot's session and releases the slot back to
+/// the adapter when the host discards it.
 class FlintTextRunnerState final : public TextRunnerState {
 public:
-  FlintTextRunnerState(const std::shared_ptr<Model>& model,
-                       std::uint32_t max_context) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Flint session: " + error);
-    }
-  }
+  FlintTextRunnerState(Session& session, cache::Adapter& adapter,
+                       cache::Slot& slot)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        position_(session.Position()) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
+    (void)adapter_->Invalidate(*slot_);
     position_ = 0;
   }
 
@@ -73,7 +106,9 @@ public:
   void set_position(std::size_t position) noexcept { position_ = position; }
 
 private:
-  std::shared_ptr<Session> session_;
+  Session* session_;
+  cache::Adapter* adapter_;
+  cache::Slot* slot_;
   std::size_t position_{0};
 };
 
@@ -94,12 +129,13 @@ const FlintTextRunnerState& RequireFlintState(const TextRunnerState& state) {
 }
 
 /// Serial runner for Flint. The model owns one shared executor whose KV
-/// caches hold the only session state, so the pool creates exactly one
-/// session.
+/// caches hold the only session state, so the cache creates exactly one slot.
 class FlintTextRunner final : public TextModelRunner {
 public:
   FlintTextRunner(std::shared_ptr<Model> model, std::uint32_t max_context)
-      : model_(std::move(model)), max_context_(max_context) {}
+      : model_(std::move(model)),
+        max_context_(max_context),
+        identity_(FlintCompatibilityIdentity(*model_, max_context)) {}
 
   // Grammar-constrained decoding needs token-level pieces: a greedy-merge
   // tokenizer otherwise hides the native delimiters behind merges the
@@ -122,16 +158,18 @@ public:
         .capabilities =
             server::TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = false,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0u,
                 .prefix_reuse = true,
+                .prefill_alignment = 1,
             },
-        .persistence = std::nullopt,
+        .scheduling =
+            ext::TextSchedulingProfile{
+                .pass_tokens =
+                    std::min<std::size_t>(kPrefillChunk, max_context_),
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
     };
   }
 
@@ -159,6 +197,33 @@ public:
         {.kind = server::TextExecutionPlanKind::kSerial, .physical_width = 1}};
   }
 
+  [[nodiscard]] std::unique_ptr<server::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t) const override {
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<FlintCacheAdapter>(model_, max_context_, identity_),
+        ledger,
+        {[] { return server::HostSnapshotCeilingBytes(); },
+         [](std::string_view) {}, [](std::string_view) {}});
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& flint = dynamic_cast<FlintCacheAdapter&>(adapter);
+    return std::make_unique<FlintTextRunnerState>(flint.GetSession(slot),
+                                                  adapter, slot);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    RequireFlintState(state).set_position(position);
+  }
+
+  [[nodiscard]] bool HasDecodeFrontier(
+      const TextRunnerState& state) const override {
+    return !RequireFlintState(state).session().Logits().empty();
+  }
+
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
     return model_->tokenizer().Encode(text);
@@ -182,10 +247,6 @@ public:
     return model_->Decode(EngineTokens(tokens));
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<FlintTextRunnerState>(model_, max_context_);
-  }
-
   void PreparePrefixReuse(
       TextRunnerState& state,
       std::span<const TextRunnerToken> prefix) const override {
@@ -206,11 +267,17 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Flint prefill has no remaining input");
     }
+    std::string error;
+    // A restored frontier wrote the KV rows and the logits head but not the
+    // session's token ledger; seed it so Sync appends the prompt tail instead
+    // of treating the empty ledger as a divergence and replaying from zero.
+    if (runner.session().ContextSize() < offset) {
+      runner.session().AdoptKnownPrefix(EngineTokens(prompt.first(offset)));
+    }
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
     const std::size_t next_position = offset + consumed;
     const auto prefix = EngineTokens(prompt.first(next_position));
-    std::string error;
     if (!runner.session().Sync(prefix, &error)) {
       runner.set_position(0);
       throw std::runtime_error("Flint prefill failed: " + error);
@@ -264,6 +331,7 @@ public:
 private:
   std::shared_ptr<Model> model_;
   std::uint32_t max_context_;
+  cache::Identity identity_;
 };
 
 }  // namespace

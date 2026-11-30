@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 #include "src/core/gguf_reader.hpp"
@@ -128,6 +129,10 @@ std::size_t Model::DeferredScratchBytes() const noexcept {
   return scratch_bytes_;
 }
 
+std::uint32_t Model::PrefillChunk() const noexcept {
+  return DeviceModel::prefill_chunk();
+}
+
 Session::Session(std::shared_ptr<Model> model, std::uint32_t max_context)
     : model_(std::move(model)),
       device_(model_->device_.get()),
@@ -192,6 +197,41 @@ void Session::Reset() {
   device_->Reset();
   tokens_.clear();
   logits_.clear();
+  valid_ = true;
+}
+
+Session::SessionCacheViews Session::CacheViews() const {
+  SessionCacheViews views;
+  views.num_layers = model_->config().num_layers;
+  views.context = max_context_;
+  views.kv.reserve(views.num_layers);
+  views.conv_state.reserve(views.num_layers);
+  views.ssm_state.reserve(views.num_layers);
+  for (std::uint32_t layer = 0; layer < views.num_layers; ++layer) {
+    views.kv.push_back(device_->kv_rows(layer));
+    views.conv_state.push_back(device_->conv_state(layer));
+    views.ssm_state.push_back(device_->ssm_state(layer));
+  }
+  return views;
+}
+
+void Session::AdoptRestoredFrontier(std::size_t rows, const float* logits,
+                                    std::size_t logits_count) {
+  valid_ = false;
+  device_->SetPosition(static_cast<std::uint32_t>(rows));
+  tokens_.clear();
+  if (logits != nullptr && logits_count == model_->VocabSize()) {
+    logits_.assign(logits, logits + logits_count);
+    valid_ = true;
+  }
+}
+
+void Session::AdoptKnownPrefix(std::span<const std::int32_t> known) {
+  if (static_cast<std::size_t>(Position()) != known.size()) {
+    throw std::logic_error(
+        "nemotron: adopted prefix does not match the restored frontier");
+  }
+  tokens_.assign(known.begin(), known.end());
   valid_ = true;
 }
 

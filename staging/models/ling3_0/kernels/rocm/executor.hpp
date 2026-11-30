@@ -29,12 +29,51 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
+  /// Rows the MTP draft caches hold: the slot the next draft block writes.
+  /// It trails `position()` by at most the tokens of one decode round, so a
+  /// snapshot records it beside the trunk position.
+  [[nodiscard]] std::uint32_t mtp_position() const noexcept {
+    return mtp_position_;
+  }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
   }
   /// Drops every token and zeroes the recurrent state and caches; the next
   /// forward starts at position 0.
   void Reset();
+
+  // Component-cache restore view. Every plane below is per-session and owned
+  // by this object, so the adapter reads their device addresses here (never
+  // a copy) and rewinds the heads through `SetPositions` after installing a
+  // restored frontier. The verify rollback snapshots are deliberately not
+  // exposed: they only span the last Verify block, and the next Verify
+  // rebuilds them. The KDA conv/state planes carry the linear attention's
+  // entire history, so they are part of every frontier; the MLA and draft
+  // planes are position-indexed rows. Getters index `num_layers()` and
+  // return null where the layer kind does not own that plane; the draft
+  // pointers are null without an MTP block. `SetPositions` must be paired
+  // with `Session::AdoptKnownPrefix` at the same row count.
+  [[nodiscard]] std::uint32_t num_layers() const noexcept {
+    return c_.num_layers;
+  }
+  [[nodiscard]] float* mla_kv(std::uint32_t layer) const noexcept {
+    return layer < mla_kv_.size() ? mla_kv_[layer] : nullptr;
+  }
+  [[nodiscard]] float* mla_kpe(std::uint32_t layer) const noexcept {
+    return layer < mla_kpe_.size() ? mla_kpe_[layer] : nullptr;
+  }
+  [[nodiscard]] float* kda_conv(std::uint32_t layer) const noexcept {
+    return layer < kda_conv_.size() ? kda_conv_[layer] : nullptr;
+  }
+  [[nodiscard]] float* kda_state(std::uint32_t layer) const noexcept {
+    return layer < kda_state_.size() ? kda_state_[layer] : nullptr;
+  }
+  [[nodiscard]] float* mtp_kv() const noexcept { return mtp_kv_; }
+  [[nodiscard]] float* mtp_kpe() const noexcept { return mtp_kpe_; }
+  void SetPositions(std::uint32_t position, std::uint32_t mtp_position) {
+    position_ = position;
+    mtp_position_ = mtp_position;
+  }
 
 private:
   friend class Executor;

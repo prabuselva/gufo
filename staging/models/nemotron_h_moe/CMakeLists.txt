@@ -85,9 +85,12 @@ if (ENGINE_ENABLE_HIP)
   # session. Linked by the serve runner.
   add_library(gufo_nemotron_h_moe_engine STATIC EXCLUDE_FROM_ALL
     engine.cpp
+    cache_adapter.cpp
     cli_runner.cpp)
   set_target_properties(gufo_nemotron_h_moe_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
+  # gufo_cache_hip brings the component-cache contracts the adapter
+  # implements and the snapshot copies it runs.
   target_link_libraries(gufo_nemotron_h_moe_engine PUBLIC
-    gufo_nemotron_h_moe_device gufo_nemotron_h_moe gufo_core)
+    gufo_nemotron_h_moe_device gufo_nemotron_h_moe gufo_core gufo_cache_hip)
 endif()

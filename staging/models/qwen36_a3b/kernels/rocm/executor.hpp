@@ -56,6 +56,50 @@ public:
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept {
     return allocated_bytes_ + vision_input_.Bytes();
   }
+  /// Rows the MTP draft caches hold: the slot the next draft block writes.
+  /// It trails `position()` by at most the tokens of one decode round, so a
+  /// snapshot records it beside the trunk position.
+  [[nodiscard]] std::uint32_t mtp_position() const noexcept {
+    return mtp_position_;
+  }
+
+  // Component-cache restore view. Every plane below is per-session and owned
+  // by this object, so the adapter reads their device addresses here (never
+  // a copy) and rewinds the heads through `SetPositions` after installing a
+  // restored frontier. The verify rollback snapshots are deliberately not
+  // exposed: they only span the last Verify block, and the next Verify
+  // rebuilds them. The Gated DeltaNet state/conv-history planes carry the
+  // linear layer's entire history, so they are part of every frontier; the
+  // KV and draft planes are position-indexed rows whose FP16 mirrors are
+  // derived data - `Executor::RefreshF16Mirrors` regenerates them after a
+  // restore instead of caching them. Getters index `num_layers()` and return
+  // null where the layer kind does not own that plane; the draft pointers
+  // are null without an MTP block. `SetPositions` must be paired with
+  // `Session::AdoptKnownPrefix` at the same row count.
+  [[nodiscard]] std::uint32_t num_layers() const noexcept {
+    return c_.num_layers;
+  }
+  [[nodiscard]] float* k_cache(std::uint32_t layer) const noexcept {
+    return layer < k_cache_.size() ? k_cache_[layer] : nullptr;
+  }
+  [[nodiscard]] float* v_cache(std::uint32_t layer) const noexcept {
+    return layer < v_cache_.size() ? v_cache_[layer] : nullptr;
+  }
+  [[nodiscard]] float* gdn_state(std::uint32_t layer) const noexcept {
+    return layer < gdn_state_.size() ? gdn_state_[layer] : nullptr;
+  }
+  [[nodiscard]] float* gdn_history(std::uint32_t layer) const noexcept {
+    return layer < gdn_history_.size() ? gdn_history_[layer] : nullptr;
+  }
+  [[nodiscard]] float* mtp_k_cache() const noexcept { return mtp_k_cache_; }
+  [[nodiscard]] float* mtp_v_cache() const noexcept { return mtp_v_cache_; }
+  [[nodiscard]] float* mtp_prev_hidden() const noexcept {
+    return mtp_prev_hidden_;
+  }
+  void SetPositions(std::uint32_t position, std::uint32_t mtp_position) {
+    position_ = position;
+    mtp_position_ = mtp_position;
+  }
 
 private:
   friend class Executor;
@@ -150,6 +194,21 @@ public:
   /// scratch is allocated eagerly, so this is zero; it exists so the serve
   /// resource claim can reserve the same shape as other models.
   [[nodiscard]] std::size_t DeferredScratchBytes() const noexcept { return 0; }
+  /// Tokens one batched prefill pass consumes; `Prefill` splits longer spans
+  /// into chunks of this size (bounded by the session context). The serve
+  /// scheduling profile and the component-cache prefill plan use it so
+  /// checkpoints land on chunk ends.
+  [[nodiscard]] std::uint32_t prefill_chunk() const noexcept {
+    return prefill_chunk_;
+  }
+  /// Regenerates the FP16 KV mirrors from the FP32 planes: trunk rows
+  /// `[0, rows)` on every full-attention layer and draft rows `[0, mtp_rows)`
+  /// when the session has an MTP block. The forward path writes mirrored
+  /// pairs at every KV publication, so the mirrors always equal the FP32
+  /// cast; a component-cache restore only restores the FP32 planes and
+  /// settles the mirrors through this call.
+  void RefreshF16Mirrors(Session& session, std::uint32_t rows,
+                         std::uint32_t mtp_rows) const;
 
   /// Advances the trunk by one token; the result is in logits() and h_out().
   bool Step(Session& session, std::int32_t token,

@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 #include "src/core/gguf_reader.hpp"
@@ -215,6 +216,44 @@ void Session::Reset() {
   valid_ = false;
   session_->Reset();
   tokens_.clear();
+  valid_ = true;
+}
+
+Session::LayerCacheViews Session::CacheViews() const {
+  LayerCacheViews views;
+  const std::uint32_t layers = session_->num_cache_layers();
+  views.num_layers = layers;
+  views.context = session_->max_context();
+  views.k.reserve(layers);
+  views.v.reserve(layers);
+  for (std::uint32_t layer = 0; layer < layers; ++layer) {
+    views.k.push_back(
+        reinterpret_cast<void*>(const_cast<__half*>(session_->k_plane(layer))));
+    views.v.push_back(
+        reinterpret_cast<void*>(const_cast<__half*>(session_->v_plane(layer))));
+  }
+  return views;
+}
+
+void Session::AdoptRestoredFrontier(std::size_t rows, const float* logits,
+                                    std::size_t logits_count) {
+  valid_ = false;
+  session_->SetPosition(static_cast<std::uint32_t>(rows));
+  // The restored rows already hold the prefix's KV; the ledger starts empty so
+  // the next `Sync` knows it must adopt the known prefix before appending.
+  tokens_.clear();
+  if (logits != nullptr && logits_count == logits_.size()) {
+    logits_.assign(logits, logits + logits_count);
+    valid_ = true;
+  }
+}
+
+void Session::AdoptKnownPrefix(std::span<const std::int32_t> known) {
+  if (static_cast<std::size_t>(Position()) != known.size()) {
+    throw std::logic_error(
+        "gemma4 restore: known-prefix length does not match the write head");
+  }
+  tokens_.assign(known.begin(), known.end());
   valid_ = true;
 }
 

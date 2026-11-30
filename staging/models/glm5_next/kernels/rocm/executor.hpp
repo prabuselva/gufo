@@ -37,6 +37,33 @@ class Session {
 
   [[nodiscard]] std::uint32_t capacity() const noexcept { return cap_; }
 
+  /// The live device planes of the session caches, in creation order:
+  /// `latent`/`pool` carry one entry per DSA layer (and the draft block's
+  /// pair last, when it exists), `conv_hist`/`kda_state` one per KDA layer.
+  /// Read by the component-cache adapter to copy rows and state in and out.
+  struct CachePlanes {
+    std::vector<__half*> latent;
+    std::vector<float*> pool;
+    std::vector<float*> conv_hist;
+    std::vector<float*> kda_state;
+    std::size_t conv_bytes{0};
+    std::size_t state_bytes{0};
+  };
+  [[nodiscard]] CachePlanes cache_planes() const {
+    return {latent_cache, pool_cache, conv_hist,
+            kda_state,    conv_bytes, state_bytes};
+  }
+
+  /// Component-cache restore seam: rewind the trunk position to `pos` and
+  /// align the draft write cursor with it (the state a completed draft round
+  /// leaves behind). The caller owns the cache contents: rows below the new
+  /// position must already be installed; every byte at or above is only
+  /// written before it is read again.
+  void SetRewoundPosition(std::int64_t pos) noexcept {
+    pos_ = pos;
+    mtp_pos_ = pos < 0 ? 0 : pos;
+  }
+
  private:
   Session() = default;
 
@@ -212,6 +239,19 @@ class Executor {
   /// The last trunk run's final-row hidden pointer (normalized output of
   /// `session.position()`); valid until the next executor call.
   [[nodiscard]] const float* last_hidden() const noexcept { return h_last_; }
+
+  /// Component-cache seam for the draft block's seed input: returns the
+  /// `last_hidden()` row as a writable device buffer of `hidden_size`
+  /// floats, backing it with scratch row 0 when the session has never run,
+  /// so a restored frontier can install the captured trunk hidden before its
+  /// first draft round. The row is scratch: any later trunk pass replaces it
+  /// and republishes `last_hidden()` normally.
+  [[nodiscard]] float* SeedHiddenRow() noexcept {
+    if (h_last_ == nullptr) {
+      h_last_ = h_;
+    }
+    return const_cast<float*>(h_last_);
+  }
 
   /// When non-empty, Step() downloads and writes every trunk anchor tensor
   /// (hc mixes, block norms, sub-layer outputs, stream write-backs, final

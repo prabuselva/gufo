@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <stdexcept>
 
 #include "src/core/gguf_reader.hpp"
 #include "staging/models/ling3_0/kernels/rocm/device_model.hpp"
@@ -173,6 +174,51 @@ void Session::Reset() {
   valid_ = false;
   session_->Reset();
   tokens_.clear();
+  valid_ = true;
+}
+
+std::uint32_t Session::MTPPosition() const noexcept {
+  return session_->mtp_position();
+}
+
+Session::SessionCacheViews Session::CacheViews() const {
+  SessionCacheViews views;
+  views.num_layers = session_->num_layers();
+  views.context = session_->max_context();
+  views.mla_kv.reserve(views.num_layers);
+  views.mla_kpe.reserve(views.num_layers);
+  views.kda_conv.reserve(views.num_layers);
+  views.kda_state.reserve(views.num_layers);
+  for (std::uint32_t layer = 0; layer < views.num_layers; ++layer) {
+    views.mla_kv.push_back(static_cast<void*>(session_->mla_kv(layer)));
+    views.mla_kpe.push_back(static_cast<void*>(session_->mla_kpe(layer)));
+    views.kda_conv.push_back(static_cast<void*>(session_->kda_conv(layer)));
+    views.kda_state.push_back(static_cast<void*>(session_->kda_state(layer)));
+  }
+  views.mtp_kv = static_cast<void*>(session_->mtp_kv());
+  views.mtp_kpe = static_cast<void*>(session_->mtp_kpe());
+  return views;
+}
+
+void Session::AdoptRestoredFrontier(std::size_t rows, std::size_t mtp_rows,
+                                    const float* logits,
+                                    std::size_t logits_count) {
+  valid_ = false;
+  session_->SetPositions(static_cast<std::uint32_t>(rows),
+                         static_cast<std::uint32_t>(mtp_rows));
+  tokens_.clear();
+  if (logits != nullptr && logits_count == logits_.size()) {
+    logits_.assign(logits, logits + logits_count);
+    valid_ = true;
+  }
+}
+
+void Session::AdoptKnownPrefix(std::span<const std::int32_t> known) {
+  if (static_cast<std::size_t>(Position()) != known.size()) {
+    throw std::logic_error(
+        "ling3: adopted prefix does not match the restored frontier");
+  }
+  tokens_.assign(known.begin(), known.end());
   valid_ = true;
 }
 

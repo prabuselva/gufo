@@ -100,6 +100,8 @@ struct FlintExecutor::State {
   __half* v_plane{nullptr};
   std::size_t layer_stride{0};
   std::uint32_t kv_capacity{0};
+  std::uint32_t kv_dim{0};
+  std::uint32_t num_layers{0};
   std::size_t bytes{0};  // Device bytes accumulated during Create.
 };
 
@@ -384,6 +386,8 @@ std::unique_ptr<FlintExecutor> FlintExecutor::Create(
   g_alloc_sink = nullptr;
   st->layer_stride = static_cast<std::size_t>(kv_capacity) * KVD;
   st->kv_capacity = kv_capacity;
+  st->kv_dim = static_cast<std::uint32_t>(KVD);
+  st->num_layers = c.num_layers;
   if (!ok) {
     if (error != nullptr && error->empty()) {
       *error = "flint: activation allocation failed";
@@ -396,6 +400,17 @@ std::unique_ptr<FlintExecutor> FlintExecutor::Create(
 
 std::size_t FlintExecutor::device_bytes() const noexcept {
   return state_ == nullptr ? 0 : state_->bytes;
+}
+
+FlintExecutor::CacheView FlintExecutor::cache() const noexcept {
+  if (state_ == nullptr)
+    return {nullptr, nullptr, 0, 0, 0, 0};
+  return {static_cast<void*>(state_->k_plane),
+          static_cast<void*>(state_->v_plane),
+          state_->layer_stride,
+          state_->kv_capacity,
+          state_->kv_dim,
+          state_->num_layers};
 }
 
 namespace {

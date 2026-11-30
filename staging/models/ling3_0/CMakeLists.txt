@@ -73,13 +73,15 @@ if (ENGINE_ENABLE_HIP)
     gufo_ling3_0_kernels gufo_ling3_0 gufo_core hip::host)
 
   # Gufo-owned API over the ROCm runtime: one resident model and independent
-  # sessions. Linked by the CLI and the serve runner.
+  # sessions, plus the component-cache adapter that owns those sessions for
+  # the serve runner. Linked by the CLI and the serve runner; the adapter
+  # needs the shared registered-buffer snapshot copies from gufo_cache_hip.
   add_library(gufo_ling3_0_engine STATIC EXCLUDE_FROM_ALL
-    engine.cpp)
+    engine.cpp cache_adapter.cpp)
   set_target_properties(gufo_ling3_0_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
   target_include_directories(gufo_ling3_0_engine PUBLIC
     ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_ling3_0_engine PUBLIC
-    gufo_ling3_0_executor gufo_ling3_0 gufo_core)
+    gufo_ling3_0_executor gufo_ling3_0 gufo_core gufo_cache_hip)
 endif()

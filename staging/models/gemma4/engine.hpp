@@ -175,6 +175,41 @@ public:
   }
   void Reset();
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
+  /// Number of tokens the session's own ledger currently accounts for,
+  /// regardless of the `valid_` flag. A cache restore leaves this at 0 while
+  /// the write head sits at the restored row count; the serve runner reads it
+  /// to decide whether the prefix must be adopted before the next `Sync`, and
+  /// `Sync` bounds checks use `ContextSize()` (the window), so this ledger
+  /// length is the only token-truthful count.
+  [[nodiscard]] std::size_t TokenLedgerSize() const noexcept {
+    return tokens_.size();
+  }
+  /// Per-layer device K/V addresses of this session's caches (F16,
+  /// position-major `[context][NumKvHeads*HeadDim]`), read-only pointers the
+  /// component-cache adapter copies snapshots to/from. `layers` is sized to
+  /// the trunk layer count; `context` is this session's window.
+  struct LayerCacheViews {
+    std::vector<void*> k;  ///< device F16 plane per layer
+    std::vector<void*> v;  ///< device F16 plane per layer
+    std::uint32_t context;
+    std::uint32_t num_layers;
+  };
+  [[nodiscard]] LayerCacheViews CacheViews() const;
+  /// Adopts the KV frontier a cache restore wrote into this session's caches.
+  /// The adapter copies the per-layer K/V rows and the private blob through
+  /// the component-cache contract; this installs only the durable facts the
+  /// session needs to continue - the write head at `rows` and, when present,
+  /// the last-token logits - so the next `Evaluate`/`DecodeStep` appends
+  /// instead of replaying the prefix. A null `logits` leaves the session
+  /// without a scored frontier (`IsValid` stays false until the first forward).
+  void AdoptRestoredFrontier(std::size_t rows, const float* logits,
+                             std::size_t logits_count);
+  /// Records the tokens already present behind a restored frontier so the next
+  /// `Sync` appends only the prompt tail. The write head must already equal
+  /// `known.size()`; a mismatch throws, since silently seeding the wrong length
+  /// would corrupt positions.
+  void AdoptKnownPrefix(std::span<const std::int32_t> known);
+
   /// Enables or disables MTP speculation for this session. A no-op when the
   /// model has no draft sidecar; the session then always decodes one token.
   void SetMtpEnabled(bool enabled);

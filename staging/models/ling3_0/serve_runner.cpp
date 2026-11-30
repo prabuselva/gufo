@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -15,10 +16,15 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/adapter.hpp"
+#include "src/cache/identity.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
+#include "staging/models/ling3_0/cache_adapter.hpp"
 #include "staging/models/ling3_0/chat_template.hpp"
+#include "staging/models/ling3_0/kernels/rocm/executor.hpp"
 
 namespace gufo::models::ling3_0 {
 namespace {
@@ -28,12 +34,58 @@ using server::TextModelRunner;
 using server::TextRunnerState;
 using server::TextRunnerToken;
 
-constexpr std::string_view kLing3StateAbi = "ling3-flash-rocm-session-v1";
+constexpr std::string_view kLing3StateAbi = "ling3-cache-v1";
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
+}
+
+/// Canonical compatibility bytes: a restored frontier is only meaningful for
+/// an identical artifact layout, serving window and draft configuration, so
+/// two loads share cached rows only when every one of these matches. The
+/// MLA/KDA layer split is folded in because it fixes the component set, and
+/// the MTP settings because the private frontier is the last-token logits a
+/// draft width was sampled from.
+cache::Identity Ling3CompatibilityIdentity(const Model& model,
+                                           std::uint32_t max_context,
+                                           bool use_mtp,
+                                           std::uint32_t min_drafts,
+                                           std::uint32_t max_drafts) {
+  const Config& c = model.config();
+  cache::Identity id;
+  const auto put = [&id](std::uint64_t value) {
+    for (int i = 0; i < 8; ++i)
+      id.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu));
+  };
+  for (const char ch : kLing3StateAbi)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  const std::string name = model.ModelName();
+  for (const char ch : name)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  // Rolling layer-kind pattern (MLA vs KDA per position); unsigned wrap is
+  // deliberate, collisions between distinct patterns are not realistic here.
+  std::uint64_t layer_pattern = 1469598103934665603ULL;
+  for (std::uint32_t layer = 0; layer < c.num_layers; ++layer)
+    layer_pattern = (layer_pattern * 1099511628211ULL) ^
+                    (c.IsMlaLayer(layer) ? 1ULL : 0ULL);
+  put(c.num_layers);
+  put(c.vocab_size);
+  put(c.hidden_size);
+  put(c.context_length);
+  put(c.kv_lora_rank);
+  put(c.rotary_dim);
+  put(c.num_heads);
+  put(c.ssm_conv_kernel);
+  put(c.ssm_head_dim);
+  put(c.nextn_layers);
+  put(layer_pattern);
+  put(max_context);
+  put(use_mtp ? 1u : 0u);
+  put(min_drafts);
+  put(max_drafts);
+  return id;
 }
 
 ChatTemplateOptions Ling3ChatOptions(const ChatRequest& request) {
@@ -55,25 +107,22 @@ std::vector<std::int32_t> EngineTokens(
   return converted;
 }
 
+/// A runner state bound to the cache's execution slot. The component cache
+/// owns the slot and drives restore/capture through the adapter (which
+/// created the session); the state only drives generation on the slot's
+/// session and releases the frontier back to the adapter when the host
+/// discards it.
 class Ling3TextRunnerState final : public TextRunnerState {
 public:
-  Ling3TextRunnerState(const std::shared_ptr<Model>& model,
-                       std::uint32_t max_context, bool use_mtp,
-                       std::uint32_t min_drafts, std::uint32_t max_drafts) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Ling 3.0 Flash session: " +
-                               error);
-    }
-    // A speculative session must fill the draft cache during prefill, so
-    // enable MTP before the first Sync.
-    session_->SetMtpEnabled(use_mtp);
-    session_->SetDraftLimits(min_drafts, max_drafts);
-  }
+  Ling3TextRunnerState(Session& session, cache::Adapter& adapter,
+                       cache::Slot& slot)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        position_(session.Position()) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
+    (void)adapter_->Invalidate(*slot_);
     position_ = 0;
   }
 
@@ -82,7 +131,9 @@ public:
   void set_position(std::size_t position) noexcept { position_ = position; }
 
 private:
-  std::unique_ptr<Session> session_;
+  Session* session_;
+  cache::Adapter* adapter_;
+  cache::Slot* slot_;
   std::size_t position_{0};
 };
 
@@ -115,7 +166,9 @@ public:
         max_context_(max_context),
         use_mtp_(use_mtp),
         min_drafts_(min_drafts),
-        max_drafts_(max_drafts) {}
+        max_drafts_(max_drafts),
+        identity_(Ling3CompatibilityIdentity(*model_, max_context_, use_mtp_,
+                                             min_drafts_, max_drafts_)) {}
 
   [[nodiscard]] server::TextRunnerDescriptor Descriptor() const override {
     return {
@@ -125,16 +178,18 @@ public:
         .capabilities =
             server::TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = use_mtp_,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0u,
                 .prefix_reuse = true,
+                .prefill_alignment = 1,
             },
-        .persistence = std::nullopt,
+        .scheduling =
+            ext::TextSchedulingProfile{
+                .pass_tokens = std::min<std::size_t>(
+                    rocm::Executor::kPrefillChunkRows, max_context_),
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
     };
   }
 
@@ -203,9 +258,36 @@ public:
     return model_->tokenizer().Decode(tokens);
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
+  [[nodiscard]] std::unique_ptr<server::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t) const override {
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<Ling3CacheAdapter>(model_, max_context_, identity_,
+                                            use_mtp_, min_drafts_, max_drafts_),
+        ledger,
+        {[] { return server::HostSnapshotCeilingBytes(); },
+         [](std::string_view) {}, [](std::string_view) {}});
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& ling3_adapter = dynamic_cast<Ling3CacheAdapter&>(adapter);
     return std::make_unique<Ling3TextRunnerState>(
-        model_, max_context_, use_mtp_, min_drafts_, max_drafts_);
+        ling3_adapter.GetSession(slot), adapter, slot);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    RequireLing3State(state).set_position(position);
+  }
+
+  // A frontier is decodable only with logits and at least one token: a
+  // reset or empty-frontier slot keeps freshly allocated logit scratch the
+  // sampler must not read.
+  [[nodiscard]] bool HasDecodeFrontier(
+      const TextRunnerState& state) const override {
+    const auto& ling3 = RequireLing3State(state);
+    return ling3.position() != 0 && !ling3.session().Logits().empty();
   }
 
   void PreparePrefixReuse(
@@ -228,6 +310,16 @@ public:
     }
     if (offset >= prompt.size()) {
       throw std::logic_error("Ling 3.0 Flash prefill has no remaining input");
+    }
+    // A restored frontier rewrote the MLA rows, the KDA state and the write
+    // heads but left the session's token ledger empty; seed it so Sync
+    // appends the prompt tail at the restored position instead of taking the
+    // empty ledger for an early divergence and replaying the whole prompt
+    // from the head. `ContextSize()` is the window here, not the token
+    // count, so the ledger length is the count that reveals the unrestored
+    // state.
+    if (ling3.session().TokenLedgerSize() < offset) {
+      ling3.session().AdoptKnownPrefix(EngineTokens(prompt.first(offset)));
     }
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
@@ -333,6 +425,7 @@ private:
   bool use_mtp_;
   std::uint32_t min_drafts_;
   std::uint32_t max_drafts_;
+  cache::Identity identity_;
 };
 
 }  // namespace

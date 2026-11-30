@@ -88,10 +88,14 @@ if (ENGINE_ENABLE_HIP)
   # Model/Session runtime consumed by the serve seam and the CLI bench.
   add_library(gufo_glm5_next_engine STATIC
     engine.cpp
+    cache_adapter.cpp
     cli_runner.cpp)
   set_target_properties(gufo_glm5_next_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
   target_include_directories(gufo_glm5_next_engine PUBLIC
     ${PROJECT_SOURCE_DIR})
-  target_link_libraries(gufo_glm5_next_engine PUBLIC gufo_glm5_next_executor)
+  # gufo_cache_hip brings the component-cache contracts the adapter
+  # implements and the HIP snapshot copies it captures and restores through.
+  target_link_libraries(gufo_glm5_next_engine PUBLIC
+    gufo_glm5_next_executor gufo_core gufo_cache_hip)
 endif()

@@ -62,6 +62,10 @@ public:
   [[nodiscard]] std::size_t SessionBytes(std::uint32_t context) const noexcept;
   /// Device scratch the executor keeps shared across every session.
   [[nodiscard]] std::size_t DeferredScratchBytes() const noexcept;
+  /// Tokens one batched prefill pass consumes; longer spans are processed
+  /// in chunks of this size. The serve scheduling profile and the
+  /// component-cache prefill plan use it so checkpoints land on chunk ends.
+  [[nodiscard]] std::uint32_t PrefillChunk() const noexcept;
 
 private:
   Model() = default;
@@ -105,6 +109,39 @@ public:
   }
   void Reset();
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
+
+  /// The token ledger drives `ContextSize()` directly; named separately so
+  /// the cache adapter reads the intent: it compares the ledger length
+  /// against the runner's prompt offset to tell a restored or reset session
+  /// (empty ledger) from one that already replayed the prefix.
+  [[nodiscard]] std::size_t TokenLedgerSize() const noexcept {
+    return tokens_.size();
+  }
+
+  /// Device planes of one live session, as raw pointers so this header
+  /// stays free of HIP. `kv` is null off attention layers and
+  /// `conv_state`/`ssm_state` off mamba layers. Only valid while the
+  /// session is.
+  struct SessionCacheViews {
+    std::uint32_t num_layers{0};
+    std::uint32_t context{0};
+    std::vector<float*> kv;
+    std::vector<float*> conv_state;
+    std::vector<float*> ssm_state;
+  };
+  [[nodiscard]] SessionCacheViews CacheViews() const;
+  /// Makes the session state equal to a frontier the adapter installed
+  /// directly into the device planes: rewinds the write head to `rows`,
+  /// clears the token ledger (the runner refills it through
+  /// `AdoptKnownPrefix` from the prompt the frontier belongs to), and
+  /// publishes `logits` as the frontier logits when given. A null logits
+  /// view leaves the session without a decodable head, which is the state
+  /// between `BeginRestore` and the private component arriving.
+  void AdoptRestoredFrontier(std::size_t rows, const float* logits,
+                             std::size_t logits_count);
+  /// Refills the token ledger to match a restored frontier without running
+  /// a forward. Throws unless the ledger length equals the head.
+  void AdoptKnownPrefix(std::span<const std::int32_t> known);
 
 private:
   friend class Model;

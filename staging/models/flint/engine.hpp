@@ -20,6 +20,7 @@ namespace gufo::models::flint {
 
 struct ModelWeights;
 class FlintExecutor;
+class FlintCacheAdapter;
 
 struct ModelOptions {
   std::uint32_t max_context = 4096;
@@ -75,6 +76,7 @@ private:
   std::weak_ptr<Session> live_session_;
 
   friend class Session;
+  friend class FlintCacheAdapter;
 };
 
 /// One conversation's context. Sync feeds a prompt (reusing whatever prefix
@@ -105,8 +107,25 @@ public:
   void Reset();
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
 
+  /// Adopts the KV frontier a cache restore wrote into the executor planes.
+  /// The adapter copies the layer cache and the private blob through the
+  /// component-cache contract; this installs only the durable facts the
+  /// session needs to continue - the write head at `rows` and, when present,
+  /// the last-token logits - so the next Evaluate appends instead of
+  /// replaying the prefix. Passing a null `logits` leaves the session
+  /// without a scored frontier (IsValid stays false until the first forward).
+  void AdoptRestoredFrontier(std::size_t rows, const float* logits,
+                             std::size_t logits_count);
+
+  /// Records the tokens already present behind a restored frontier so the
+  /// next `Sync` appends only the prompt tail. The executor write head must
+  /// already equal `known.size()`; a mismatch throws, since silently seeding
+  /// the wrong length would corrupt positions.
+  void AdoptKnownPrefix(std::span<const std::int32_t> known);
+
 private:
   friend class Model;
+  friend class FlintCacheAdapter;
   Session(std::shared_ptr<Model> model, std::uint32_t max_context);
 
   bool ForwardChunked(std::span<const std::int32_t> tokens,

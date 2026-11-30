@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -15,12 +16,16 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/adapter.hpp"
+#include "src/cache/identity.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "staging/models/qwen36_a3b/cache_adapter.hpp"
 
 namespace gufo::models::qwen36_a3b {
 namespace {
@@ -35,12 +40,53 @@ using server::TextRunnerToken;
 using Qwen36A3BModel = Model;
 using Qwen36A3BSession = Session;
 
-constexpr std::string_view kQwen36A3BStateAbi = "qwen36-a3b-rocm-session-v1";
+constexpr std::string_view kQwen36A3BStateAbi = "qwen36-cache-v1";
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
+}
+
+/// Canonical compatibility bytes: a restored frontier is only meaningful for
+/// an identical artifact layout, serving window and draft configuration, so
+/// two loads share cached rows only when every one of these matches. The
+/// attention interval is folded in because it fixes the component set, and
+/// the MTP settings because the private frontier is the last-token logits a
+/// draft width was sampled from.
+cache::Identity Qwen36A3BCompatibilityIdentity(const Model& model,
+                                               std::uint32_t max_context,
+                                               bool use_mtp,
+                                               std::uint32_t min_drafts,
+                                               std::uint32_t max_drafts) {
+  const Config& c = model.config();
+  cache::Identity id;
+  const auto put = [&id](std::uint64_t value) {
+    for (int i = 0; i < 8; ++i)
+      id.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu));
+  };
+  for (const char ch : kQwen36A3BStateAbi)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  const std::string name = model.ModelName();
+  for (const char ch : name)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  put(c.num_layers);
+  put(c.vocab_size);
+  put(c.hidden_size);
+  put(c.context_length);
+  put(c.full_attention_interval);
+  put(c.num_kv_heads);
+  put(c.head_dim);
+  put(c.ssm_conv_kernel);
+  put(c.ssm_head_dim);
+  put(c.ssm_num_v_heads);
+  put(c.nextn_layers);
+  put(model.HasMtp() ? 1u : 0u);
+  put(max_context);
+  put(use_mtp ? 1u : 0u);
+  put(min_drafts);
+  put(max_drafts);
+  return id;
 }
 
 tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
@@ -115,25 +161,22 @@ std::vector<std::int32_t> Qwen36A3BEngineTokens(
   return converted;
 }
 
+/// A runner state bound to the cache's execution slot. The component cache
+/// owns the slot and drives restore/capture through the adapter (which
+/// created the session); the state only drives generation on the slot's
+/// session and releases the frontier back to the adapter when the host
+/// discards it.
 class Qwen36A3BTextRunnerState final : public TextRunnerState {
 public:
-  Qwen36A3BTextRunnerState(const std::shared_ptr<Qwen36A3BModel>& model,
-                           std::uint32_t max_context, std::uint32_t min_drafts,
-                           std::uint32_t max_drafts) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Qwen3.6-35B-A3B session: " +
-                               error);
-    }
-    // Serve decodes with MTP speculative decoding, so the draft cache must be
-    // filled during prefill. Enable it before the first Sync.
-    session_->SetMtpEnabled(true);
-    session_->SetDraftLimits(min_drafts, max_drafts);
-  }
+  Qwen36A3BTextRunnerState(Session& session, cache::Adapter& adapter,
+                           cache::Slot& slot)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        position_(session.Position()) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
+    (void)adapter_->Invalidate(*slot_);
     position_ = 0;
   }
 
@@ -142,7 +185,9 @@ public:
   void set_position(std::size_t position) noexcept { position_ = position; }
 
 private:
-  std::unique_ptr<Qwen36A3BSession> session_;
+  Session* session_;
+  cache::Adapter* adapter_;
+  cache::Slot* slot_;
   std::size_t position_{0};
 };
 
@@ -176,7 +221,9 @@ public:
         max_context_(max_context),
         use_mtp_(use_mtp),
         min_drafts_(min_drafts),
-        max_drafts_(max_drafts) {}
+        max_drafts_(max_drafts),
+        identity_(Qwen36A3BCompatibilityIdentity(
+            *model_, max_context_, use_mtp_, min_drafts_, max_drafts_)) {}
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
@@ -203,16 +250,18 @@ public:
         .capabilities =
             server::TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = use_mtp_,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0u,
                 .prefix_reuse = true,
+                .prefill_alignment = 1,
             },
-        .persistence = std::nullopt,
+        .scheduling =
+            ext::TextSchedulingProfile{
+                .pass_tokens =
+                    std::min<std::size_t>(model_->PrefillChunk(), max_context_),
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
     };
   }
 
@@ -281,9 +330,37 @@ public:
     return model_->tokenizer().Decode(tokens);
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<Qwen36A3BTextRunnerState>(model_, max_context_,
-                                                      min_drafts_, max_drafts_);
+  [[nodiscard]] std::unique_ptr<server::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t) const override {
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<Qwen36A3BCacheAdapter>(model_, max_context_, identity_,
+                                                use_mtp_, min_drafts_,
+                                                max_drafts_),
+        ledger,
+        {[] { return server::HostSnapshotCeilingBytes(); },
+         [](std::string_view) {}, [](std::string_view) {}});
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& q36_adapter = dynamic_cast<Qwen36A3BCacheAdapter&>(adapter);
+    return std::make_unique<Qwen36A3BTextRunnerState>(
+        q36_adapter.GetSession(slot), adapter, slot);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    RequireQwen36A3BState(state).set_position(position);
+  }
+
+  // A frontier is decodable only with logits and at least one token: a
+  // reset or empty-frontier slot keeps freshly allocated logit scratch the
+  // sampler must not read.
+  [[nodiscard]] bool HasDecodeFrontier(
+      const TextRunnerState& state) const override {
+    const auto& q36 = RequireQwen36A3BState(state);
+    return q36.position() != 0 && !q36.session().Logits().empty();
   }
 
   void PreparePrefixReuse(
@@ -306,6 +383,16 @@ public:
     }
     if (offset >= prompt.size()) {
       throw std::logic_error("Qwen3.6-35B-A3B prefill has no remaining input");
+    }
+    // A restored frontier rewrote the KV rows, the GDN state and the write
+    // heads but left the session's token ledger empty; seed it so Sync
+    // appends the prompt tail at the restored position instead of taking the
+    // empty ledger for an early divergence and replaying the whole prompt
+    // from the head. `Position()` was already rewound by the adapter, so the
+    // ledger length is the count that reveals the unrestored state.
+    if (q36.session().TokenLedgerSize() < offset) {
+      q36.session().AdoptKnownPrefix(
+          Qwen36A3BEngineTokens(prompt.first(offset)));
     }
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
@@ -409,6 +496,7 @@ private:
   bool use_mtp_;
   std::uint32_t min_drafts_;
   std::uint32_t max_drafts_;
+  cache::Identity identity_;
 };
 
 }  // namespace

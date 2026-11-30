@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 #include "src/core/gguf_reader.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/device_model.hpp"
@@ -143,6 +144,10 @@ std::size_t Model::DeferredScratchBytes() const {
   return executor_->DeferredScratchBytes();
 }
 
+std::uint32_t Model::PrefillChunk() const noexcept {
+  return executor_->prefill_chunk();
+}
+
 Session::Session(std::shared_ptr<Model> model,
                  std::unique_ptr<rocm::Session> session)
     : model_(std::move(model)),
@@ -192,6 +197,59 @@ void Session::Reset() {
   valid_ = false;
   session_->Reset();
   tokens_.clear();
+  valid_ = true;
+}
+
+std::uint32_t Session::MTPPosition() const noexcept {
+  return session_->mtp_position();
+}
+
+Session::SessionCacheViews Session::CacheViews() const {
+  SessionCacheViews views;
+  views.num_layers = session_->num_layers();
+  views.context = session_->max_context();
+  views.k_cache.reserve(views.num_layers);
+  views.v_cache.reserve(views.num_layers);
+  views.gdn_state.reserve(views.num_layers);
+  views.gdn_history.reserve(views.num_layers);
+  for (std::uint32_t layer = 0; layer < views.num_layers; ++layer) {
+    views.k_cache.push_back(session_->k_cache(layer));
+    views.v_cache.push_back(session_->v_cache(layer));
+    views.gdn_state.push_back(session_->gdn_state(layer));
+    views.gdn_history.push_back(session_->gdn_history(layer));
+  }
+  views.mtp_k = session_->mtp_k_cache();
+  views.mtp_v = session_->mtp_v_cache();
+  views.mtp_prev_hidden = session_->mtp_prev_hidden();
+  return views;
+}
+
+void Session::RefreshF16Mirrors(std::size_t rows, std::size_t mtp_rows) {
+  valid_ = false;
+  executor_->RefreshF16Mirrors(*session_, static_cast<std::uint32_t>(rows),
+                               static_cast<std::uint32_t>(mtp_rows));
+  valid_ = true;
+}
+
+void Session::AdoptRestoredFrontier(std::size_t rows, std::size_t mtp_rows,
+                                    const float* logits,
+                                    std::size_t logits_count) {
+  valid_ = false;
+  session_->SetPositions(static_cast<std::uint32_t>(rows),
+                         static_cast<std::uint32_t>(mtp_rows));
+  tokens_.clear();
+  if (logits != nullptr && logits_count == logits_.size()) {
+    logits_.assign(logits, logits + logits_count);
+    valid_ = true;
+  }
+}
+
+void Session::AdoptKnownPrefix(std::span<const std::int32_t> known) {
+  if (static_cast<std::size_t>(Position()) != known.size()) {
+    throw std::logic_error(
+        "qwen36: adopted prefix does not match the restored frontier");
+  }
+  tokens_.assign(known.begin(), known.end());
   valid_ = true;
 }
 

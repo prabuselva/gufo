@@ -98,12 +98,18 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_flint_executor PUBLIC
     gufo_flint_kernels gufo_flint_moe gufo_flint hip::host)
 
-  # Model/Session runtime and the bench runner consumed by the CLI.
+  # Model/Session runtime, the component-cache adapter and the bench runner
+  # consumed by the CLI. cache_adapter.cpp is host C++: it reaches the KV
+  # planes and logits through the engine, and moves snapshots with the
+  # shared registered-buffer copies (gufo_cache_hip), which also carry the
+  # cache adapter base types (gufo_cache).
   add_library(gufo_flint_engine STATIC EXCLUDE_FROM_ALL
     engine.cpp
+    cache_adapter.cpp
     cli_runner.cpp)
   set_target_properties(gufo_flint_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
   target_include_directories(gufo_flint_engine PUBLIC ${PROJECT_SOURCE_DIR})
-  target_link_libraries(gufo_flint_engine PUBLIC gufo_flint_executor)
+  target_link_libraries(gufo_flint_engine PUBLIC
+    gufo_flint_executor gufo_cache_hip)
 endif()

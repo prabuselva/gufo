@@ -16,11 +16,15 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/adapter.hpp"
+#include "src/cache/identity.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
 #include "src/core/image.hpp"
 #include "src/core/reasoning.hpp"
+#include "staging/models/glm5_next/cache_adapter.hpp"
 #include "staging/models/glm5_next/chat_template.hpp"
 #include "staging/models/glm5_next/vision/prompt.hpp"
 
@@ -34,12 +38,58 @@ using server::TextPromptContext;
 using server::TextRunnerState;
 using server::TextRunnerToken;
 
-constexpr std::string_view kGlm5StateAbi = "glm5-next-rocm-session-v1";
+constexpr std::string_view kGlm5StateAbi = "glm5-cache-v1";
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
+}
+
+/// Canonical compatibility bytes: a restored frontier is only meaningful for
+/// an identical artifact layout, serving window and draft configuration, so
+/// two loads share cached rows only when every one of these matches. The
+/// DSA/KDA geometry is folded in because it fixes the component set, and the
+/// MTP settings because the draft row components (and the last-token logits
+/// in the private frontier) exist only for the mode that produces them
+/// through the nextn block.
+cache::Identity Glm5CompatibilityIdentity(const Model& model,
+                                          std::uint32_t max_context,
+                                          bool use_mtp,
+                                          std::uint32_t min_drafts,
+                                          std::uint32_t max_drafts) {
+  const Config& c = model.config();
+  cache::Identity id;
+  const auto put = [&id](std::uint64_t value) {
+    for (int i = 0; i < 8; ++i)
+      id.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu));
+  };
+  for (const char ch : kGlm5StateAbi)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  const std::string name = model.ModelName();
+  for (const char ch : name)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  put(c.num_layers);
+  put(c.vocab_size);
+  put(c.hidden_size);
+  put(c.context_length);
+  put(c.kv_lora_rank);
+  put(c.mla_head_dim);
+  put(c.indexer_heads);
+  put(c.indexer_key_len);
+  put(c.indexer_top_k);
+  put(c.indexer_kpool);
+  put(c.kda_stride);
+  put(c.kda_heads);
+  put(c.kda_head_dim);
+  put(c.ssm_conv_kernel);
+  put(c.nextn_layers);
+  put(model.HasMtp() ? 1u : 0u);
+  put(max_context);
+  put(use_mtp ? 1u : 0u);
+  put(min_drafts);
+  put(max_drafts);
+  return id;
 }
 
 std::vector<std::int32_t> EngineTokens(
@@ -91,24 +141,22 @@ struct Glm5ImageContext final : TextPromptContext {
   std::vector<vision::VisionSlot> slots;
 };
 
+/// A runner state bound to the cache's execution slot. The component cache
+/// owns the slot and drives restore/capture through the adapter (which
+/// created the session); the state only drives generation on the slot's
+/// session and releases the frontier back to the adapter when the host
+/// discards it.
 class Glm5TextRunnerState final : public TextRunnerState {
- public:
-  Glm5TextRunnerState(const std::shared_ptr<Model>& model,
-                      std::uint32_t max_context, bool use_mtp,
-                      std::uint32_t min_drafts, std::uint32_t max_drafts) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create GLM-5 session: " + error);
-    }
-    // A speculative session must fill the draft cache during prefill, so
-    // enable MTP before the first Sync.
-    session_->SetMtpEnabled(use_mtp);
-    session_->SetDraftLimits(min_drafts, max_drafts);
-  }
+public:
+  Glm5TextRunnerState(Session& session, cache::Adapter& adapter,
+                      cache::Slot& slot)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        position_(session.Position()) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
+    (void)adapter_->Invalidate(*slot_);
     vision_context_.reset();
     position_ = 0;
   }
@@ -125,8 +173,10 @@ class Glm5TextRunnerState final : public TextRunnerState {
     return vision_context_;
   }
 
- private:
-  std::shared_ptr<Session> session_;
+private:
+  Session* session_;
+  cache::Adapter* adapter_;
+  cache::Slot* slot_;
   std::shared_ptr<const Glm5ImageContext> vision_context_;
   std::size_t position_{0};
 };
@@ -151,7 +201,7 @@ const Glm5TextRunnerState& RequireGlm5State(const TextRunnerState& state) {
 /// states, latent cache and indexer pool hold the only session state, so
 /// the pool creates exactly one session.
 class Glm5TextRunner final : public TextModelRunner {
- public:
+public:
   Glm5TextRunner(std::shared_ptr<Model> model, std::uint32_t max_context,
                  bool use_mtp, std::uint32_t min_drafts,
                  std::uint32_t max_drafts)
@@ -159,7 +209,9 @@ class Glm5TextRunner final : public TextModelRunner {
         max_context_(max_context),
         use_mtp_(use_mtp),
         min_drafts_(min_drafts),
-        max_drafts_(max_drafts) {}
+        max_drafts_(max_drafts),
+        identity_(Glm5CompatibilityIdentity(*model_, max_context_, use_mtp_,
+                                            min_drafts_, max_drafts_)) {}
 
   // GLM frames thoughts with plain text tags and closes a thought by ending
   // the turn: no explicit close tag means the next-turn control token
@@ -223,17 +275,23 @@ class Glm5TextRunner final : public TextModelRunner {
         .max_context = max_context_,
         .capabilities =
             server::TextRunnerCapabilities{
+                .supports_vision = model_->HasVision(),
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_mtp_,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0u,
                 .prefix_reuse = true,
+                .prefill_alignment = 1,
             },
-        .persistence = std::nullopt,
+        // The engine's chunked prefill is one indivisible pass over its
+        // chunk; one layer group, and decoding yields whole rounds.
+        .scheduling =
+            ext::TextSchedulingProfile{
+                .pass_tokens =
+                    std::min<std::size_t>(model_->PrefillChunk(), max_context_),
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
     };
   }
 
@@ -268,12 +326,12 @@ class Glm5TextRunner final : public TextModelRunner {
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    const auto prompt = RenderChat(
-        request.messages, true,
-        request.tool_choice == ChatRequest::ToolChoice::kNone
-            ? std::span<const tokenization::ChatTool>{}
-            : std::span<const tokenization::ChatTool>{request.tools},
-        RenderOptionsFor(request));
+    const auto prompt =
+        RenderChat(request.messages, true,
+                   request.tool_choice == ChatRequest::ToolChoice::kNone
+                       ? std::span<const tokenization::ChatTool>{}
+                       : std::span<const tokenization::ChatTool>{request.tools},
+                   RenderOptionsFor(request));
     if (!prompt.has_value()) {
       return std::nullopt;
     }
@@ -346,10 +404,38 @@ class Glm5TextRunner final : public TextModelRunner {
     return model_->Decode(EngineTokens(tokens));
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<Glm5TextRunnerState>(model_, max_context_,
-                                                 use_mtp_, min_drafts_,
-                                                 max_drafts_);
+  [[nodiscard]] std::unique_ptr<server::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t) const override {
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<Glm5NextCacheAdapter>(model_, max_context_, identity_,
+                                               use_mtp_, min_drafts_,
+                                               max_drafts_),
+        ledger,
+        {[] { return server::HostSnapshotCeilingBytes(); },
+         [](std::string_view) {}, [](std::string_view) {}});
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& glm5_adapter = dynamic_cast<Glm5NextCacheAdapter&>(adapter);
+    return std::make_unique<Glm5TextRunnerState>(glm5_adapter.GetSession(slot),
+                                                 adapter, slot);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    RequireGlm5State(state).set_position(position);
+  }
+
+  // A frontier is decodable only with logits and at least one token: a
+  // reset or empty-frontier slot keeps freshly allocated logit scratch the
+  // sampler must not read, and a speculative round with a deferred
+  // correction has no host-side logits until its next pass.
+  [[nodiscard]] bool HasDecodeFrontier(
+      const TextRunnerState& state) const override {
+    const auto& runner = RequireGlm5State(state);
+    return runner.position() != 0 && !runner.session().Logits().empty();
   }
 
   void PreparePrefixReuse(
@@ -375,14 +461,12 @@ class Glm5TextRunner final : public TextModelRunner {
     std::string error;
     if (const auto vision = runner.vision_context(); vision != nullptr) {
       if (offset != 0) {
-        throw std::logic_error(
-            "GLM-5 image prefill cannot resume mid-prompt");
+        throw std::logic_error("GLM-5 image prefill cannot resume mid-prompt");
       }
       // Image rows cannot be reused from a text prefix, so the whole prompt
       // is replayed with the staged embeddings spliced over the token rows;
       // the executor chunks internally, so one call bounds peak memory.
-      if (!runner.session().Sync(EngineTokens(prompt), vision->slots,
-                                 &error)) {
+      if (!runner.session().Sync(EngineTokens(prompt), vision->slots, &error)) {
         runner.set_position(0);
         throw std::runtime_error("GLM-5 image prefill failed: " + error);
       }
@@ -391,6 +475,14 @@ class Glm5TextRunner final : public TextModelRunner {
           .consumed_tokens = prompt.size(),
           .decode_ready = true,
       };
+    }
+    // A restored frontier rewrote the latent/pool rows, the KDA state and
+    // the write cursors but left the session's token ledger empty; seed it
+    // so Sync appends the prompt tail at the restored position instead of
+    // taking the empty ledger for an early divergence and replaying the
+    // whole prompt from the head.
+    if (runner.session().TokenLedgerSize() < offset) {
+      runner.session().AdoptKnownPrefix(EngineTokens(prompt.first(offset)));
     }
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
@@ -494,7 +586,7 @@ class Glm5TextRunner final : public TextModelRunner {
     return step;
   }
 
- private:
+private:
   /// FNV-1a over every image's raw bytes so distinct image sets never share
   /// a cached KV prefix; the count is folded in first to separate ordering.
   [[nodiscard]] static std::vector<std::uint8_t> ImageCacheIdentity(
@@ -536,6 +628,7 @@ class Glm5TextRunner final : public TextModelRunner {
   bool use_mtp_;
   std::uint32_t min_drafts_;
   std::uint32_t max_drafts_;
+  cache::Identity identity_;
 };
 
 }  // namespace
@@ -553,11 +646,10 @@ std::shared_ptr<Model> LoadServeModel(
     return nullptr;
   }
   std::string load_error;
-  auto model = Model::Load(
-      model_path,
-      ModelOptions{.max_context = max_context,
-                   .vision_model_path = vision_model_path},
-      &load_error);
+  auto model = Model::Load(model_path,
+                           ModelOptions{.max_context = max_context,
+                                        .vision_model_path = vision_model_path},
+                           &load_error);
   if (model == nullptr) {
     SetError(error, "Failed to create GLM-5 model: " + load_error);
     return nullptr;

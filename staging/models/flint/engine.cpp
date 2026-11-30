@@ -1,6 +1,7 @@
 #include "staging/models/flint/engine.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 #include "src/core/gguf_reader.hpp"
@@ -182,6 +183,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
       return false;
     }
     tokens_.assign(prompt.begin(), prompt.end());
+    valid_ = true;
     return true;
   }
   if (!tail.empty()) {
@@ -190,11 +192,12 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
     }
     tokens_.insert(tokens_.end(), tail.begin(), tail.end());
   }
+  valid_ = true;
   return true;
 }
 
 bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
-  if (tokens_.size() + 1 > max_context_) {
+  if (model_->executor_->position() + 1u > max_context_) {
     AssignError(error_msg, "session context is full");
     return false;
   }
@@ -219,6 +222,28 @@ void Session::Reset() {
   model_->executor_->Reset();
   tokens_.clear();
   logits_.clear();
+  valid_ = true;
+}
+
+void Session::AdoptRestoredFrontier(std::size_t rows, const float* logits,
+                                    std::size_t logits_count) {
+  model_->executor_->SetPosition(static_cast<std::uint32_t>(rows));
+  tokens_.clear();
+  if (logits != nullptr && logits_count != 0) {
+    logits_.assign(logits, logits + logits_count);
+    valid_ = true;
+    return;
+  }
+  logits_.clear();
+  valid_ = false;
+}
+
+void Session::AdoptKnownPrefix(std::span<const std::int32_t> known) {
+  if (static_cast<std::size_t>(model_->executor_->position()) != known.size()) {
+    throw std::logic_error(
+        "Flint known-prefix length does not match the restored write head");
+  }
+  tokens_.assign(known.begin(), known.end());
   valid_ = true;
 }
 

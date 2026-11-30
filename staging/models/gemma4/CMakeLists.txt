@@ -80,10 +80,10 @@ if (ENGINE_ENABLE_HIP)
   # Host code (hipMemcpy only), so it compiles as CXX and links the executor's
   # hip::host transitively.
   add_library(gufo_gemma4_engine STATIC EXCLUDE_FROM_ALL
-    engine.cpp)
+    engine.cpp cache_adapter.cpp)
   set_target_properties(gufo_gemma4_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
   target_include_directories(gufo_gemma4_engine PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_gemma4_engine PUBLIC
-    gufo_gemma4_executor gufo_gemma4 gufo_core)
+    gufo_gemma4_executor gufo_gemma4 gufo_core gufo_cache_hip)
 endif()

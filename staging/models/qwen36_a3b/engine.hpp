@@ -89,6 +89,10 @@ public:
   [[nodiscard]] std::size_t SessionBytes(std::uint32_t context) const noexcept;
   /// Device scratch the executor keeps shared across every session.
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
+  /// Tokens one batched prefill pass consumes; longer spans are processed in
+  /// chunks of this size. The serve scheduling profile and the component-
+  /// cache prefill plan use it so checkpoints land on chunk ends.
+  [[nodiscard]] std::uint32_t PrefillChunk() const noexcept;
 
 private:
   Model() = default;
@@ -143,6 +147,53 @@ public:
   }
   void Reset();
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
+
+  /// Tokens ledger length, independent of the device position: the cache
+  /// adapter compares it against the runner's prompt offset to tell a
+  /// restored or reset session (empty ledger) from one that already replayed
+  /// the prefix.
+  [[nodiscard]] std::size_t TokenLedgerSize() const noexcept {
+    return tokens_.size();
+  }
+  /// Rows held by the MTP draft caches. It trails `Position()` by the tokens
+  /// of the newest accepted-but-undrafted step, or stays 0 while the session
+  /// runs plain, so the cache adapter carries it per-component.
+  [[nodiscard]] std::uint32_t MTPPosition() const noexcept;
+
+  /// Device planes of one live session, as raw pointers so this header stays
+  /// free of HIP. The arrays are indexed by layer: `k_cache`/`v_cache` are
+  /// null on Gated DeltaNet layers, `gdn_state`/`gdn_history` null on full
+  /// attention layers, and the draft planes null without an MTP block. Only
+  /// valid while the session is; the FP16 KV mirrors are derived data and
+  /// intentionally absent (see the executor for the restore contract).
+  struct SessionCacheViews {
+    std::uint32_t num_layers{0};
+    std::uint32_t context{0};
+    std::vector<float*> k_cache;
+    std::vector<float*> v_cache;
+    std::vector<float*> gdn_state;
+    std::vector<float*> gdn_history;
+    float* mtp_k{nullptr};
+    float* mtp_v{nullptr};
+    float* mtp_prev_hidden{nullptr};
+  };
+  [[nodiscard]] SessionCacheViews CacheViews() const;
+  /// Regenerates the FP16 KV mirrors from the session's FP32 planes over
+  /// trunk rows `[0, rows)` and draft rows `[0, mtp_rows)`; a restore calls
+  /// it after installing the FP32 rows, before adopting the frontier.
+  void RefreshF16Mirrors(std::size_t rows, std::size_t mtp_rows);
+  /// Makes the session state equal to a frontier the adapter installed
+  /// directly into the device planes: rewinds the trunk and draft heads to
+  /// `rows`/`mtp_rows`, clears the token ledger (the runner refills it
+  /// through `AdoptKnownPrefix` from the prompt the frontier belongs to),
+  /// and publishes `logits` as the frontier logits when given. A null logits
+  /// view leaves the session without a decodable head, which is the state
+  /// between `BeginRestore` and the private component arriving.
+  void AdoptRestoredFrontier(std::size_t rows, std::size_t mtp_rows,
+                             const float* logits, std::size_t logits_count);
+  /// Refills the token ledger to match a restored frontier without running a
+  /// forward. Throws unless the ledger length equals the trunk head.
+  void AdoptKnownPrefix(std::span<const std::int32_t> known);
   /// Bounds on the per-round MTP draft count. The session starts at `max`
   /// drafts, grows while drafts keep being fully accepted and shrinks on
   /// rejections down to `min`; `min` == `max` pins the count.

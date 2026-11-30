@@ -5,9 +5,11 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -15,13 +17,17 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/adapter.hpp"
+#include "src/cache/identity.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/sampling.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
+#include "staging/models/gemma4/cache_adapter.hpp"
 #include "staging/models/gemma4/chat_template.hpp"
 #include "staging/models/gemma4/vision/prompt.hpp"
 
@@ -47,12 +53,54 @@ using server::TextRunnerToken;
 using Gemma4Model = Model;
 using Gemma4Session = Session;
 
-constexpr std::string_view kGemma4StateAbi = "gemma4-rocm-session-v1";
+constexpr std::string_view kGemma4StateAbi = "gemma4-cache-v1";
+constexpr std::size_t kPrefillChunk = 4096;
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
+}
+
+/// Canonical compatibility bytes: a restored frontier is only meaningful for an
+/// identical artifact layout, serving window and draft configuration, so two
+/// loads share cached rows only when every one of these matches. The per-layer
+/// KV geometry is summed (full and sliding-window layers differ), and the MTP
+/// settings are folded in because the private frontier is the last-token logits
+/// a draft width was sampled from.
+cache::Identity Gemma4CompatibilityIdentity(const Model& model,
+                                            std::uint32_t max_context,
+                                            bool use_mtp,
+                                            std::uint32_t min_drafts,
+                                            std::uint32_t max_drafts) {
+  const Config& c = model.config();
+  cache::Identity id;
+  const auto put = [&id](std::uint64_t value) {
+    for (int i = 0; i < 8; ++i)
+      id.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu));
+  };
+  for (const char ch : kGemma4StateAbi)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  const std::string name = model.ModelName();
+  for (const char ch : name)
+    id.push_back(static_cast<std::uint8_t>(ch));
+  std::uint64_t kv_row_bytes = 0;
+  for (std::uint32_t layer = 0; layer < c.num_layers; ++layer)
+    kv_row_bytes += static_cast<std::uint64_t>(c.AttentionKvDim(layer)) * 2u;
+  put(c.num_layers);
+  put(c.vocab_size);
+  put(c.hidden_size);
+  put(c.num_heads);
+  put(c.head_dim_full);
+  put(c.head_dim_swa);
+  put(c.sliding_window);
+  put(kv_row_bytes);
+  put(c.context_length);
+  put(max_context);
+  put(use_mtp ? 1u : 0u);
+  put(min_drafts);
+  put(max_drafts);
+  return id;
 }
 
 std::string_view ChatRoleName(tokenization::ChatRole role) {
@@ -102,26 +150,22 @@ struct Gemma4ImageContext final : TextPromptContext {
   std::vector<vision::VisionSlot> slots;
 };
 
+/// A runner state bound to the cache's execution slot. The component cache owns
+/// the slot and drives restore/capture through the adapter (which created the
+/// session); the state only drives generation on the slot's session, carries
+/// the per-request vision context (never part of the cached frontier) and
+/// releases the slot back to the adapter when the host discards it.
 class Gemma4TextRunnerState final : public TextRunnerState {
 public:
-  Gemma4TextRunnerState(const std::shared_ptr<Gemma4Model>& model,
-                        std::uint32_t max_context, bool use_mtp,
-                        std::uint32_t min_drafts, std::uint32_t max_drafts) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Gemma-4 session: " + error);
-    }
-    // Serve decodes with MTP speculative decoding, so the draft cache must be
-    // filled during prefill. Enable it before the first Sync.
-    if (use_mtp) {
-      session_->SetMtpEnabled(true);
-      session_->SetDraftLimits(min_drafts, max_drafts);
-    }
-  }
+  Gemma4TextRunnerState(Gemma4Session& session, cache::Adapter& adapter,
+                        cache::Slot& slot)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        position_(session.Position()) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
+    (void)adapter_->Invalidate(*slot_);
     vision_context_.reset();
     position_ = 0;
   }
@@ -139,7 +183,9 @@ public:
   }
 
 private:
-  std::unique_ptr<Gemma4Session> session_;
+  Gemma4Session* session_;
+  cache::Adapter* adapter_;
+  cache::Slot* slot_;
   std::shared_ptr<const Gemma4ImageContext> vision_context_;
   std::size_t position_{0};
 };
@@ -174,7 +220,9 @@ public:
         max_context_(max_context),
         use_mtp_(use_mtp),
         min_drafts_(min_drafts),
-        max_drafts_(max_drafts) {}
+        max_drafts_(max_drafts),
+        identity_(Gemma4CompatibilityIdentity(*model_, max_context_, use_mtp_,
+                                              min_drafts_, max_drafts_)) {}
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kGemma4;
@@ -201,16 +249,18 @@ public:
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = use_mtp_,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0u,
                 .prefix_reuse = true,
+                .prefill_alignment = 1,
             },
-        .persistence = std::nullopt,
+        .scheduling =
+            ext::TextSchedulingProfile{
+                .pass_tokens =
+                    std::min<std::size_t>(kPrefillChunk, max_context_),
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
     };
   }
 
@@ -329,9 +379,33 @@ public:
     return model_->Decode(Gemma4EngineTokens(tokens));
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
+  [[nodiscard]] std::unique_ptr<server::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t) const override {
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<Gemma4CacheAdapter>(model_, max_context_, identity_,
+                                             use_mtp_, min_drafts_,
+                                             max_drafts_),
+        ledger,
+        {[] { return server::HostSnapshotCeilingBytes(); },
+         [](std::string_view) {}, [](std::string_view) {}});
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& gemma_adapter = dynamic_cast<Gemma4CacheAdapter&>(adapter);
     return std::make_unique<Gemma4TextRunnerState>(
-        model_, max_context_, use_mtp_, min_drafts_, max_drafts_);
+        gemma_adapter.GetSession(slot), adapter, slot);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    RequireGemma4State(state).set_position(position);
+  }
+
+  [[nodiscard]] bool HasDecodeFrontier(
+      const TextRunnerState& state) const override {
+    return !RequireGemma4State(state).session().Logits().empty();
   }
 
   void PreparePrefixReuse(
@@ -355,6 +429,13 @@ public:
       throw std::logic_error("Gemma-4 prefill has no remaining input");
     }
     std::string error;
+
+    // A restored frontier rewrote the KV rows and the write head but left the
+    // session's token ledger empty; seed it so Sync appends the prompt tail at
+    // the restored position instead of taking the empty ledger for an early
+    // divergence and replaying the whole prompt from the head. `ContextSize()`
+    // is the window here, not the token count, so the ledger length is the
+    // count that reveals the unrestored state.
     if (const auto vision = gemma.vision_context(); vision != nullptr) {
       if (offset != 0) {
         throw std::logic_error(
@@ -373,6 +454,10 @@ public:
           .consumed_tokens = prompt.size(),
           .decode_ready = true,
       };
+    }
+    if (gemma.session().TokenLedgerSize() < offset) {
+      gemma.session().AdoptKnownPrefix(
+          Gemma4EngineTokens(prompt.first(offset)));
     }
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
@@ -574,6 +659,7 @@ private:
   bool use_mtp_;
   std::uint32_t min_drafts_;
   std::uint32_t max_drafts_;
+  cache::Identity identity_;
 };
 
 }  // namespace

@@ -1,9 +1,9 @@
 #include "staging/models/glm5_next/engine.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <utility>
-
-#include <hip/hip_runtime.h>
 
 #include "src/core/gguf_reader.hpp"
 #include "staging/models/glm5_next/kernels/rocm/device_model.hpp"
@@ -82,8 +82,7 @@ std::shared_ptr<Session> Model::CreateSession(std::uint32_t max_context,
     return nullptr;
   }
   if (!live_session_.expired()) {
-    AssignError(error_msg,
-                "the GLM-5 device state is shared by all sessions");
+    AssignError(error_msg, "the GLM-5 device state is shared by all sessions");
     return nullptr;
   }
   std::unique_ptr<rocm::Session> state =
@@ -127,8 +126,8 @@ vision::PreparedPrompt Model::EncodeChatVision(
     AssignError(error_msg, "chat template rendering failed");
     return empty;
   }
-  return vision::BuildPrompt(*tokenizer_, *rendered, images,
-                             vision_->config(), error_msg);
+  return vision::BuildPrompt(*tokenizer_, *rendered, images, vision_->config(),
+                             error_msg);
 }
 
 std::string Model::TokenText(std::int32_t token) const {
@@ -152,13 +151,12 @@ bool Model::HasMtp() const noexcept {
 }
 
 std::string Model::ModelName() const {
-  return std::string(reader_->GetMetadataString("general.name")
-                         .value_or("GLM-5.3-Flash"));
+  return std::string(
+      reader_->GetMetadataString("general.name").value_or("GLM-5.3-Flash"));
 }
 
 std::size_t Model::ResidentBytes() const noexcept {
-  const std::size_t trunk =
-      device_ == nullptr ? 0 : device_->resident_bytes();
+  const std::size_t trunk = device_ == nullptr ? 0 : device_->resident_bytes();
   return trunk + (vision_ == nullptr ? 0 : vision_->resident_bytes());
 }
 
@@ -189,8 +187,8 @@ Session::~Session() {
 void Session::SyncLogits() {
   logits_.resize(model_->VocabSize());
   if (hipMemcpy(logits_.data(), model_->executor_->logits(),
-                logits_.size() * sizeof(float), hipMemcpyDeviceToHost) !=
-      hipSuccess) {
+                logits_.size() * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
     valid_ = false;
   }
 }
@@ -258,8 +256,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   std::size_t total_rows = 0;
   for (const vision::VisionSlot& slot : images) {
     if (slot.count == 0U || slot.offset >= prompt.size() ||
-        static_cast<std::size_t>(slot.offset) + slot.count >
-            prompt.size()) {
+        static_cast<std::size_t>(slot.offset) + slot.count > prompt.size()) {
       AssignError(error_msg, "image span is outside the prompt");
       return false;
     }
@@ -269,8 +266,8 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
     (void)hipFree(vision_dev_);
     vision_dev_ = nullptr;
     vision_dev_cap_ = 0;
-    if (hipMalloc(&vision_dev_,
-                  total_rows * hidden * sizeof(float)) != hipSuccess) {
+    if (hipMalloc(&vision_dev_, total_rows * hidden * sizeof(float)) !=
+        hipSuccess) {
       vision_dev_ = nullptr;
       AssignError(error_msg, "vision embedding staging allocation failed");
       return false;
@@ -367,10 +364,66 @@ void Session::SetMtpEnabled(bool enabled) {
   model_->executor_->SetMtpPrefill(enabled);
 }
 
+std::uint32_t Model::PrefillChunk() const noexcept {
+  return rocm::Executor::kChunk;
+}
+
+SessionCacheViews Session::CacheViews() const {
+  const rocm::Session::CachePlanes planes = state_->cache_planes();
+  SessionCacheViews views;
+  views.capacity = state_->capacity();
+  views.latent.reserve(planes.latent.size());
+  for (__half* plane : planes.latent) {
+    views.latent.push_back(plane);
+  }
+  views.pool.reserve(planes.pool.size());
+  for (float* plane : planes.pool) {
+    views.pool.push_back(plane);
+  }
+  views.conv.reserve(planes.conv_hist.size());
+  for (float* plane : planes.conv_hist) {
+    views.conv.push_back(plane);
+  }
+  views.kda.reserve(planes.kda_state.size());
+  for (float* plane : planes.kda_state) {
+    views.kda.push_back(plane);
+  }
+  views.conv_bytes = planes.conv_bytes;
+  views.state_bytes = planes.state_bytes;
+  views.draft_hidden = model_->executor_->SeedHiddenRow();
+  return views;
+}
+
+void Session::AdoptRestoredFrontier(std::uint32_t rows, const float* logits,
+                                    std::uint32_t logits_count) {
+  // The adapter installed the device planes for exactly `rows` committed
+  // tokens; the trunk cursor points at the last of them and the draft
+  // cursor aligns with it (the state a completed draft round leaves).
+  state_->SetRewoundPosition(rows == 0U ? -1
+                                        : static_cast<std::int64_t>(rows) - 1);
+  tokens_.clear();
+  pending_token_ = -1;
+  pending_h_row_ = 0;
+  draft_k_ = draft_min_;
+  draft_streak_ = 0U;
+  logits_.clear();
+  if (logits != nullptr && logits_count == model_->VocabSize()) {
+    logits_.assign(logits, logits + logits_count);
+  }
+  valid_ = true;
+}
+
+void Session::AdoptKnownPrefix(std::span<const std::int32_t> known) {
+  if (Position() != known.size()) {
+    throw std::logic_error(
+        "GLM-5 restored prefix does not match the session position");
+  }
+  tokens_.assign(known.begin(), known.end());
+}
+
 bool Session::DecodeStep(std::size_t max_tokens,
-                         sampling::SamplerState& sampler,
-                         DecodeResult* result, std::string* error_msg,
-                         bool stop_at_eos) {
+                         sampling::SamplerState& sampler, DecodeResult* result,
+                         std::string* error_msg, bool stop_at_eos) {
   if (!valid_) {
     AssignError(error_msg,
                 "session needs a successful Sync after a failed operation");
@@ -433,9 +486,8 @@ bool Session::DecodeStep(std::size_t max_tokens,
   const std::size_t vocab = draft_logits_.size();
   const bool sampled = !sampler.config().can_use_unmodified_argmax();
   const std::int32_t token =
-      pending_token >= 0
-          ? pending_token
-          : static_cast<std::int32_t>(sampler.Sample(logits_));
+      pending_token >= 0 ? pending_token
+                         : static_cast<std::int32_t>(sampler.Sample(logits_));
   if (is_stop(token)) {
     result->stop = true;
     return true;
@@ -448,11 +500,10 @@ bool Session::DecodeStep(std::size_t max_tokens,
   // row), the same input the serial correction row used to leave behind.
   valid_ = false;
   if (pending_token >= 0) {
-    model_->executor_->MtpStep(
-        *state_, pending_token,
-        model_->executor_->verify_hidden() +
-            static_cast<std::size_t>(pending_h_row_) *
-                model_->config().hidden_size);
+    model_->executor_->MtpStep(*state_, pending_token,
+                               model_->executor_->verify_hidden() +
+                                   static_cast<std::size_t>(pending_h_row_) *
+                                       model_->config().hidden_size);
   } else {
     model_->executor_->MtpStep(*state_, token,
                                model_->executor_->last_hidden());
@@ -548,10 +599,9 @@ bool Session::DecodeStep(std::size_t max_tokens,
     committed.push_back(static_cast<sampling::TokenId>(drafts[i]));
   }
   if (accepted == k) {
-    model_->executor_->MtpAdvance(
-        *state_, drafts[k - 1],
-        model_->executor_->verify_hidden() +
-            (k - 1) * model_->config().hidden_size);
+    model_->executor_->MtpAdvance(*state_, drafts[k - 1],
+                                  model_->executor_->verify_hidden() +
+                                      (k - 1) * model_->config().hidden_size);
     logits_.assign(row(k).begin(), row(k).end());
     if (!stopped) {
       ++draft_streak_;
@@ -561,8 +611,8 @@ bool Session::DecodeStep(std::size_t max_tokens,
       }
     }
   } else {
-    model_->executor_->RollbackVerify(*state_,
-                                      static_cast<std::uint32_t>(accepted + 1U));
+    model_->executor_->RollbackVerify(
+        *state_, static_cast<std::uint32_t>(accepted + 1U));
     draft_k_ = std::max(draft_min_, draft_k_ - 1U);
     draft_streak_ = 0U;
   }

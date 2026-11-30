@@ -40,6 +40,23 @@ public:
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   void Reset() noexcept { position_ = 0; }
 
+  /// The component-cache adapter installs a restored KV frontier directly:
+  /// the layer pointers and strides are read-only device addresses (never a
+  /// copy), and `SetPosition` moves the write head to the restored row count
+  /// so the next Forward continues the prefix. Narrow by design: a restore
+  /// only takes these two facts, never the running logits or activation
+  /// state.
+  struct CacheView {
+    void* k_plane;  ///< f16 [num_layers][kv_capacity][kv_dim]
+    void* v_plane;  ///< f16 [num_layers][kv_capacity][kv_dim]
+    std::size_t layer_stride_elements;  ///< kv_capacity * kv_dim
+    std::uint32_t kv_capacity;
+    std::uint32_t kv_dim;
+    std::uint32_t num_layers;
+  };
+  [[nodiscard]] CacheView cache() const noexcept;
+  void SetPosition(std::uint32_t position) noexcept { position_ = position; }
+
   /// Device bytes held by this executor (weights, activations, KV caches),
   /// accumulated while `Create` allocates.
   [[nodiscard]] std::size_t device_bytes() const noexcept;

@@ -50,6 +50,49 @@ public:
 
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
 
+  /// Tokens one batched prefill pass consumes; `Process` chunks longer
+  /// spans into passes of this size. The serve scheduling profile and the
+  /// component-cache prefill plan use it so checkpoints land on chunk ends.
+  [[nodiscard]] static constexpr std::uint32_t prefill_chunk() noexcept {
+    return kPrefillChunk;
+  }
+  [[nodiscard]] std::uint32_t max_context() const noexcept {
+    return max_context_;
+  }
+
+  /// Device planes of the resident per-layer state, as raw pointers, for
+  /// the component-cache restore contract. `kv_rows` is null off attention
+  /// layers, `conv_state`/`ssm_state` off mamba layers; `kvdim` is one
+  /// attention row's half-width in floats (a row holds K then V). Valid
+  /// from `Init` until destruction. `SetPosition` rewinds write heads
+  /// exactly like `Reset` without touching any bytes: pair it with
+  /// installing the KV rows for `[0, position)` and a matching token
+  /// ledger at the same count, or the next forward reads stale rows.
+  [[nodiscard]] float* kv_rows(std::uint32_t layer) const noexcept {
+    return layer < layers_.size() &&
+                   layers_[layer].kind == Config::LayerKind::kAttention
+               ? layers_[layer].kv
+               : nullptr;
+  }
+  [[nodiscard]] std::uint32_t kvdim(std::uint32_t layer) const noexcept {
+    return layer < layers_.size() ? layers_[layer].kvdim : 0U;
+  }
+  [[nodiscard]] float* conv_state(std::uint32_t layer) const noexcept {
+    return layer < layers_.size() &&
+                   layers_[layer].kind == Config::LayerKind::kMamba
+               ? layers_[layer].conv_state
+               : nullptr;
+  }
+  [[nodiscard]] float* ssm_state(std::uint32_t layer) const noexcept {
+    return layer < layers_.size() &&
+                   layers_[layer].kind == Config::LayerKind::kMamba
+               ? layers_[layer].ssm_state
+               : nullptr;
+  }
+  void SetPosition(std::uint32_t position) noexcept {
+    position_ = position <= max_context_ ? position : max_context_;
+  }
+
   /// Device footprint split for serve resource accounting.
   [[nodiscard]] std::size_t WeightBytes() const noexcept {
     return weight_bytes_;

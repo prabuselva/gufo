@@ -133,6 +133,46 @@ public:
   /// entirely.
   void SetMtpEnabled(bool enabled);
 
+  /// Tokens ledger length, independent of the device position: the cache
+  /// adapter compares it against the runner's prompt offset to tell a
+  /// restored or reset session (empty ledger) from one that already replayed
+  /// the prefix.
+  [[nodiscard]] std::size_t TokenLedgerSize() const noexcept {
+    return tokens_.size();
+  }
+  /// Rows held by the MTP draft caches. It trails `Position()` by the tokens
+  /// of the newest accepted-but-undrafted step, or stays 0 while the session
+  /// runs plain, so the cache adapter carries it per-component.
+  [[nodiscard]] std::uint32_t MTPPosition() const noexcept;
+
+  /// Device planes of one live session, as void* so this header stays free
+  /// of HIP. The row arrays are indexed by layer (null on layers that do not
+  /// own the plane); the draft planes are null without an MTP block. Only
+  /// the cache adapter consumes these, never across devices.
+  struct SessionCacheViews {
+    std::vector<void*> mla_kv;
+    std::vector<void*> mla_kpe;
+    std::vector<void*> kda_conv;
+    std::vector<void*> kda_state;
+    void* mtp_kv{nullptr};
+    void* mtp_kpe{nullptr};
+    std::uint32_t num_layers{0};
+    std::uint32_t context{0};
+  };
+  [[nodiscard]] SessionCacheViews CacheViews() const;
+
+  /// Adopts a frontier restored from the component cache: the planes were
+  /// written by the adapter, so this only installs the position heads (trunk
+  /// and paired draft rows) and the read-back logits, and clears the token
+  /// ledger for `AdoptKnownPrefix` to refill.
+  void AdoptRestoredFrontier(std::size_t rows, std::size_t mtp_rows,
+                             const float* logits, std::size_t logits_count);
+
+  /// Rebuilds the token ledger after a restore without any device work. The
+  /// caller must present exactly the restored frontier's tokens; a mismatch
+  /// means the ledger and the planes disagree, which is a contract bug.
+  void AdoptKnownPrefix(std::span<const std::int32_t> known);
+
 private:
   friend class Model;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);

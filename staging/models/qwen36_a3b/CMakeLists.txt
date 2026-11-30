@@ -66,10 +66,12 @@ if (ENGINE_ENABLE_HIP)
   # Gufo-owned API over the ROCm runtime: one resident model and one session.
   # Built only by explicit GPU validation targets until the CLI consumes it.
   add_library(gufo_qwen36_a3b_engine STATIC EXCLUDE_FROM_ALL
-    engine.cpp)
+    engine.cpp cache_adapter.cpp)
   set_target_properties(gufo_qwen36_a3b_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
   target_include_directories(gufo_qwen36_a3b_engine PUBLIC ${PROJECT_SOURCE_DIR})
+  # gufo_cache_hip brings the component-cache contracts the adapter
+  # implements and the HIP snapshot copies it captures and restores through.
   target_link_libraries(gufo_qwen36_a3b_engine PUBLIC
-    gufo_qwen36_a3b_executor gufo_qwen36_a3b gufo_core)
+    gufo_qwen36_a3b_executor gufo_qwen36_a3b gufo_core gufo_cache_hip)
 endif()

@@ -38,6 +38,29 @@ public:
     return allocated_bytes_;
   }
 
+  // Component-cache restore view. These caches are per-session and owned by
+  // this object, so the adapter reads their device addresses here (never a
+  // copy) and rewinds the write head through `SetPosition` after installing a
+  // restored KV frontier. A restore takes only the layer rows and the write
+  // head, never the running logits or the draft hidden, which the private
+  // component and the next forward re-establish. `SetPosition` must be paired
+  // with `Session::AdoptKnownPrefix` at the same row count.
+  [[nodiscard]] std::uint32_t num_cache_layers() const noexcept {
+    return static_cast<std::uint32_t>(k_cache_.size());
+  }
+  /// Row width in F16 elements of one layer's K/V row: `NumKvHeads * HeadDim`
+  /// (varies between the SWA and full-attention layers).
+  [[nodiscard]] std::uint32_t cache_row_elems(std::uint32_t layer) const {
+    return c_.NumKvHeads(layer) * c_.HeadDim(layer);
+  }
+  [[nodiscard]] const __half* k_plane(std::uint32_t layer) const noexcept {
+    return k_cache_[layer];
+  }
+  [[nodiscard]] const __half* v_plane(std::uint32_t layer) const noexcept {
+    return v_cache_[layer];
+  }
+  void SetPosition(std::uint32_t position) noexcept { position_ = position; }
+
 private:
   friend class Executor;
   Session(const Config& c, std::uint32_t max_context)
