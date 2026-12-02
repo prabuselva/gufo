@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "qfn_mmq.h"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/gemm.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/routed_f16.hpp"
 #include "staging/tests/models/qwen36_a3b/hip_test.hpp"

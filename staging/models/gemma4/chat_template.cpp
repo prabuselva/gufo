@@ -8,9 +8,9 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/json.hpp"
+#include "src/platform/crypto/sha256.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/formats/json/cpp/json.hpp"
 #include "staging/models/gemma4/tool_syntax.hpp"
 
 namespace gufo::models::gemma4 {

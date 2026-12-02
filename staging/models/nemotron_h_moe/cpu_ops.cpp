@@ -4,7 +4,7 @@
 #include <cstring>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/nemotron_h_moe/cpu_tables.hpp"
 
 namespace gufo::models::nemotron_h_moe::cpu {

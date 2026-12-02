@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/ling3_0/kernels/rocm/executor.hpp"
 #include "staging/models/ling3_0/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"

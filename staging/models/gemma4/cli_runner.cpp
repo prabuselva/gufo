@@ -1,6 +1,6 @@
 #include "staging/models/gemma4/cli_runner.hpp"
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 namespace gufo::models::gemma4 {
 
@@ -31,11 +31,11 @@ bool IsGemma4(const core::GgufReader& reader) {
 
 #include "src/cli/bench/bench.hpp"
 #include "src/cli/prompt/prompt.hpp"
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/image.hpp"
-#include "src/core/reasoning.hpp"
-#include "src/core/sampling.hpp"
+#include "src/platform/crypto/sha256.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/formats/image/image.hpp"
+#include "src/runtime/model/reasoning.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "staging/models/gemma4/chat_template.hpp"
 #include "staging/models/gemma4/engine.hpp"

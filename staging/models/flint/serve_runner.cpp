@@ -17,12 +17,12 @@
 #include <utility>
 #include <vector>
 
-#include "src/cache/adapter.hpp"
-#include "src/cache/identity.hpp"
-#include "src/cli/serve/text_generation_backend.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/component_cache_resources.hpp"
+#include "src/runtime/cache/adapter.hpp"
+#include "src/runtime/cache/identity.hpp"
+#include "src/serving/text/text_generation_backend.hpp"
+#include "src/serving/text/text_model_runner.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/hip/component_cache_resources.hpp"
 #include "staging/models/flint/cache_adapter.hpp"
 #include "staging/models/flint/chat_template.hpp"
 

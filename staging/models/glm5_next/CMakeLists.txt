@@ -21,7 +21,7 @@ if (ENGINE_ENABLE_HIP)
   # down, Q2_K/Q3_K nextn) into the F32 dot on the fly. Linked by the
   # executor, the engine and the GPU validation targets.
   # -ffast-math is deliberately omitted so the decode math stays bit-faithful
-  # to src/core/quant/ggml_dequant.cpp.
+  # to src/runtime/quant/ggml_dequant.cpp.
   add_library(gufo_glm5_next_kernels STATIC
     kernels/rocm/dense_wmma.hip.cpp
     kernels/rocm/gemv.hip.cpp

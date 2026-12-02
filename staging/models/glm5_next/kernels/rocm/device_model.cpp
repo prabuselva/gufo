@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/hip/weight_upload.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
 
 namespace gufo::models::glm5_next::rocm {
 namespace {

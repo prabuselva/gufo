@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "staging/models/gemma4/chat_template.hpp"
 #include "staging/models/gemma4/engine.hpp"
 

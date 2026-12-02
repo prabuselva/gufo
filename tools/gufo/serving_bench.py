@@ -353,18 +353,28 @@ def run_request(
     cache_prompt: bool | None = None,
     messages: list[dict[str, str]] | None = None,
     extra_body: dict[str, Any] | None = None,
+    raw: bool = False,
 ) -> RequestObservation:
     if endpoint_profile not in ENDPOINT_PROFILES:
         raise ValueError("endpoint profile must be gufo or openai")
+    if raw and messages:
+        raise ValueError("a raw completion takes a prompt, not messages")
     payload: dict[str, Any] = {
         "model": model,
-        # `messages` overrides the single-turn prompt for cached-prefix workloads.
-        "messages": messages or [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
+    }
+    if raw:
+        # A text completion: the prompt is the model's input as is (no chat
+        # template), so a task's output starts at the first generated token.
+        payload["prompt"] = prompt
+    else:
+        # `messages` overrides the single-turn prompt for cached-prefix workloads.
+        payload["messages"] = messages or [{"role": "user", "content": prompt}]
+    payload.update({
         **benchmark_sampling(temperature, endpoint_profile),
         "stream": True,
         "stream_options": {"include_usage": True},
-    }
+    })
     if cache_prompt is not None:
         # Both Gufo and llama-server honor this request-level cache policy.
         payload["cache_prompt"] = cache_prompt
@@ -372,7 +382,7 @@ def run_request(
         payload.update(extra_body)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = urllib.request.Request(
-        base_url.rstrip("/") + "/v1/chat/completions",
+        base_url.rstrip("/") + ("/v1/completions" if raw else "/v1/chat/completions"),
         data=body,
         headers={
             **_authorization_headers(),
@@ -416,7 +426,12 @@ def run_request(
                         + json.dumps(chunk["error"], sort_keys=True)
                     )
                 choices = chunk.get("choices")
-                if isinstance(choices, list) and choices:
+                if raw and isinstance(choices, list) and choices:
+                    text = choices[0].get("text")
+                    if isinstance(text, str) and text:
+                        completion_parts.append(text)
+                        useful_event_times.append(clock())
+                elif isinstance(choices, list) and choices:
                     delta = choices[0].get("delta", {})
                     if isinstance(delta, dict):
                         content = delta.get("content")
@@ -470,7 +485,9 @@ def run_request(
         or not isinstance(completion_tokens, int)
         or completion_tokens < 0
         or not isinstance(details, dict)
-        or (metrics is None and endpoint_profile == "gufo")
+        # (Gufo's text completions carry no `gufo` block: their prefill
+        # follows from the token counts)
+        or (metrics is None and endpoint_profile == "gufo" and not raw)
         or (metrics is not None and not isinstance(metrics, dict))
     ):
         raise RuntimeError("terminal usage has an incompatible schema")
@@ -532,17 +549,24 @@ def run_request(
         cache_hit = bool(metrics.get("cache_hit", cache_hit))
     elif timings is not None:
         # llama-server `timings`: prompt_n counts prompt tokens actually
-        # evaluated, cache_n the tokens reused from its prompt cache.
+        # evaluated, cache_n the tokens reused from its prompt cache.  When a
+        # partial timings object omits prompt_n, the evaluated count falls
+        # back to the partition of prompt_tokens left after the adopted
+        # cached tokens, as in the "none" branch below.
         metrics_source = "llama_timings"
-        prefill_tokens = _optional_integer(timings, "prompt_n", prompt_tokens)
         llama_cached = _optional_integer(timings, "cache_n", 0)
         if llama_cached > cached_prompt_tokens:
             cached_prompt_tokens = min(llama_cached, prompt_tokens)
         cache_hit = cache_hit or llama_cached > 0
+        prefill_tokens = _optional_integer(
+            timings, "prompt_n", prompt_tokens - cached_prompt_tokens
+        )
         prefill_ms = _optional_number(timings, "prompt_ms")
         decode_ms = _optional_number(timings, "predicted_ms")
         predicted_n = _optional_integer(timings, "predicted_n", 0)
-        if decode_ms is not None and predicted_n > 1:
+        # Only pair the server's duration with the usage count when they
+        # describe the same number of generated tokens.
+        if decode_ms is not None and predicted_n == completion_tokens > 1:
             server_inter_token_ms = decode_ms / (predicted_n - 1)
         if draft_tokens == 0:
             draft_tokens = _optional_integer(timings, "draft_n", 0)

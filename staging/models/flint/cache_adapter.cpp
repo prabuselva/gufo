@@ -10,8 +10,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/cache/completion.hpp"
-#include "src/core/hip/snapshot_copy.hpp"
+#include "src/runtime/cache/completion.hpp"
+#include "src/runtime/hip/snapshot_copy.hpp"
 #include "staging/models/flint/config.hpp"
 #include "staging/models/flint/kernels/rocm/executor.hpp"
 

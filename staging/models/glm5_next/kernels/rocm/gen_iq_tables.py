@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate iq_tables.hip.hpp from src/core/quant/ggml_iq_grids.inc.
+"""Regenerate iq_tables.hip.hpp from src/runtime/quant/ggml_iq_grids.inc.
 
 The device tables must stay byte-identical to the shared CPU tables; the
 gemv kernel target includes only the generated header.
@@ -9,14 +9,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
-SRC = ROOT / "src/core/quant/ggml_iq_grids.inc"
+SRC = ROOT / "src/runtime/quant/ggml_iq_grids.inc"
 DST = Path(__file__).resolve().parent / "iq_tables.hip.hpp"
 
 HEADER = """#ifndef GUFO_MODELS_GLM5_NEXT_KERNELS_ROCM_IQ_TABLES_HIP_HPP_
 #define GUFO_MODELS_GLM5_NEXT_KERNELS_ROCM_IQ_TABLES_HIP_HPP_
 
 // Device-side IQ codebook tables. Values are byte-identical to the shared
-// CPU tables in src/core/quant/ggml_iq_grids.inc; regenerate with
+// CPU tables in src/runtime/quant/ggml_iq_grids.inc; regenerate with
 //   python3 staging/models/glm5_next/kernels/rocm/gen_iq_tables.py
 // whenever the core file changes (the parity test fails otherwise). Like the
 // DS4 iq2_tables.hip.hpp precedent, the definitions live in a header included

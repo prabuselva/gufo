@@ -35,8 +35,7 @@ endif()
 # libraries behind the public link contracts are required.
 find_package(Threads REQUIRED)
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-find_package(OpenSSL REQUIRED COMPONENTS Crypto)
-foreach(package CURL ZLIB OpenMP)
+foreach(package ZLIB OpenMP)
   find_package(${package} QUIET)
 endforeach()
 # Extension-only libraries come from each extension's manifest `packages`.
@@ -99,14 +98,13 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/GufoExtensionVersion.cmake)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/cmake/GufoExtensionVersion.hpp.in"
   "${generated}/gufo/ext/detail/api_version.hpp" @ONLY)
 add_library(gufo_ext_runtime INTERFACE)
+# public-include holds only stubs that reject the old src/ spelling of
+# internal headers; the headers themselves are under include/gufo/ext/internal.
 target_include_directories(gufo_ext_runtime INTERFACE
   "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/public-include"
   "${generated}")
 target_compile_features(gufo_ext_runtime INTERFACE cxx_std_20)
-# `sha256.hpp` in the runtime surface exposes OpenSSL types.
-target_link_libraries(gufo_ext_runtime INTERFACE $<COMPILE_ONLY:OpenSSL::Crypto>)
 add_library(gufo_ext_core INTERFACE)
-target_link_libraries(gufo_ext_core INTERFACE OpenSSL::Crypto)
 add_library(gufo_ext_cache INTERFACE)
 if(ENGINE_ENABLE_HIP)
   add_library(gufo_ext_hip INTERFACE)
@@ -134,7 +132,7 @@ endif()
 if(NOT GUFO_EXTENSION_MODULES)
   message(FATAL_ERROR "GUFO_EXTENSION_MODULES names the extensions to build")
 endif()
-set(GUFO_SURFACE_SOURCE_ROOT "${CMAKE_CURRENT_LIST_DIR}/public-include")
+set(GUFO_SURFACE_DIGESTS "${CMAKE_CURRENT_LIST_DIR}/surface-digests.txt")
 gufo_extension_build_id(build_id)
 if(NOT build_id STREQUAL GUFO_SDK_BUILD_ID)
   message(FATAL_ERROR "this toolchain does not match the gufo build that "

@@ -13,9 +13,9 @@
 
 #include "gufo/ext/text.hpp"
 #include "src/cli/arg_parser.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/image.hpp"
-#include "src/core/reasoning.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/formats/image/image.hpp"
+#include "src/runtime/model/reasoning.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 #include "staging/integration/staging_dialects.hpp"

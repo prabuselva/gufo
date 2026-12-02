@@ -9,8 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/gemma4/kernels/rocm/gemv.hpp"
 
 namespace gufo::models::gemma4::rocm {

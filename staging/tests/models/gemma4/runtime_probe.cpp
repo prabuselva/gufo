@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/gemma4/engine.hpp"
 #include "staging/tests/models/gemma4/check.hpp"
 #include "staging/tests/models/gemma4/logit_file.hpp"

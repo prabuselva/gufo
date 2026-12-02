@@ -16,14 +16,14 @@
 #include <utility>
 #include <vector>
 
-#include "src/cache/adapter.hpp"
-#include "src/cache/identity.hpp"
-#include "src/cli/serve/text_generation_backend.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/component_cache_resources.hpp"
-#include "src/core/image.hpp"
-#include "src/core/reasoning.hpp"
+#include "src/runtime/cache/adapter.hpp"
+#include "src/runtime/cache/identity.hpp"
+#include "src/serving/text/text_generation_backend.hpp"
+#include "src/serving/text/text_model_runner.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/hip/component_cache_resources.hpp"
+#include "src/formats/image/image.hpp"
+#include "src/runtime/model/reasoning.hpp"
 #include "staging/models/glm5_next/cache_adapter.hpp"
 #include "staging/models/glm5_next/chat_template.hpp"
 #include "staging/models/glm5_next/vision/prompt.hpp"

@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/hip/weight_upload.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
 #include "staging/models/ling3_0/kernels/rocm/gemv.hpp"
 
 namespace gufo::models::ling3_0::rocm {

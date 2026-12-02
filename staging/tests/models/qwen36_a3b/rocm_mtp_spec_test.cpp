@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "staging/models/qwen36_a3b/engine.hpp"
 
 namespace q36 = gufo::models::qwen36_a3b;

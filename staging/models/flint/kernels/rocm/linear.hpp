@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 /// Flint-owned linear algebra tiers. The artifact stores its projections
 /// natively (Q8_0 for every matrix, BF16 or F32 for the router), so nothing

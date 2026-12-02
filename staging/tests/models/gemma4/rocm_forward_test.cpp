@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/gemma4/kernels/rocm/executor.hpp"
 #include "staging/models/gemma4/reference.hpp"
 #include "staging/models/gemma4/weights.hpp"

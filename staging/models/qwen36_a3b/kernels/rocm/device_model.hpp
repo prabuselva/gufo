@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/qwen36_a3b/weights.hpp"
 
 namespace gufo::models::qwen36_a3b::rocm {

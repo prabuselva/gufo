@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/flint/cpu_ops.hpp"
 #include "staging/models/flint/kernels/rocm/executor.hpp"
 #include "staging/models/flint/reference.hpp"

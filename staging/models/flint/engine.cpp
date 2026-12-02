@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/flint/kernels/rocm/executor.hpp"
 #include "staging/models/flint/weights.hpp"
 

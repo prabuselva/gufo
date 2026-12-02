@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/image.hpp"
+#include "src/formats/image/image.hpp"
 #include "staging/models/gemma4/tokenizer.hpp"
 
 namespace gufo::models::gemma4::vision {

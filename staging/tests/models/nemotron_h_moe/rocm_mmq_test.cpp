@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "nmb_mmq.h"
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/nemotron_h_moe/cpu_ops.hpp"
 #include "staging/models/nemotron_h_moe/weights.hpp"
 #include "staging/tests/models/nemotron_h_moe/hip_test.hpp"

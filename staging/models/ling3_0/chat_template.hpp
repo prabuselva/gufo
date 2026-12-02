@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-#include "src/core/reasoning.hpp"
+#include "src/runtime/model/reasoning.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 
 namespace gufo::models::ling3_0 {

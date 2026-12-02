@@ -34,7 +34,7 @@ gufo_extension_target(
     cache_adapter.cpp
     runner.cpp
     provider.cpp
-    dspark.cpp
+    dflash2.cpp
     vision/vision_image.cpp
     vision/mmproj_gguf.cpp
   LINK_LIBRARIES
@@ -49,7 +49,8 @@ if(TARGET gufo_inkling2_hip)
     SOURCES
       hip/kernels.hip
       hip/fast.hip
-      hip/dspark.hip
+      hip/q8_ops.hip
+      hip/dflash2.hip
       vision/vision_encoder.hip
   )
   target_compile_options(gufo_inkling2_hip PRIVATE
@@ -119,6 +120,14 @@ gufo_extension_target(
     tests/spec/spec_test.cpp
   LINK_LIBRARIES
     gufo_inkling2_hip
+)
+gufo_extension_target(
+  NAME inkling2_dflash2_kernels_test
+  SOURCES
+    tests/spec/dflash2_kernels_test.cpp
+  LINK_LIBRARIES
+    gufo_inkling2_hip
+    hip::host
 )
 gufo_extension_target(
   NAME inkling2_cache_test

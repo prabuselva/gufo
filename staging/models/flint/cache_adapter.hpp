@@ -7,9 +7,9 @@
 #include <span>
 #include <vector>
 
-#include "src/cache/adapter.hpp"
-#include "src/cache/identity.hpp"
-#include "src/cache/types.hpp"
+#include "src/runtime/cache/adapter.hpp"
+#include "src/runtime/cache/identity.hpp"
+#include "src/runtime/cache/types.hpp"
 #include "staging/models/flint/engine.hpp"
 
 namespace gufo::models::flint {

@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/image.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/formats/image/image.hpp"
 #include "staging/models/gemma4/kernels/rocm/device_model.hpp"
 #include "staging/models/gemma4/kernels/rocm/executor.hpp"
 #include "staging/models/gemma4/tokenizer.hpp"

@@ -295,13 +295,17 @@
               directories = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.members;
               files = [
                 "rust-toolchain.toml"
+                "rustfmt.toml"
                 "Cargo.toml"
                 "Cargo.lock"
                 "tools/ci/check-rust-workspace.py"
                 "tests/tools/check_rust_workspace_test.py"
-              ] ++ map (name: "src/core/${name}/Cargo.toml") (builtins.filter
-                (name: builtins.pathExists (./src/core + "/${name}/Cargo.toml"))
-                (builtins.attrNames (builtins.readDir ./src/core)));
+                "tools/ci/check-rust-abi.py"
+                "tests/tools/check_rust_abi_test.py"
+              ] ++ builtins.concatMap (parent: map (name: "${parent}/${name}/Cargo.toml") (builtins.filter
+                (name: builtins.pathExists (./. + "/${parent}/${name}/Cargo.toml"))
+                (builtins.attrNames (builtins.readDir (./. + "/${parent}")))))
+                [ "src/protocol" "src/formats" "src/platform" "src/runtime" "src/serving" "src/ext" ];
             };
           } (cargoSetup + rustCacheSetup + ''
             export HOME=$TMPDIR
@@ -316,6 +320,8 @@
           '' else ''
             python3 tools/ci/check-rust-workspace.py
             python3 tests/tools/check_rust_workspace_test.py
+            python3 tools/ci/check-rust-abi.py
+            python3 tests/tools/check_rust_abi_test.py
             cargo fmt --all --check
             cargo clippy --workspace --locked --offline --all-targets -- -D warnings
             cargo test --workspace --locked --offline
@@ -345,7 +351,6 @@
               pkgsSys.python3
               pkgsSys.findutils
               pkgsSys.icu
-              pkgsSys.curl
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
@@ -470,7 +475,6 @@
               pkgsSys.git
               (pkgsSys.python3.withPackages (ps: [ ps.jsonschema ps.numpy ]))
               pkgsSys.icu
-              pkgsSys.curl
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
@@ -850,6 +854,8 @@
               pkgs.${system}.sox
               pkgs.${system}.rocmPackages.gfx1151.rocprofiler-sdk
               pkgs.${system}.sqlite
+              # The test presets diff Gufo's hashes against OpenSSL.
+              pkgs.${system}.openssl
               # Debugging and repository work. The test presets build
               # RelWithDebInfo with assertions, and contributors commit with
               pkgs.${system}.gdb

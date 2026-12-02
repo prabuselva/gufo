@@ -31,8 +31,8 @@
 #include "gufo/ext/sampling.hpp"
 #include "gufo/ext/scheduling.hpp"
 #include "gufo/ext/text_contracts.hpp"
-#include "src/cache/component_resources.hpp"
-#include "src/core/text_sampling_defaults.hpp"
+#include "src/runtime/cache/component_resources.hpp"
+#include "src/runtime/sampling/text_sampling_defaults.hpp"
 
 namespace gufo::mem {
 class StateAccount;
@@ -978,9 +978,10 @@ struct ScannedToolCall {
 ///
 /// Grammar: `syntax` describes the native call syntax (JsonConstraint::
 /// ToolSyntax), compiled from each tool's JSON schema for tool_choice
-/// required/auto, strict and best-effort tools; tool_choice none leaves the
-/// output unconstrained. Without `syntax`, the built-in grammar of `format`
-/// (kQwen or kDeepSeek) is used.
+/// required/auto, strict and best-effort tools; a request that allows no calls
+/// (no tools or tool_choice none) after earlier calls admits text that never
+/// completes `syntax->open`, and is otherwise unconstrained. Without `syntax`,
+/// the built-in grammar of `format` (kQwen or kDeepSeek) is used.
 ///
 /// Parsing: `markers` open a call (each must contain '<' and `syntax->open`
 /// must be one of them); `reasoning_markers` are complete native call headers

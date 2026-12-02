@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"

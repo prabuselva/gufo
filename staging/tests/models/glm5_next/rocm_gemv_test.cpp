@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/glm5_next/kernels/rocm/gemv.hpp"
 #include "staging/models/glm5_next/kernels/rocm/routed_compact.hpp"
 #include "staging/tests/models/glm5_next/hip_test.hpp"

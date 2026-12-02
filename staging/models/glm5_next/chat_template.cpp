@@ -7,7 +7,7 @@
 
 #include <unicode/uchar.h>
 
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 
 namespace gufo::models::glm5_next {
 namespace {

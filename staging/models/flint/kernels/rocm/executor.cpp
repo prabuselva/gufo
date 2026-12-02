@@ -14,8 +14,8 @@
 #include <vector>
 
 #include "flint_mmq.h"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/weight_upload.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "staging/core/quant/prefill_wave4.hpp"
 #include "staging/models/flint/kernels/rocm/kernels.hpp"

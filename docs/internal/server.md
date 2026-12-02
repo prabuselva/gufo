@@ -498,7 +498,7 @@ cache snapshots. HTTP handlers do not implement model kernels.
 | `POST` | `/v1/completions` | Optional legacy text completion adapter |
 | `GET` | `/health` | Process liveness and GPU context (aliases: `/v1/health`, `/healthz`, `/`) |
 | `GET` | `/ready` | Model and backend readiness (aliases: `/v1/ready`, `/readyz`) |
-| `GET` | `/metrics` | Prometheus-format operational metrics (text LLM, embedding and ASR serving) |
+| `GET` | `/metrics` | Prometheus-format operational metrics (text LLM, embedding, ASR and rerank serving) |
 
 ### Other model services
 
@@ -511,6 +511,7 @@ cache snapshots. HTTP handlers do not implement model kernels.
 | `GET` | `/v1/realtime` | `serve asr`: transcription sessions, and spoken conversations for models that hear and speak |
 | `GET` | `/voice` | `serve asr` with a conversational model: a browser client of `/v1/realtime` |
 | `POST` | `/v1/systemone` | A decision model is configured with `gufo serve decision` |
+| `POST` | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` | A reranking model is configured with `gufo serve rerank`. A text server answers 501, and other servers answer 404 |
 | `POST` | `/v1/images/generations` | Qwen-Image-2.1 image serving is configured |
 | `POST` | `/v1/images/edits` | Qwen-Image-2.1 image serving is configured |
 | `POST` | `/sdapi/v1/txt2img`, `/sdapi/v1/img2img` | Image serving is configured; the [A1111 image API](#a1111-image-api). A text server answers 501 |
@@ -708,6 +709,8 @@ presets and numerical qualification are documented in the
 Create requests accept both `application/json` and OpenAI-client-compatible
 `multipart/form-data`; duplicate form fields, malformed boundaries, unsupported
 media types, and reference-image parts fail explicitly.
+`src/protocol/video_request` decodes the body; C++ keeps the preset,
+output-format and keyframe checks, which need the provider.
 Optional `first_frame` and `last_frame` anchors condition generation on a
 keyframe, alone or together: a base64 PNG, JPEG or WebP data URL in JSON, or a
 file part in multipart. Remote URLs are not fetched. With an anchor, `size`
@@ -743,9 +746,11 @@ atomic publication.
 (`examples/server/routes_sdapi.cpp`), so A1111 clients such as Open WebUI
 (image engine "Automatic1111"), SillyTavern ("Stable Diffusion WebUI") and
 llama-swap setups written for sd.cpp work unchanged. It is a separate API
-layer (`src/cli/serve/sdapi.cpp`) with its own schema, responses and errors;
-it shares only the `ImageService` (`image_service.cpp`) and its generation
-loop with the OpenAI routes (`image_api.cpp`). Neither API reads the other's
+layer (`src/serving/api/sdapi.cpp`) with its own schema, responses and errors;
+it shares only the `ImageService` (`image_service.cpp`), its generation loop
+and the Rust request decoder (`src/protocol/image_request`, with separate
+`openai.rs` and `sdapi.rs` modules) with the OpenAI routes (`image_api.cpp`).
+Neither API reads the other's
 fields: `cfg_scale` or `lora` on `/v1/images/*`, and `guidance_scale`,
 `loras` or `size` on `/sdapi/v1/*`, are unknown fields and ignored.
 
@@ -885,7 +890,7 @@ On both routes, `embd_normalize` is accepted only as `2`, the Euclidean default 
 ## Internal Request Model
 
 Text endpoints use `ChatRequest` and `SamplingConfig` at the
-[backend boundary](../../src/cli/serve/text_generation_backend.hpp).
+[backend boundary](../../src/serving/text/text_generation_backend.hpp).
 Chat messages retain roles, reasoning, tool calls and image content until the
 model's tokenizer and template turn them into model input. The scheduler owns
 request limits, cancellation, cache accounting and completion state.
@@ -1174,7 +1179,15 @@ the backend cannot constrain sampling, an unmet `required` choice still returns
 Stops and token limits terminate normally. Responses streams may retain a partial
 call with `status: "incomplete"`; clients must execute only completed calls.
 With no tools or `tool_choice:"none"`, tool markers are ordinary text and do
-not interrupt reasoning or delay streaming.
+not interrupt reasoning or delay streaming. Once the history holds a call, a
+request that allows none (no tools, as Open WebUI sends to end a tool loop, or
+`tool_choice:"none"`) keeps its prompt, but the grammar bans the selected
+dialect's call marker from the answer: a model primed by the earlier calls
+answers in text instead of returning raw call markup as content. Reasoning may
+still mention the marker. Where the runner's grammar close extends the
+parser's (Inkling's text block framing after `<|end_message|>`), the banned
+answer is a thought followed by one text block, so a call block cannot pass as
+reasoning, open the turn or follow the answer.
 
 Stop sequences match accepted output bytes, including reasoning and tool
 markup, before streaming or response parsing. Partial prefixes are buffered;
@@ -1312,14 +1325,23 @@ sequences and does not guarantee complete JSON. Token limits return `"length"`
 in Chat or `status: "incomplete"` with reason `max_output_tokens` in Responses.
 
 Supported: objects, arrays, type unions (including nullable types), `enum`/`const`,
-`anyOf`, recursive local
+`anyOf`, a discriminated `oneOf`, recursive local
 `$ref`/`$defs`, numeric bounds/`multipleOf`, string patterns/lengths/formats and
 array length bounds. Formats include date/time, duration, email, hostname,
 IP addresses and UUID. Annotations that do not constrain values (`$schema`,
 `$comment`, `title`, `description`, `default`, `examples`, `deprecated`,
-`readOnly` and `writeOnly`) are accepted and ignored, including in strict schemas.
+`readOnly`, `writeOnly` and OpenAPI's `discriminator`) are accepted and ignored,
+including in strict schemas. A `oneOf` is accepted when it is discriminated: its
+branches are objects that each require one property whose `const`/`enum` values
+no other branch shares, as Pydantic writes unions. No value can then match two
+branches, so it compiles as the same `anyOf`; any other `oneOf` is refused.
 
-The root must resolve to an object. As in llama.cpp, an object that declares
+The root must resolve to an object (`"type": "object"` or `["object"]`), or to
+an `anyOf` (or discriminated `oneOf`) whose every branch is an object, as agent
+frameworks send one branch per tool; a branch without `type` takes the object
+type of the root, and the root's shared properties come before the branch's. A
+`const` or `enum` without `type` takes the types of its values, also in native
+tool tags, and keywords of other types do not apply to it. As in llama.cpp, an object that declares
 `properties` admits no other keys unless `additionalProperties` is `true` or a
 schema for their values; extra keys then follow the declared properties. An
 object without `properties` admits any keys unless `additionalProperties` is
@@ -1613,22 +1635,87 @@ Run the server under a supervisor that restarts on failure, such as systemd
 `Restart=on-failure` or a container `restart: always`/`on-failure` policy;
 a restart is the only recovery.
 
+## Reranking
+
+`gufo serve rerank` scores documents against a query. `POST /v1/rerank`,
+`/v1/reranking`, `/rerank` and `/reranking` (the routes llama-server serves
+and llama-swap forwards) and Cohere's `/v2/rerank` (which vLLM also serves, and
+where Cohere's SDK v2, LangChain's and LlamaIndex's `CohereRerank` and
+LiteLLM's `cohere/` provider post) share one handler, `HandleRerankApiRequest`,
+which the server calls before the route table so that a rerank-only server
+needs no text backend and the llama-server stubs do not shadow it. Without a
+rerank service, a text server keeps the stubs and answers 501, and other
+servers answer 404. The in-tree model is
+[Qwen3-Reranker 0.6B](models/qwen3-reranker-0.6b/README.md)
+(`src/models/qwen3_reranker`); other extensions register a `RerankProvider`
+(`gufo/ext/rerank.hpp`) the same way. llama-swap does not route
+`/v2/rerank` by model; give Cohere clients the base URL
+`http://<llama-swap>/upstream/<model>`, which it forwards with the prefix
+removed.
+
+```sh
+curl http://localhost:8080/v1/rerank -d '{
+  "query": "capital of France",
+  "documents": ["Paris is the capital of France.", "Bananas are yellow."],
+  "top_n": 1
+}'
+```
+
+```json
+{"model": "my-reranker", "object": "list",
+ "usage": {"prompt_tokens": 61, "total_tokens": 61},
+ "results": [{"index": 0, "relevance_score": 0.99}]}
+```
+
+The response format is llama-server's (`format_response_rerank` in its
+`server-common.cpp`); requests are checked more strictly (see the table).
+A body with `texts` is the TEI form and is answered with a bare array of
+`{"index", "score"}` objects, plus `text` when `return_text` is true. Any other
+body is the Jina form and is answered as above. Both are sorted by descending
+score, with equal scores in input order, and cut to `top_n`. `usage` sums the
+tokens of every document scored, not only the ones returned. Scores are the model's own and comparable only within one request.
+
+| Field | Rule |
+| --- | --- |
+| `query` | Required. A string, a `{"text", "image"}` object or `{"content": [...]}`; empty is a 400 `empty_query`. |
+| `documents`, else `texts` | A non-empty array of strings, `{"text", "image"}` objects or `{"content": [...]}` objects, at most `RerankService::kMaxDocuments` (2,048). |
+| `text`, `image` | llama-server's object form: each a string or a non-empty array of strings, the images after the text. An image is a URL, a data URL or raw base64. |
+| `content` | The typed parts of [embeddings](#embeddings), in order: `text`, `image_url`, `input_video` and `input_audio` (`data` or `url`), plus vLLM's `video_url` (`{"url"}`). Another type is a 400 `unsupported_input`; only empty text is a 400 `empty_input`. |
+| `top_n` | An integer from 0; defaults to the document count and is clamped to it. Negative is a 400 `invalid_top_n`. |
+| `return_text` | Read in the TEI form only. |
+| `return_documents` | Read in the Jina form only, default false as in llama-server. Each result then carries `document`: `{"text": ...}` for a string, the object as sent otherwise, as vLLM and Jina return it. |
+| `instruction`, `truncate` | Gufo members passed to the runner in `RerankRequestOptions`. |
+| `model` | Optional; a served ID or alias, else 404 `model_not_found`. The response carries the primary ID. |
+| Any member other than `text`, `image` or `content` (such as `video`) in a query or document | 400 `unsupported_input`. Null members are ignored; `text` or `image` with `content` is a 400. |
+
+The service hands the whole request to the runner in one call, the query and
+each document as a `RerankInput` of `EmbeddingPart`s. The host reads no media;
+the runner fetches and decodes it and owns its limits. TEI's `return_text`
+returns a document's text parts. Runner statuses map to 499 `cancelled`, 400
+`context_length_exceeded` (naming `failed_index`), 400 `invalid_input`, 400
+`unsupported_input` (a part kind the model cannot score, such as an image for a
+text-only model), 500 `rerank_failed` and 503 `device_lost`; a runner that returns the wrong number of scores, or a
+non-finite one, is a 500. `tests/serving/api/rerank_api_test.cpp` covers the handler
+and service without a socket, and `TestRerankService` in
+`tests/serving/api/http_server_test.cpp` covers the server.
+
 ## Metrics
 
-`/metrics` renders a registry that lives in Rust (`src/core/metrics`, wrapped
-for C++ by `src/core/metrics.hpp`) in the Prometheus text format. A process
+`/metrics` renders a registry that lives in Rust (`src/serving/metrics`, wrapped
+for C++ by `src/serving/metrics/cpp/metrics.hpp`) in the Prometheus text format. A process
 serves one model class, and `HttpServer` answers `GET /metrics` and
 `GET /v1/metrics` from that class's registry. `MetricsEndpoint` in
-`http_server.cpp` picks the registry once, from the text backend, then the
-embedding service, then the ASR service. A server with none of them, such as
-the TTS, image, video and decision servers, answers 404.
+`src/serving/api/api_routes.cpp` picks the registry once, from the text backend, then the
+embedding service, then the ASR service, then the rerank service. A server
+with none of them, such as the TTS, image, video and decision servers, answers
+404.
 
 The text server registers its families once, in `TextMetrics`
-(`src/cli/serve/generation_metrics.hpp`), and the scheduler and request paths
-update them through typed handles. An embedding or ASR server never constructs
-`TextMetrics`, so no `llamacpp:*` family appears there. An update neither locks
-nor allocates. A text scrape sets the process-global gauges and renders them
-under one mutex, so concurrent scrapes do not interleave.
+(`src/serving/text/generation_metrics.hpp`), and the scheduler and request paths
+update them through typed handles. An embedding, ASR or rerank server never
+constructs `TextMetrics`, so no `llamacpp:*` family appears there. An update
+neither locks nor allocates. A text scrape sets the process-global gauges and
+renders them under one mutex, so concurrent scrapes do not interleave.
 
 Families render in registration order, and `GET /metrics` answers with
 `Content-Type: text/plain; version=0.0.4`. Integer samples print as integers.
@@ -1644,7 +1731,7 @@ in its `+Inf` bucket and in `_count` but leaves it out of `_sum`.
 for byte.
 
 The embedding service owns its own registry, built in
-`EmbeddingMetrics` (`src/cli/serve/embedding_metrics.hpp`) when the service is
+`EmbeddingMetrics` (`src/serving/embed/embedding_metrics.hpp`) when the service is
 constructed, and records at `EmbeddingService::EmbedInputs`, so HTTP requests
 and extension callers count alike. The counters cover calls that reach the
 service. The readiness and device-lost gates (503) in `HttpServer` and the
@@ -1675,7 +1762,7 @@ Batching happens inside the extension's runner, so the service has no device
 batch to time and exports no per-batch histogram.
 
 The ASR service owns its registry the same way, built in `AsrMetrics`
-(`src/cli/serve/asr_metrics.hpp`) when the service is constructed. It records
+(`src/serving/audio/asr_metrics.hpp`) when the service is constructed. It records
 in `AsrService::Transcribe` and where the service creates realtime sessions, so
 the HTTP and WebSocket paths and extension callers count alike. A `Transcribe`
 call counts once. It ends `ok`, `cancelled` when it fails and the caller's
@@ -1700,6 +1787,24 @@ The service returns each realtime session wrapped in an object that holds the
 gauge for the session's lifetime, so every path that destroys the session
 releases it. The ASR path does not detect a lost device, so an ASR server
 exports no `gufo_device_lost_total`.
+
+The rerank service owns its registry the same way, built in `RerankMetrics`
+(`src/serving/embed/rerank_metrics.hpp`) when the service is constructed, and
+records at `RerankService::Rerank`, so HTTP requests and extension callers
+count alike. The counters cover calls that reach the service; the readiness and
+device-lost gates (503) and the handler's 400 rejections run before it, so
+those answers count nowhere. A call counts once. `invalid` covers
+`kInputTooLong`, `kInvalidInput` and `kUnsupportedInput`; `error` covers
+`kFailed`, including a call to a service that is not ready.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `gufo_rerank_requests_total{status}` | counter | `Rerank` calls by `ok`, `error`, `cancelled`, `invalid` or `device_lost`. |
+| `gufo_rerank_documents_total` | counter | Documents of every call the service admitted, including calls that later fail. |
+| `gufo_rerank_input_tokens_total` | counter | Tokens the runner reports for successful calls, after truncation. |
+| `gufo_rerank_request_seconds` | histogram | Wall time from admission to the end of a call, in buckets from 5 ms to 30 s. |
+| `gufo_rerank_requests_in_flight` | gauge | Calls admitted and not yet finished. |
+| `gufo_device_lost_total` | counter | Confirmed GPU context losses. |
 
 `/metrics` exposes total prompt/generated tokens and the latest prompt/decode
 speeds. The token counters advance as each prefill chunk and generated token
@@ -1984,6 +2089,14 @@ lazily in the worker. Control characters are escaped in log lines.
 - `openai_chat_test`: chat parsing, streaming, images, tools and sampling controls.
 - `chat_request_test`: the Rust request decoder for Chat Completions, Responses
   and Messages through its C++ caller: expected requests, rejections and calls.
+- `embedding_request_test`: the Rust embeddings request decoder through its C++
+  caller, against a frozen copy of the C++ handler it replaced.
+- `speech_request_test`: the Rust speech request decoder through its C++
+  caller, against a frozen copy of the C++ handler it replaced.
+- `image_request_test`: the Rust image request decoder through its OpenAI and
+  sdapi callers, against frozen copies of the C++ handlers it replaced.
+- `video_request_test`: the Rust video request decoder through its C++
+  caller, against a frozen copy of the C++ handler it replaced.
 - Per-model serving tests: greedy/sampled decoding, batching, cache reuse and
   cancellation. Use the affected model's benchmark README for commands and limits.
 

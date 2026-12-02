@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/image.hpp"
+#include "src/formats/image/image.hpp"
 #include "staging/models/glm5_next/tokenizer.hpp"
 #include "staging/models/glm5_next/vision/config.hpp"
 

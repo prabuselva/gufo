@@ -124,7 +124,7 @@ for t in "${targets[@]}"; do
       done
       if [[ "$src" -ef tools/qwen27b/prefill_gemm_bench.hip ||
             "$src" -ef tools/bench/flint_w8a8_bench.hip ]]; then
-        "${compile[@]}" -c src/core/quant/ggml_dequant.cpp \
+        "${compile[@]}" -c src/runtime/quant/ggml_dequant.cpp \
           -o "$objects/quant.o" || exit 1
         native_objects+=("$objects/quant.o")
       fi

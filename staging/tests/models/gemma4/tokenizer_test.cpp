@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 namespace g4 = gufo::models::gemma4;
 namespace {

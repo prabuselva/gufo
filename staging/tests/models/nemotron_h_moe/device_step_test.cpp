@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/nemotron_h_moe/kernels/rocm/device_model.hpp"
 #include "staging/models/nemotron_h_moe/reference.hpp"
 

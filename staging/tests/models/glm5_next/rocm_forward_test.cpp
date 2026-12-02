@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 #include "staging/models/glm5_next/kernels/rocm/executor.hpp"
 #include "staging/tests/models/glm5_next/hip_test.hpp"
 

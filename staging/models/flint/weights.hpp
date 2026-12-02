@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/flint/config.hpp"
 
 namespace gufo::models::flint {

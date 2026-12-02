@@ -1,5 +1,5 @@
 #include "flint_mmq_prelude.h"
-#include "src/core/hip/managed_alloc.hpp"
+#include "src/runtime/hip/managed_alloc.hpp"
 namespace flint_mmq {
 #include "common.hpp"
 #include "mmid.hpp"

@@ -6,8 +6,8 @@
 #include <memory>
 #include <string>
 
-#include "src/cli/serve/inference_backend.hpp"
-#include "src/cli/serve/text_model_runner.hpp"
+#include "src/serving/text/inference_backend.hpp"
+#include "src/serving/text/text_model_runner.hpp"
 #include "staging/models/ling3_0/engine.hpp"
 
 namespace gufo::core {

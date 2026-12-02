@@ -11,7 +11,7 @@
 #include <span>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/nemotron_h_moe/cpu_ops.hpp"
 #include "staging/models/nemotron_h_moe/kernels/rocm/nb_ops.h"
 #include "staging/models/nemotron_h_moe/weights.hpp"

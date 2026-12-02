@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/glm5_next/weights.hpp"
 
 namespace gufo::models::glm5_next::rocm {

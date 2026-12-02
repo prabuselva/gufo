@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 using gufo::models::nemotron_h_moe::AppendEndOfTurnText;
 using gufo::models::nemotron_h_moe::EndOfTurnStageText;

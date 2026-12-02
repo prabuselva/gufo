@@ -3,8 +3,8 @@
 Session state that grows with the context (K/V rows and the like) keeps one
 device address for its full size but takes physical memory only for the rows
 it writes. This page explains how that works and the rules for code that uses
-it. The package is `src/mem` (HIP-free) with its HIP backend in
-`src/core/hip/state_*`; extensions reach both through
+it. The package is `src/runtime/mem` (HIP-free) with its HIP backend in
+`src/runtime/hip/state_*`; extensions reach both through
 `gufo/ext/experimental/state_memory.hpp`.
 
 ## Regions
@@ -101,7 +101,7 @@ ledger as `state_reserved_mib`, `state_mapped_mib`, `state_pooled_mib` and
 ## RAM cache on state pages
 
 The RAM cache keeps its payloads in pool pages, not in pinned host memory
-(`mem::LendableRange`, `src/core/hip/state_lendable_range.cpp`). Each page is
+(`mem::LendableRange`, `src/runtime/hip/state_lendable_range.cpp`). Each page is
 mapped for the GPU, exported as a dma-buf and mapped for the CPU at the same
 address, so one pointer serves memcpy, kernels and copies. As of November 2026
 on gfx1151, the CPU reads these pages at 28 GB/s and writes at 26 GB/s (as
@@ -160,7 +160,7 @@ the same host on main kept 14 GB free. Install's
 
 Rows that grow with the context are append-only: once written, a row never
 changes. A page full of written rows can therefore serve several users at
-once (`mem::SharedPage`, `src/core/hip/state_shared_page.hpp`):
+once (`mem::SharedPage`, `src/runtime/hip/state_shared_page.hpp`):
 
 - the session that wrote it, which keeps appending to the last page;
 - the RAM cache, which retains the rows for a checkpoint;
@@ -272,9 +272,9 @@ mapping can be mapped and used at once. The measurements are in
 
 So an address that loses a mapping is **dirty** until its translations are
 flushed, and memory mapped at a dirty address needs the **remap barrier**
-(`mem::RemapBarrier::Settle`, `src/mem/remap_barrier.hpp`) before the device
+(`mem::RemapBarrier::Settle`, `src/runtime/mem/remap_barrier.hpp`) before the device
 uses it: wait for the device's work, then flush the translations
-(`mem::FlushTranslations`, `src/core/hip/remap_barrier_device.hpp`: it frees
+(`mem::FlushTranslations`, `src/runtime/hip/remap_barrier_device.hpp`: it frees
 the 4 MiB block it allocated last time and allocates the next). The flush
 needs no idle time before it, so the barrier keeps none; without a flush
 installed (the CPU tests) it keeps the device idle for 400 us instead. Every
@@ -292,7 +292,30 @@ too and leaves nothing the device could use:
   running their copies and clears, then drops what is still queued.
 - Creating a region, mapping pass scratch and growing the expert stream
   store fail; a cache capture fails without evicting anything. At teardown
-  the expert stream store keeps its address ranges reserved.
+  the expert stream store keeps its address ranges reserved. The store
+  tries the barrier again 100 ms after a failure, twice as long after each
+  further one, up to 10 s, and serves misses without growing until then or
+  until a barrier elsewhere succeeds.
+
+Other failures leave nothing behind either:
+
+- A `Region::Ensure` that fails partway (the session's budget, the page
+  pool, a map, an access change or a clear) gives back every page it mapped
+  that the device may not use yet: one without access, at a dirty address
+  or not cleared. The next call maps it again. `Restore` and `PrepareWrite`
+  give back the pages whose map or access change failed.
+- A copy or clear that fails is given up, and the next `SettleRemaps` of
+  the thread that queued it fails, whichever call ran it: another thread's,
+  or one within a map or a write that needs only the barrier
+  (`PagePool::SettleBarrier`) and reports nothing else.
+- A scratch address whose unmap the driver refuses is not handed out again
+  until a later `SettleRemaps` that runs work, or a write that gives back
+  its scratch addresses, unmaps it. The page it maps returns to the pool
+  only then, even when nothing else holds it; giving free pages back to the
+  host tries that unmap first. Until then the ledger counts that page as
+  neither mapped nor pooled: no region can take it, so it does not lower
+  the outstanding bytes. An address the driver says has nothing
+  mapped any more, after it refused a run partway, is free again.
 
 The model's write or restore then fails its request, and the scheduler drops
 that session's state.

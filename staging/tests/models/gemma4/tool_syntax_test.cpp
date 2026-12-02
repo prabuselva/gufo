@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/json_constraint.hpp"
+#include "src/runtime/constraint/json_constraint.hpp"
 #include "staging/models/gemma4/chat_template.hpp"
 #include "staging/tests/models/gemma4/check.hpp"
 

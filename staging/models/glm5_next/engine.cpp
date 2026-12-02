@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <utility>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/glm5_next/kernels/rocm/device_model.hpp"
 #include "staging/models/glm5_next/kernels/rocm/executor.hpp"
 #include "staging/models/glm5_next/vision/encoder.hpp"

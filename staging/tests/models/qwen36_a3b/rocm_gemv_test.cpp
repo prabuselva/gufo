@@ -12,7 +12,7 @@
 #include <iostream>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/gemv.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/kernels.hpp"
 #include "staging/tests/models/qwen36_a3b/hip_test.hpp"

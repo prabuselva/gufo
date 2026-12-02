@@ -19,8 +19,8 @@
 #include <vector>
 
 #include "src/cli/bench/bench.hpp"
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/gguf_reader.hpp"
+#include "src/platform/crypto/sha256.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/glm5_next/engine.hpp"
 
 namespace gufo::models::glm5_next {

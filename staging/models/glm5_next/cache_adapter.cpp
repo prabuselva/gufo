@@ -10,8 +10,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/cache/completion.hpp"
-#include "src/core/hip/snapshot_copy.hpp"
+#include "src/runtime/cache/completion.hpp"
+#include "src/runtime/hip/snapshot_copy.hpp"
 
 namespace gufo::models::glm5_next {
 namespace {

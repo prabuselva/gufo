@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/image.hpp"
+#include "src/formats/image/image.hpp"
 #include "staging/models/gemma4/vision/prompt.hpp"
 
 namespace v = gufo::models::gemma4::vision;

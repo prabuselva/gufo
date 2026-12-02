@@ -6,7 +6,7 @@
 #include <string_view>
 #include <utility>
 
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 
 namespace gufo::models::gemma4 {
 

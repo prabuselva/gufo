@@ -11,7 +11,7 @@
 #include <exception>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/glm5_next/kernels/rocm/gemv.hpp"
 #include "staging/tests/models/glm5_next/hip_test.hpp"
 

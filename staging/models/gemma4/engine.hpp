@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "staging/models/gemma4/chat_template.hpp"
 #include "staging/models/gemma4/config.hpp"
 #include "staging/models/gemma4/vision/prompt.hpp"

@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/device_model.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/executor.hpp"

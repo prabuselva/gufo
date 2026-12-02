@@ -39,6 +39,7 @@ gufo serve [server options] <modality> [model options]
 | `image` | Image generation and editing | `/v1/images/generations`, `/v1/images/edits` |
 | `video` | Video generation | `/v1/videos` |
 | `decision` | Decision models | `/v1/systemone` |
+| `rerank` | Reranking models | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` |
 
 One process serves one model. To offer several models under one URL, put
 them behind [llama-swap](server.md#llama-swap).
@@ -105,11 +106,13 @@ Greedy output is identical to decoding without a draft; sampled output follows
 the same distribution.
 
 - `--speculative`: `off`, or the mode a model offers: `dflash2`
-  ([Qwen3.8 27B](models/qwen3.8-27b.md)), `mtp`
+  ([Qwen3.8 27B](models/qwen3.8-27b.md),
+  [Inkling 2 Mini](models/inkling-2-mini.md)), `mtp`
   ([Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md)), `dspark`
-  ([DeepSeek V4 Flash](models/deepseek-v4-flash.md),
-  [Inkling 2 Mini](models/inkling-2-mini.md)).
-- `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file.
+  ([DeepSeek V4 Flash](models/deepseek-v4-flash.md)).
+- `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file. Without
+  `--speculative`, `--dspark-model` selects `dspark`, else `--dflash-model`
+  selects `dflash2`.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy`: deprecated and
   ignored; they will be removed. Each model sets how many tokens it proposes.
 
@@ -150,6 +153,9 @@ broken output, then delete the file: it holds whole conversations.
   ([LoRA adapters](models/qwen-image-2.1.md#lora-adapters)).
 - **Video:** `gufo serve video` and `gufo video`; see
   [MiniMax H3](models/minimax-h3.md).
+- **Reranking:** `gufo serve rerank --model DIR` scores documents against a
+  query; see [Qwen3-Reranker 0.6B](models/qwen3-reranker-0.6b.md). Models from
+  extensions may add their own options.
 - **Decisions:** `gufo serve decision --model PATH` answers at
   `POST /v1/systemone`, and `gufo decide --model PATH --request request.json`
   (or `--jsonl` on standard input) answers without HTTP. `--context` limits
@@ -167,3 +173,29 @@ gufo bench --model "$MODEL" --n-prompt 2048 --n-gen 128
 
 `gufo eval` sends a pinned set of questions to a running server and grades the
 answers, to check that a setup gives correct results as well as fast ones.
+
+When a request fails before an HTTP status arrives, the report sets that
+question's `execution.status` to `transport_error` and `execution.error_code`
+to one of: `request_timeout`, `invalid_request`, `resolve_failed`,
+`connect_failed`, `proxy_unsupported`, `proxy_failed`, `tls_failed`,
+`certificate_invalid`, `tls_roots_unavailable`, `transfer_failed`,
+`response_incomplete`, `protocol_error`, `response_too_large` or
+`internal_error`. Redirects are not followed.
+
+`gufo eval` uses [proxies and certificates](#proxies-and-certificates) as the
+other commands do.
+
+## Proxies and certificates
+
+`gufo eval`, `gufo model` and `gufo extension` read proxies as curl does:
+`http_proxy` for `http://` servers (`HTTP_PROXY` is ignored except on Windows,
+where variable names ignore case), `https_proxy` or `HTTPS_PROXY` for
+`https://` servers, then `all_proxy` or `ALL_PROXY`, and skip hosts listed in
+`no_proxy` or `NO_PROXY`. `http://` and SOCKS5 proxies work: `socks5://`
+resolves names locally and `socks5h://` leaves that to the proxy. SOCKS4 and
+HTTPS proxies fail with `proxy_unsupported`. The server fetches image URLs
+without a proxy.
+
+HTTPS servers are verified against `NIX_SSL_CERT_FILE` when it is set,
+otherwise `SSL_CERT_FILE` or `SSL_CERT_DIR`, otherwise the system's
+certificates.

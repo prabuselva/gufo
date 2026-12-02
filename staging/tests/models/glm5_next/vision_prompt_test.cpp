@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/image.hpp"
+#include "src/formats/image/image.hpp"
 
 namespace glm = gufo::models::glm5_next;
 namespace vision = gufo::models::glm5_next::vision;

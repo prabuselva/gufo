@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 
 namespace gufo::models::ling3_0 {
 namespace {

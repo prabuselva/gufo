@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "gufo/ext/text.hpp"
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 
 namespace gufo::models::ling3_0 {
 

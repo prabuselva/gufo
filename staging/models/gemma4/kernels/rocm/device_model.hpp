@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "staging/models/gemma4/config.hpp"
 #include "staging/models/gemma4/weights.hpp"
 

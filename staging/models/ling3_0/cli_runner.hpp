@@ -4,7 +4,7 @@
 #include <chrono>
 #include <memory>
 
-#include "src/core/reasoning.hpp"
+#include "src/runtime/model/reasoning.hpp"
 
 namespace gufo::core {
 class GgufReader;

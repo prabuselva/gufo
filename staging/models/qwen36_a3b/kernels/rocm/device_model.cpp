@@ -10,8 +10,8 @@
 #include <string>
 #include <vector>
 
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "staging/models/qwen36_a3b/kernels/rocm/gemv.hpp"
 
 namespace gufo::models::qwen36_a3b::rocm {

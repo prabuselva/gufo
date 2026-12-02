@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "staging/models/glm5_next/chat_template.hpp"
 #include "staging/models/glm5_next/config.hpp"
 #include "staging/models/glm5_next/tokenizer.hpp"

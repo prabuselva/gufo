@@ -240,7 +240,7 @@ function(gufo_extension)
       _gufo_identifier("${id}" "^[a-z][a-z0-9_-]*$" "provider ID")
       _gufo_identifier("${entry}" "^[A-Za-z_][A-Za-z0-9_]*$" "provider entry")
       _gufo_entry_symbol("${entry}")
-      if(NOT capability MATCHES "^(text_generation|embeddings|speech_recognition|speech_synthesis|image_generation|video_generation|decision)$")
+      if(NOT capability MATCHES "^(text_generation|embeddings|speech_recognition|speech_synthesis|image_generation|video_generation|decision|rerank)$")
         message(FATAL_ERROR "extension metadata: unknown capability ${capability}")
       endif()
       get_property(owner GLOBAL PROPERTY "GUFO_EXT_PROVIDER_${id}" SET)
@@ -887,6 +887,7 @@ function(_gufo_provider_constant out json index enabled reason)
   set(capability_image_generation kImageGeneration)
   set(capability_video_generation kVideoGeneration)
   set(capability_decision kDecision)
+  set(capability_rerank kRerank)
   foreach(field keys model_ids speculative)
     _gufo_optional(array "${provider}" ${field} "[]")
     _gufo_strings(values "${array}")
@@ -1453,7 +1454,7 @@ endfunction()
 # for each host extension it depends on that exports anything, that
 # extension's identity. A standalone module has the host's identity, so a
 # change to a host extension invalidates only the modules that depend on it.
-# src/cli/extension/store.cpp computes the same value.
+# src/cli/extension/modules.cpp computes the same value.
 function(_gufo_module_build_id out name)
   gufo_extension_build_id(id)
   get_property(depends GLOBAL PROPERTY "GUFO_EXT_${name}_DEPENDS")
@@ -1476,24 +1477,31 @@ endfunction()
 # source surface, the API version, toolchain, ROCm and global compile flags.
 # A module that depends on host extensions adds theirs (_gufo_module_build_id).
 # A module loads only into an executable with the same identity.
+# `<header>=<sha256>` for every SURFACE entry of the source tree at `root`, in
+# SURFACE order.
+function(_gufo_surface_material root out)
+  file(STRINGS "${root}/include/gufo/ext/SURFACE" headers REGEX "^[^#].+")
+  set(material "")
+  foreach(header IN LISTS headers)
+    file(SHA256 "${root}/${header}" digest)
+    string(APPEND material "${header}=${digest}\n")
+  endforeach()
+  set(${out} "${material}" PARENT_SCOPE)
+endfunction()
+
 function(gufo_extension_build_id out)
   get_property(id GLOBAL PROPERTY GUFO_EXTENSION_BUILD_ID)
   if(NOT id)
     include(${CMAKE_CURRENT_FUNCTION_LIST_DIR}/GufoExtensionVersion.cmake)
     set(material "api=${GUFO_EXTENSION_API_VERSION}\n")
-    file(STRINGS "${PROJECT_SOURCE_DIR}/include/gufo/ext/SURFACE" headers REGEX "^[^#].+")
-    # The SDK keeps the private surface headers under its public include.
-    if(NOT DEFINED GUFO_SURFACE_SOURCE_ROOT)
-      set(GUFO_SURFACE_SOURCE_ROOT "${PROJECT_SOURCE_DIR}")
+    # The SDK rewrites its staged headers, so it carries the digests of the
+    # sources they came from (GufoExtensionSdk.cmake).
+    if(DEFINED GUFO_SURFACE_DIGESTS)
+      file(READ "${GUFO_SURFACE_DIGESTS}" surface_material)
+    else()
+      _gufo_surface_material("${PROJECT_SOURCE_DIR}" surface_material)
     endif()
-    foreach(header IN LISTS headers)
-      if(header MATCHES "^include/")
-        file(SHA256 "${PROJECT_SOURCE_DIR}/${header}" digest)
-      else()
-        file(SHA256 "${GUFO_SURFACE_SOURCE_ROOT}/${header}" digest)
-      endif()
-      string(APPEND material "${header}=${digest}\n")
-    endforeach()
+    string(APPEND material "${surface_material}")
     string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
     set(variables CMAKE_SYSTEM_NAME CMAKE_SYSTEM_PROCESSOR CMAKE_BUILD_TYPE
       CMAKE_CXX_COMPILER CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION

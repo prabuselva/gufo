@@ -13,15 +13,15 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/gguf_reader.hpp"
+#include "src/platform/crypto/sha256.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 #include "src/cli/bench/bench.hpp"
 #include "src/cli/prompt/prompt.hpp"
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "staging/models/ling3_0/chat_template.hpp"
 #include "staging/models/ling3_0/engine.hpp"
 #endif

@@ -8,7 +8,7 @@
 #include <string>
 
 #include "gufo/ext/text.hpp"
-#include "src/cli/serve/inference_backend.hpp"
+#include "src/serving/text/inference_backend.hpp"
 
 namespace gufo::core {
 class GgufReader;

@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstring>
 
-#include "src/core/hip/weight_upload.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
 #include "staging/models/nemotron_h_moe/kernels/rocm/mmq/nmb_mmq.h"
 #include "staging/models/nemotron_h_moe/kernels/rocm/nb_attention.h"
 #include "staging/models/nemotron_h_moe/kernels/rocm/nb_mamba2.h"

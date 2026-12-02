@@ -1,5 +1,5 @@
 #include "flint_mmq_prelude.h"
-#include "src/core/hip/managed_alloc.hpp"
+#include "src/runtime/hip/managed_alloc.hpp"
 namespace flint_mmq {
 // SPDX-License-Identifier: MIT
 // Implementations of the ggml-API stubs declared in flint_ggml_stubs.h plus
