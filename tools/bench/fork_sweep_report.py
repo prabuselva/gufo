@@ -15,7 +15,7 @@ PP_ORDER = ["pp512", "pp2048", "pp4096", "pp8192", "pp16384", "pp32768",
             "pp65536", "pp100000"]
 LOAD_RE = re.compile(r"\[Model Load\]:\s*([\d.]+)\s*s")
 ROW_RE = re.compile(
-    r"^\|\s*[^|]+\|\s*[^|]+\|\s*[^|]+\|\s*(pp\d+|tg\d+)\s*\|\s*([\d.]+)")
+    r"^\|\s*[^|]+\|\s*(?:[^|]+\|\s*){0,2}(pp\d+|tg\d+)\s*\|\s*([\d.]+)")
 
 
 def parse_file(path: str):

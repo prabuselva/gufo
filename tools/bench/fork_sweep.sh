@@ -52,6 +52,11 @@ case "$key" in
     model="$M/GLM-5.3-Flash-IQ1_M/GLM-5.3-Flash-UD-IQ1_M-00001-of-00003.gguf"
     spec=nextn
     ;;
+  inkling-2-mini)
+    model="$M/inkling-2-mini-gguf/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+    draft="$M/inkling-2-mini-gguf/Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+    spec=dflash2
+    ;;
   flint-40b-a2b)
     model="$M/Flint-40B-A2B-GGUF/flint-Q8_0.gguf"
     ;;
@@ -72,7 +77,7 @@ if [ ! -f "$model" ]; then
   echo "fork_sweep: model missing: $model" >&2
   exit 2
 fi
-if [ "$spec" = external ] && [ ! -f "$draft" ]; then
+if { [ "$spec" = external ] || [ "$spec" = dflash2 ]; } && [ ! -f "$draft" ]; then
   echo "fork_sweep: draft missing: $draft (disabling spec rows)" >&2
   spec=none
 fi
@@ -98,6 +103,8 @@ run pp512-tg1024 --model "$model" --n-prompt 512 --n-gen 1024
 if [ "$spec" != none ]; then
   if [ "$spec" = nextn ]; then
     specargs=(--speculative mtp)  # nextn block lives inside the model GGUF
+  elif [ "$spec" = dflash2 ]; then
+    specargs=(--speculative dflash2 --dflash-model "$draft")
   else
     specargs=(--speculative mtp --mtp-model "$draft")
   fi

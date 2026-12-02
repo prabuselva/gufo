@@ -350,7 +350,9 @@ int RunBench(std::span<const char* const> args) {
       return 1;
     }
     opt.provider_options = provider_options.Select(provider->id);
-    return RunRunnerBench(opt, model_load_start);
+    const int runner_rc = RunRunnerBench(opt, model_load_start);
+    PrintModelLoadTime(model_load_start, runner_rc == 0);
+    return runner_rc;
   }
   std::string err;
   auto reader_owner = gufo::core::GgufReader::OpenFile(
@@ -374,7 +376,9 @@ int RunBench(std::span<const char* const> args) {
   if (provider != nullptr && provider->bench_driver == nullptr &&
       provider->create != nullptr) {
     opt.provider_options = provider_options.Select(provider->id);
-    return RunRunnerBench(opt, model_load_start);
+    const int runner_rc = RunRunnerBench(opt, model_load_start);
+    PrintModelLoadTime(model_load_start, runner_rc == 0);
+    return runner_rc;
   }
   if (provider == nullptr || provider->bench_driver == nullptr) {
 #if defined(GUFO_STAGING_MODELS)
