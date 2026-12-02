@@ -106,6 +106,21 @@ if (ENGINE_ENABLE_HIP)
     LABELS "ling3_0;hip;gpu;gfx1151;external-model;slow"
     SKIP_RETURN_CODE 77)
 
+  # Bitwise prefill-split bisector: compares one cold Prefill over the whole
+  # prompt against split Prefill calls at configurable cut points and reports
+  # where (which chunk decompositions) the result stops being bit-identical.
+  # A measurement tool for the cache-restore contract, not a gate. Skips (77)
+  # without the GGUF.
+  add_executable(ling3_0_rocm_prefill_split_bisect EXCLUDE_FROM_ALL
+    rocm_prefill_split_bisect.cpp)
+  target_link_libraries(ling3_0_rocm_prefill_split_bisect PRIVATE
+    gufo_ling3_0_executor)
+  add_test(NAME ling3_0.rocm_prefill_split_bisect
+    COMMAND ling3_0_rocm_prefill_split_bisect)
+  set_tests_properties(ling3_0.rocm_prefill_split_bisect PROPERTIES
+    LABELS "ling3_0;hip;gpu;gfx1151;external-model;slow"
+    SKIP_RETURN_CODE 77)
+
   # CPU-vs-GPU greedy decode: the token streams must agree exactly, which is
   # the quality gate the forward test cannot provide. Skips (77) without the
   # GGUF.

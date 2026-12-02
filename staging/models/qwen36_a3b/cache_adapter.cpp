@@ -183,7 +183,9 @@ Qwen36A3BCacheAdapter::Qwen36A3BCacheAdapter(std::shared_ptr<Model> model,
       descriptors_.push_back(d);
     }
   }
-  if (has_mtp_) {
+  // The draft pair exists only when MTP decoding fills it: a plain session
+  // never advances the draft cursor, so its rows must not enter a frontier.
+  if (has_mtp_ && use_mtp_) {
     for (std::uint32_t part = 0; part < 2u; ++part) {
       row_planes_.push_back(part == 0u ? RowPlane::kMtpK : RowPlane::kMtpV);
       row_layers_.push_back(0);  // unused for the draft pair

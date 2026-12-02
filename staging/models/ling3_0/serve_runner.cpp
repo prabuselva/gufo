@@ -31,6 +31,7 @@ namespace {
 
 using server::ChatRequest;
 using server::TextModelRunner;
+using server::TextPreparedPrompt;
 using server::TextRunnerState;
 using server::TextRunnerToken;
 
@@ -170,6 +171,19 @@ public:
         identity_(Ling3CompatibilityIdentity(*model_, max_context_, use_mtp_,
                                              min_drafts_, max_drafts_)) {}
 
+  // Grammar-constrained decoding needs token-level pieces: a greedy-merge
+  // tokenizer otherwise hides the native call delimiters behind merges the
+  // sampler cannot validate against the grammar.
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->tokenizer().GetVocabSize(), [this](std::uint32_t id) {
+          const auto& tokenizer = model_->tokenizer();
+          return sampling::ConstraintVocabulary::Piece{
+              tokenizer.DecodeTokenCopy(id), tokenizer.IsStopToken(id)};
+        });
+  }
+
   [[nodiscard]] server::TextRunnerDescriptor Descriptor() const override {
     return {
         .model_id = model_->ModelName(),
@@ -181,7 +195,13 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .prefix_reuse = true,
-                .prefill_alignment = 1,
+                // Prefill tile structure is absolute from a pass start at a
+                // chunk multiple; only checkpoints there continue a prompt
+                // bit-identically to a cold pass. Passes split only on the
+                // grid, so a complete prompt's checkpoint ends an uncut
+                // pass and continues a longer prompt from a valid state.
+                .prefill_alignment = rocm::Executor::kPrefillChunkRows,
+                .prompt_tail_reuse = true,
             },
         .scheduling =
             ext::TextSchedulingProfile{
@@ -208,7 +228,8 @@ public:
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = model_->SessionBytes(max_context_),
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = 0,
+        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = server::HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
     };
   }
@@ -239,6 +260,40 @@ public:
           "Ling 3.0 Flash does not support this conversation");
     }
     return Tokenize(*rendered);
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    for (const auto& message : request.messages) {
+      if (!message.images.empty()) {
+        throw std::invalid_argument("model does not support image input");
+      }
+    }
+    const bool show_tools =
+        request.tool_choice != ChatRequest::ToolChoice::kNone;
+    const auto tools =
+        show_tools ? std::span<const tokenization::ChatTool>(request.tools)
+                   : std::span<const tokenization::ChatTool>{};
+    const auto options = Ling3ChatOptions(request);
+    const auto rendered = RenderChat(request.messages, options, true, tools);
+    if (!rendered.has_value()) {
+      throw std::invalid_argument(
+          "Ling 3.0 Flash does not support this conversation");
+    }
+    auto tokens = Tokenize(*rendered);
+    // The turn framing opened for the assistant is mutable, so everything
+    // rendered before it is the checkpoint boundary a rewritten turn reuses.
+    std::size_t stable = 0;
+    if (const auto frozen = RenderChat(request.messages, options, false, tools);
+        frozen.has_value()) {
+      const auto prefix = Tokenize(*frozen);
+      if (prefix.size() < tokens.size() &&
+          std::ranges::equal(
+              prefix,
+              std::span<const TextRunnerToken>(tokens).first(prefix.size())))
+        stable = prefix.size();
+    }
+    return TextPreparedPrompt{std::move(tokens), {}, stable};
   }
 
   [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
@@ -286,8 +341,7 @@ public:
   // sampler must not read.
   [[nodiscard]] bool HasDecodeFrontier(
       const TextRunnerState& state) const override {
-    const auto& ling3 = RequireLing3State(state);
-    return ling3.position() != 0 && !ling3.session().Logits().empty();
+    return !RequireLing3State(state).session().Logits().empty();
   }
 
   void PreparePrefixReuse(

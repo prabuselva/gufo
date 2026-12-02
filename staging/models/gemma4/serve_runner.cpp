@@ -276,7 +276,8 @@ public:
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = model_->SessionBytes(max_context_),
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = 0,
+        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = server::HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
     };
   }
@@ -316,7 +317,23 @@ public:
       if (!tokens) {
         return std::nullopt;
       }
-      return TextPreparedPrompt{std::move(*tokens), {}};
+      // The assistant turn framing is mutable, so the prompt encoded before
+      // it opens is the checkpoint boundary a rewritten turn reuses.
+      std::size_t stable = 0;
+      const auto inputs = ConvertInputs(request, nullptr);
+      const auto frozen = Gemma4RunnerTokens(model_->EncodeChat(
+          inputs.messages, inputs.tools,
+          ChatTemplateOptions{
+              .add_generation_prompt = false,
+              .enable_thinking = request.reasoning.enabled.value_or(false),
+              .preserve_thinking =
+                  request.reasoning.preserve_thinking.value_or(false),
+          }));
+      if (frozen.size() < tokens->size() &&
+          std::ranges::equal(frozen, std::span<const TextRunnerToken>(*tokens)
+                                         .first(frozen.size())))
+        stable = frozen.size();
+      return TextPreparedPrompt{std::move(*tokens), {}, stable};
     }
     if (!model_->HasVision()) {
       throw std::invalid_argument(

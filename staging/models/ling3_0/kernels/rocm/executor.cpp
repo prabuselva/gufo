@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1208,9 +1209,24 @@ void Executor::PrefillKda(Session& session, std::uint32_t il,
                                  nullptr, hid, inner, 0U, nullptr);
 }
 
-void Executor::PrefillMla(const DeviceLayer& l, float* kv_cache,
-                          float* kpe_cache, std::uint32_t base_pos,
-                          std::uint32_t tokens) {
+// Split-bisect stage gates (GUFO_LING3_BAIL_STAGE, only honored on the
+// GUFO_LING3_BAIL_LAYER layer): 1 after the q chain (pf_mla_q_), 2 after
+// RoPE + cache writes (pf_mla_qrp_), 3 after the absorbed k_b GEMM
+// (pf_mla_pabs_), 4 after attention (pf_mla_qlatent_), 5 after the gated
+// v_b heads (pf_mla_head_), anything else runs the full stage.
+void Executor::PrefillMla(std::uint32_t il, const DeviceLayer& l,
+                          float* kv_cache, float* kpe_cache,
+                          std::uint32_t base_pos, std::uint32_t tokens) {
+  const int stop =
+      static_cast<int>(il) == pf_bail_layer_ ? pf_bail_stage_ : -1;
+  // A stopped stage contributes zero attention, so the residual stream stays
+  // identical for every plan and only the stopped plane itself is compared.
+  const auto stage_return = [this, tokens] {
+    (void)hipMemsetAsync(pf_attn_, 0,
+                         static_cast<std::size_t>(tokens) *
+                             c_.hidden_size * sizeof(float),
+                         0);
+  };
   const std::uint32_t heads = c_.num_heads;
   const std::uint32_t nope = c_.MlaNopeDim();
   const std::uint32_t rot = c_.rotary_dim;
@@ -1254,6 +1270,10 @@ void Executor::PrefillMla(const DeviceLayer& l, float* kv_cache,
         pf_mla_q_, nullptr, static_cast<std::size_t>(heads) * c_.mla_head_dim,
         c_.mla_q_lora, 0U, nullptr);
   }
+  if (stop == 1) {
+    stage_return();
+    return;
+  }
 
   // RoPE, the latent cache write and the absorbed query over the whole chunk.
   MlaQRopeRows(pf_mla_q_, pf_mla_qrp_, base_pos, tokens, heads, c_.mla_head_dim,
@@ -1261,6 +1281,10 @@ void Executor::PrefillMla(const DeviceLayer& l, float* kv_cache,
   MlaKvANormRopeRows(pf_mla_a_, l.attn_kv_a_norm.f32(), c_.rms_eps, kv_cache,
                      kpe_cache, base_pos, tokens, kv_rank, rot, c_.rope_theta,
                      nullptr);
+  if (stop == 2) {
+    stage_return();
+    return;
+  }
   // The absorbed per-head projections run on the F16 WMMA tier with the
   // heads as virtual experts: every token of the chunk visits every head,
   // so the buckets are uniform, one compact map serves both GEMMs and the
@@ -1284,8 +1308,16 @@ void Executor::PrefillMla(const DeviceLayer& l, float* kv_cache,
       l.attn_k_b.data, w, pf_qnc_, pf_htiles_, n_head_tiles, head_tile_rows,
       pf_hbounds_, pf_rows_slot_, pf_rows_slot_, nullptr, 0.0F, pf_mla_pabs_,
       nullptr, kv_rank, nope, 0U, nullptr);
+  if (stop == 3) {
+    stage_return();
+    return;
+  }
   MlaPrefill(pf_mla_pabs_, pf_mla_qrp_, kv_cache, kpe_cache, pf_mla_qlatent_,
              base_pos, tokens, heads, kv_rank, rot, scale, nullptr);
+  if (stop == 4) {
+    stage_return();
+    return;
+  }
   // v_b contracts over the [slot][kv_rank] attention latent: each head
   // bucket reads the latent row of its own (token, head) slot.
   NarrowActivations(pf_mla_qlatent_, pf_xh_, false,
@@ -1298,6 +1330,10 @@ void Executor::PrefillMla(const DeviceLayer& l, float* kv_cache,
       nullptr, v_dim, kv_rank, 0U, nullptr);
   SigmoidInPlace(pf_mla_pgate_, tokens * heads, nullptr);
   RowScale(pf_mla_head_, pf_mla_pgate_, tokens * heads, v_dim, nullptr);
+  if (stop == 5) {
+    stage_return();
+    return;
+  }
 
   NarrowActivations(pf_mla_head_, pf_xh_, false, tokens * heads * v_dim,
                     nullptr);
@@ -1413,13 +1449,28 @@ void Executor::PrefillChunk(Session& session, std::uint32_t tokens,
                             std::uint32_t base_pos) {
   const std::uint32_t hid = c_.hidden_size;
   tier_failure_ = false;
+  // Split-bisect diagnostic: stop the trunk after layer k so a caller can snap
+  // pf_x_ and localize the first chunk-layout-sensitive layer. The variable is
+  // read once per chunk (a static cache would pin its first value);
+  // production never sets it.
+  pf_bail_layer_ = [] {
+    const char* s = std::getenv("GUFO_LING3_BAIL_LAYER");
+    return s != nullptr ? std::atoi(s) : -1;
+  }();
+  pf_bail_stage_ = [] {
+    const char* s = std::getenv("GUFO_LING3_BAIL_STAGE");
+    return s != nullptr ? std::atoi(s) : -1;
+  }();
   DenseRowPrepare(pf_drows_, pf_dbounds_, pf_dtiles_, tokens, nullptr);
   for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
+    if (pf_bail_layer_ >= 0 && static_cast<int>(il) > pf_bail_layer_) {
+      break;
+    }
     const DeviceLayer& l = model_.layers()[il];
     RmsNormRows(pf_x_, l.attn_norm.f32(), c_.rms_eps, pf_normed_, tokens, hid,
                 nullptr);
     if (c_.IsMlaLayer(il)) {
-      PrefillMla(l, session.mla_kv_[il], session.mla_kpe_[il], base_pos,
+      PrefillMla(il, l, session.mla_kv_[il], session.mla_kpe_[il], base_pos,
                  tokens);
     } else {
       PrefillKda(session, il, l, tokens);
@@ -1462,7 +1513,8 @@ void Executor::PrefillMtpDraft(Session& session,
                                  nullptr, hid, 2U * hid, 0U, nullptr);
   RmsNormRows(mtp_pf_x_, l.attn_norm.f32(), c_.rms_eps, pf_normed_, rows, hid,
               nullptr);
-  PrefillMla(l, session.mtp_kv_, session.mtp_kpe_, session.mtp_position_, rows);
+  PrefillMla(c_.num_layers, l, session.mtp_kv_, session.mtp_kpe_,
+             session.mtp_position_, rows);
   Add(mtp_pf_x_, pf_attn_, mtp_pf_x_, rows * hid, nullptr);
   RmsNormRows(mtp_pf_x_, l.ffn_norm.f32(), c_.rms_eps, pf_normed_, rows, hid,
               nullptr);

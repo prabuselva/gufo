@@ -74,16 +74,32 @@ log() { printf '\n=== [gpu_respawn] %s ===\n' "$*"; }
 # must defer to the serve already on the GPU.
 # Even with no serve visible, the UMA may not be reclaimed yet (driver lag
 # after a kill, or a benchmark still holding it). MemAvailable is the only
-# global signal on Strix Halo; refuse to launch below this floor (46 GiB:
+# global signal on Strix Halo; do not launch below this floor (46 GiB:
 # healthy idle hosts sit far above, any in-flight big-model run is far below).
+# Immediately after a big benchmark server dies, reclaimed memory typically
+# returns within minutes, so WAIT for the floor instead of deferring at once:
+# single-call respawner callers (bench_wait.sh, bench_bg.sh fallback) do not
+# retry, and giving up here left the resident server down for 15 minutes.
+# GUFO_RESPAWN_HEADROOM_WAIT caps the wait; only then defer with exit 0.
 respawn_headroom_ok() {
-  local floor="${GUFO_RESPAWN_MIN_AVAIL_MIB:-47104}" avail
-  avail="$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo)"
-  avail=$((avail / 1024))
-  if [ "$avail" -lt "$floor" ]; then
-    log "only ${avail}MiB MemAvailable (< ${floor}MiB floor); another GPU job still holds UMA - not launching"
-    exit 0
-  fi
+  local floor="${GUFO_RESPAWN_MIN_AVAIL_MIB:-47104}"
+  local cap="${GUFO_RESPAWN_HEADROOM_WAIT:-1800}"
+  local avail waited=0
+  while :; do
+    avail="$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo)"
+    avail=$((avail / 1024))
+    if [ "$avail" -ge "$floor" ]; then
+      [ "$waited" -gt 0 ] && log "UMA reclaimed after ${waited}s (MemAvailable ${avail}MiB >= ${floor}MiB); launching"
+      return 0
+    fi
+    if [ "$waited" -ge "$cap" ]; then
+      log "only ${avail}MiB MemAvailable (< ${floor}MiB floor) after ${cap}s; another GPU job still holds UMA - not launching"
+      exit 0
+    fi
+    [ "$waited" -eq 0 ] && log "only ${avail}MiB MemAvailable (< ${floor}MiB floor); waiting up to ${cap}s for UMA reclaim"
+    sleep 20
+    waited=$((waited + 20))
+  done
 }
 
 defer_to_existing_serve() {

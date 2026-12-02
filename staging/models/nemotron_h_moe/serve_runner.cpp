@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -215,7 +216,8 @@ public:
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = model_->SessionBytes(max_context_),
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = 0,
+        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = server::HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
     };
   }
@@ -242,6 +244,36 @@ public:
       return std::nullopt;
     }
     return model_->tokenizer().Encode(*prompt);
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    for (const auto& message : request.messages) {
+      if (!message.images.empty()) {
+        throw std::invalid_argument("model does not support image input");
+      }
+    }
+    const auto tools =
+        request.tool_choice == ChatRequest::ToolChoice::kNone
+            ? std::span<const tokenization::ChatTool>{}
+            : std::span<const tokenization::ChatTool>{request.tools};
+    const auto rendered = RenderChat(request.messages, true, tools);
+    if (!rendered.has_value()) {
+      return std::nullopt;
+    }
+    auto tokens = model_->tokenizer().Encode(*rendered);
+    // The assistant turn framing is mutable, so the prompt rendered before
+    // it opens is the checkpoint boundary a rewritten turn reuses.
+    std::size_t stable = 0;
+    if (const auto frozen = RenderChat(request.messages, false, tools);
+        frozen.has_value()) {
+      const auto prefix = model_->tokenizer().Encode(*frozen);
+      if (prefix.size() < tokens.size() &&
+          std::ranges::equal(prefix, std::span<const TextRunnerToken>(tokens)
+                                         .first(prefix.size())))
+        stable = prefix.size();
+    }
+    return TextPreparedPrompt{std::move(tokens), {}, stable};
   }
 
   [[nodiscard]] std::string Decode(
@@ -276,8 +308,7 @@ public:
   // sampler must not read.
   [[nodiscard]] bool HasDecodeFrontier(
       const TextRunnerState& state) const override {
-    const auto& runner = RequireNemotronState(state);
-    return runner.position() != 0 && !runner.session().Logits().empty();
+    return !RequireNemotronState(state).session().Logits().empty();
   }
 
   void PreparePrefixReuse(

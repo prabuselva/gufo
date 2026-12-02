@@ -280,7 +280,8 @@ public:
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = model_->SessionBytes(max_context_),
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = 0,
+        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = server::HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
     };
   }
@@ -359,8 +360,7 @@ public:
   // sampler must not read.
   [[nodiscard]] bool HasDecodeFrontier(
       const TextRunnerState& state) const override {
-    const auto& q36 = RequireQwen36A3BState(state);
-    return q36.position() != 0 && !q36.session().Logits().empty();
+    return !RequireQwen36A3BState(state).session().Logits().empty();
   }
 
   void PreparePrefixReuse(

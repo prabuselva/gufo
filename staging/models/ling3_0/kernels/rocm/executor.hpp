@@ -217,6 +217,31 @@ public:
   }
   [[nodiscard]] const float* verify_hidden() const noexcept { return pf_h_; }
 
+  /// Test/diagnostic-only: the raw chunked-prefill residual stream after the
+  /// last PrefillChunk call (rows [0:tokens] hold its trunk hidden). Used by
+  /// the split-bisect tool to diff chunk layouts; production never reads it.
+  [[nodiscard]] const float* pf_x() const noexcept { return pf_x_; }
+  /// Prefill attention-result plane of the last executed layer; used by the
+  /// split-bisect tool to name the in-layer stage, never by production reads.
+  [[nodiscard]] const float* pf_attn() const noexcept { return pf_attn_; }
+  /// Prefill FFN-result plane of the last executed layer (diagnostic only).
+  [[nodiscard]] const float* pf_ffn() const noexcept { return pf_ffn_; }
+  /// MLA in-layer stage planes of the last stopped PrefillMla call
+  /// (GUFO_LING3_BAIL_STAGE; diagnostic only, see PrefillMla).
+  [[nodiscard]] const float* pf_mla_q() const noexcept { return pf_mla_q_; }
+  [[nodiscard]] const float* pf_mla_qrp() const noexcept { return pf_mla_qrp_; }
+  [[nodiscard]] const float* pf_mla_pabs() const noexcept {
+    return pf_mla_pabs_;
+  }
+  [[nodiscard]] const float* pf_mla_qlatent() const noexcept {
+    return pf_mla_qlatent_;
+  }
+  [[nodiscard]] const float* pf_mla_head() const noexcept {
+    return pf_mla_head_;
+  }
+  [[nodiscard]] const float* pf_normed() const noexcept { return pf_normed_; }
+  [[nodiscard]] const float* pf_mla_a() const noexcept { return pf_mla_a_; }
+
 private:
   Executor(const Config& c, const DeviceModel& model) : c_(c), model_(model) {}
 
@@ -248,8 +273,9 @@ private:
                     std::uint32_t base_pos);
   void PrefillKda(Session& session, std::uint32_t il, const DeviceLayer& l,
                   std::uint32_t tokens);
-  void PrefillMla(const DeviceLayer& l, float* kv_cache, float* kpe_cache,
-                  std::uint32_t base_pos, std::uint32_t tokens);
+  void PrefillMla(std::uint32_t il, const DeviceLayer& l, float* kv_cache,
+                  float* kpe_cache, std::uint32_t base_pos,
+                  std::uint32_t tokens);
   void PrefillFfn(const DeviceLayer& l, std::uint32_t il, std::uint32_t tokens);
 
   /// One batched MTP draft layer over the chunk rows the trunk just
@@ -391,6 +417,10 @@ private:
   float* pf_kq_{nullptr};     ///< [rows][heads] dot(kn, qn).
   float* pf_kda_hist_{nullptr};  ///< [3][kern-1][inner] next-history staging.
   float* pf_mla_pabs_{nullptr};  ///< [rows][heads][kv_lora_rank] absorbed q.
+  /// Split-bisect diagnostics (GUFO_LING3_BAIL_LAYER / _BAIL_STAGE): the
+  /// layer index whose PrefillMla stops after stage N; -1 disables both.
+  int pf_bail_layer_{-1};
+  int pf_bail_stage_{-1};
   float* pf_mla_qrp_{nullptr};   ///< [rows][heads][rotary] rotated rope halves.
   float* pf_mla_qlatent_{nullptr};  ///< [rows][heads][kv_lora_rank] attn out.
   float* pf_mla_pgate_{nullptr};    ///< [rows][heads] attention output gate.

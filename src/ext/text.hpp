@@ -186,6 +186,15 @@ struct TextRunnerCapabilities {
   /// rounded down to it, except the complete prompt, which only an
   /// unchanged retry restores; one keeps every position.
   std::size_t prefill_alignment{1};
+  /// Checkpoints at its own prompt end and stable boundary keep their exact
+  /// positions outside the alignment: a pass ends at the stable boundary and
+  /// resumes there, so every such stored state ends a pass this runner
+  /// itself took. Every other pass boundary stays aligned. Restoration then
+  /// starts an unaligned continuation, like a runner without alignment: exact
+  /// text follows, not bit-identical arithmetic. Without it, only an
+  /// unchanged retry restores an unaligned prompt checkpoint, and the stable
+  /// boundary rounds down to the alignment.
+  bool prompt_tail_reuse{false};
   /// Boundaries one PrefillThrough call may capture in place.
   std::size_t max_in_pass_checkpoints{1};
 };

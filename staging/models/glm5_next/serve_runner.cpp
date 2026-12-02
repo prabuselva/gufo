@@ -308,7 +308,8 @@ public:
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = model_->SessionBytes(max_context_),
         .temporary_scratch_bytes = 0,
-        .retained_snapshot_capacity_bytes = 0,
+        .retained_snapshot_capacity_bytes = server::HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = server::HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
     };
   }
@@ -347,7 +348,24 @@ public:
       if (!tokens) {
         return std::nullopt;
       }
-      return TextPreparedPrompt{std::move(*tokens), {}};
+      // The assistant turn framing is mutable, so the prompt rendered before
+      // it opens is the checkpoint boundary a rewritten turn reuses.
+      std::size_t stable = 0;
+      const auto frozen = RenderChat(
+          request.messages, false,
+          request.tool_choice == ChatRequest::ToolChoice::kNone
+              ? std::span<const tokenization::ChatTool>{}
+              : std::span<const tokenization::ChatTool>{request.tools},
+          RenderOptionsFor(request));
+      if (frozen.has_value()) {
+        const auto prefix = model_->tokenizer().Encode(*frozen);
+        if (prefix.size() < tokens->size() &&
+            std::ranges::equal(prefix,
+                               std::span<const TextRunnerToken>(*tokens)
+                                   .first(prefix.size())))
+          stable = prefix.size();
+      }
+      return TextPreparedPrompt{std::move(*tokens), {}, stable};
     }
     if (!model_->HasVision()) {
       throw std::invalid_argument(
@@ -434,8 +452,7 @@ public:
   // correction has no host-side logits until its next pass.
   [[nodiscard]] bool HasDecodeFrontier(
       const TextRunnerState& state) const override {
-    const auto& runner = RequireGlm5State(state);
-    return runner.position() != 0 && !runner.session().Logits().empty();
+    return !RequireGlm5State(state).session().Logits().empty();
   }
 
   void PreparePrefixReuse(

@@ -122,6 +122,7 @@ private:
   std::uint32_t min_drafts_;
   std::uint32_t max_drafts_;
   std::vector<RowPlane> row_planes_;
+  std::vector<std::size_t> row_layers_;
   std::vector<std::size_t> row_bytes_;
   cache::ComponentId private_id_;
   cache::Identity identity_;

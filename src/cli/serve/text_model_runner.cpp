@@ -583,8 +583,14 @@ struct TextRunnerPool::Request::Impl {
     // frontier is already the state this request continues. The complete
     // prompt stays exact: an unchanged retry continues it without prefill,
     // and a longer prompt never restores it (ComponentTextCache::Acquire).
+    // Prompt-tail reuse lets this runner continue exactly from a state its
+    // own passes produced, so the stable boundary and its captures keep their
+    // exact positions; a pass ends there and resumes, accepting the runner's
+    // documented continuation numerics for what follows.
+    const bool tail_reuse = runner->Descriptor().capabilities.prompt_tail_reuse;
     if (alignment > 1) {
-      stable_prefix_position = Aligned(stable_prefix_position);
+      if (!tail_reuse)
+        stable_prefix_position = Aligned(stable_prefix_position);
       if (stable_prefix_position <= prefill_offset)
         stable_prefix_position = 0;
       // Raw completions have no earlier stable chat boundary. Retain the
@@ -592,7 +598,8 @@ struct TextRunnerPool::Request::Impl {
       // Acquire rejects the exact unaligned prompt checkpoint. Advancing this
       // target still captures the complete prompt for unchanged retries.
       if (count > prefill_offset && count < prompt.size()) {
-        count = std::max(Aligned(count), prefill_offset);
+        if (!tail_reuse)
+          count = std::max(Aligned(count), prefill_offset);
       } else if (const auto aligned = Aligned(count);
                  aligned > prefill_offset && aligned < count && [&] {
                    const auto bytes = lease->CaptureBytes(aligned);
@@ -1205,8 +1212,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   // A step after this request's own steps starts on the alignment: a pass
   // continuing an unaligned prompt pass would not match one pass over the
   // prompt (Flash-Next's sparse tiles group queries from the pass start).
+  // Prompt-tail reuse declares such a continuation exactly acceptable, so its
+  // steps may also resume the unaligned boundary this request cut for itself.
   assert(impl_->prefill_offset == impl_->lease->cached_tokens() ||
-         impl_->prefill_offset % impl_->alignment == 0);
+         impl_->prefill_offset % impl_->alignment == 0 ||
+         impl_->runner->Descriptor().capabilities.prompt_tail_reuse);
   // Direct callers join any capture before mutating its borrowed state.
   impl_->CapturePromptSnapshot();
   const auto snapshot_position = impl_->snapshot_tokens.size();

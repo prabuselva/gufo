@@ -162,14 +162,17 @@ Ling3CacheAdapter::Ling3CacheAdapter(std::shared_ptr<Model> model,
       kPrivateHeaderBytes + kda_bytes_ + static_cast<std::size_t>(vocab_) * 4u;
 
   // Row components: MLA K then rope per attention layer (ascending), then the
-  // draft KV and rope rows when the artifact ships the MTP block. The private
-  // component is last, so its id indexes descriptors_.size() - 1.
+  // draft KV and rope rows only when MTP decoding fills them: a plain
+  // session never writes the draft caches, and a frontier must not claim
+  // rows its cursor never advanced. The private component is last, so its
+  // id indexes descriptors_.size() - 1.
   descriptors_.reserve(2ull * layer_count_ + 3ull);
   for (std::uint32_t l = 0; l < layer_count_; ++l) {
     if (!c.IsMlaLayer(l))
       continue;
     for (std::uint32_t part = 0; part < 2u; ++part) {
       row_planes_.push_back(part == 0u ? RowPlane::kMlaKv : RowPlane::kMlaKpe);
+      row_layers_.push_back(l);
       row_bytes_.push_back(part == 0u ? kv_row : kpe_row);
       cache::ComponentDescriptor d;
       d.id = cache::ComponentId{
@@ -181,9 +184,10 @@ Ling3CacheAdapter::Ling3CacheAdapter(std::shared_ptr<Model> model,
       descriptors_.push_back(d);
     }
   }
-  if (model_->HasMtp()) {
+  if (model_->HasMtp() && use_mtp_) {
     for (std::uint32_t part = 0; part < 2u; ++part) {
       row_planes_.push_back(part == 0u ? RowPlane::kMtpKv : RowPlane::kMtpKpe);
+      row_layers_.push_back(0);  // unused for the draft planes
       row_bytes_.push_back(part == 0u ? kv_row : kpe_row);
       cache::ComponentDescriptor d;
       d.id = cache::ComponentId{
@@ -457,14 +461,20 @@ cache::Completion Ling3CacheAdapter::CopyRowsOut(const cache::Slot& slot,
                             ? static_cast<Rows>(s.session().MTPPosition())
                             : static_cast<Rows>(s.session().Position());
   if (first > end || end > position || bytes.size() != (end - first) * rb)
-    throw std::invalid_argument("invalid Ling3 row capture");
+    throw std::invalid_argument(
+        "invalid Ling3 row capture first=" + std::to_string(first) + " end=" +
+        std::to_string(end) + " position=" + std::to_string(position) +
+        " rb=" + std::to_string(rb) + " bytes=" + std::to_string(bytes.size()) +
+        " idx=" + std::to_string(idx) +
+        " plane=" + std::to_string(static_cast<int>(row_planes_[idx])));
   if (first == end)
     return Done();
   Settle(hipSuccess, "before row capture");
   const auto cv = s.session().CacheViews();
-  void* plane = RowPlaneBase(cv, static_cast<int>(row_planes_[idx]), idx / 2u);
+  void* plane =
+      RowPlaneBase(cv, static_cast<int>(row_planes_[idx]), row_layers_[idx]);
   if (plane == nullptr)
-    throw std::invalid_argument("invalid Ling3 row capture");
+    throw std::invalid_argument("null Ling3 row plane");
   void* dev =
       static_cast<std::byte*>(plane) + static_cast<std::size_t>(first) * rb;
   Settle(hip::CopySnapshotToHost(bytes.data(), dev, bytes.size(), nullptr),
@@ -535,8 +545,8 @@ cache::Completion Ling3CacheAdapter::CopyRowsIn(
     }
     if (first < end) {
       const auto cv = s.session().CacheViews();
-      void* plane =
-          RowPlaneBase(cv, static_cast<int>(row_planes_[idx]), idx / 2u);
+      void* plane = RowPlaneBase(cv, static_cast<int>(row_planes_[idx]),
+                                 row_layers_[idx]);
       if (plane == nullptr) {
         s.failed = true;
         throw std::invalid_argument("invalid Ling3 row restore");

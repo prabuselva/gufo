@@ -428,8 +428,9 @@ struct ComponentTextCache::Impl {
           from = std::max<std::size_t>(from, candidate.boundary);
       return from;
     };
-    const std::size_t alignment = std::max<std::size_t>(
-        1, runner->Descriptor().capabilities.prefill_alignment);
+    const auto capabilities = runner->Descriptor().capabilities;
+    const std::size_t alignment =
+        std::max<std::size_t>(1, capabilities.prefill_alignment);
     const std::size_t best = restorable(found, 0);
     WriteWait wait;
     double seconds = 0;
@@ -451,7 +452,8 @@ struct ComponentTextCache::Impl {
           reuse && common == tokens.size() &&
           manifest.input == At(input, tokens.size()) &&
           (manifest.purpose == cache::CheckpointPurpose::kGenerated ||
-           tokens.size() % alignment == 0 || tokens.size() == prompt.size());
+           capabilities.prompt_tail_reuse || tokens.size() % alignment == 0 ||
+           tokens.size() == prompt.size());
       const std::size_t from =
           own ? best
               : restorable(index.Lookup({identity, tokens,
@@ -2342,9 +2344,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     // Prefill continues a checkpoint exactly only from an aligned position.
     // The complete prompt stays off the alignment for an unchanged retry,
     // which continues it without prefill; a longer prompt takes an aligned
-    // boundary instead (TextRunnerCapabilities::prefill_alignment).
-    const std::size_t alignment = std::max<std::size_t>(
-        1, impl_->runner->Descriptor().capabilities.prefill_alignment);
+    // boundary instead (TextRunnerCapabilities::prefill_alignment), unless
+    // the runner declares every unaligned capture a restorable prompt tail
+    // (TextRunnerCapabilities::prompt_tail_reuse).
+    const auto capabilities = impl_->runner->Descriptor().capabilities;
+    const std::size_t alignment =
+        std::max<std::size_t>(1, capabilities.prefill_alignment);
     // A restore makes session pages, which at the host's free floor sheds
     // checkpoints. Keep this lookup's candidates out of those sheds until
     // the loop ends: they share the restored rows and free little.
@@ -2379,7 +2384,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           (candidate.durable && candidate.durable->Manifest().purpose ==
                                     cache::CheckpointPurpose::kGenerated);
       if (candidate.live || !whole_inputs(candidate.boundary) ||
-          (!generated && candidate.boundary % alignment != 0 &&
+          (!generated && !capabilities.prompt_tail_reuse &&
+           candidate.boundary % alignment != 0 &&
            candidate.boundary < prompt.size()))
         continue;
       try {
@@ -2783,6 +2789,7 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
     // Acquire skips an unaligned checkpoint below the prompt end.
     if (tokens.size() > prompt.size() ||
         (capture->manifest.purpose != cache::CheckpointPurpose::kGenerated &&
+         !impl_->runner->Descriptor().capabilities.prompt_tail_reuse &&
          tokens.size() % alignment != 0 && tokens.size() < prompt.size()) ||
         capture->manifest.input != At(input, tokens.size()) ||
         !std::equal(tokens.begin(), tokens.end(), prompt.begin()))
