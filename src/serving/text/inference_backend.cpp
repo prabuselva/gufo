@@ -1480,9 +1480,9 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   std::optional<sampling::JsonConstraint::ToolFormat> tool_format;
   std::string tool_dialect;
   std::optional<ext::ThoughtMarkers> thought;
-  auto constrained = ConstrainChatRequest(request, state->scheduler->runner(),
-                                          &effective_sampling, &tool_format,
-                                          &tool_dialect, std::nullopt, &thought);
+  auto constrained = ConstrainChatRequest(
+      request, state->scheduler->runner(), &effective_sampling, &tool_format,
+      &tool_dialect, std::nullopt, &thought);
   const auto& effective_request = constrained ? *constrained : request;
   auto prompt = state->scheduler->runner().PreparePrompt(effective_request);
   if (!prompt.has_value() || prompt->tokens.empty()) {
