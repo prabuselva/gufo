@@ -196,7 +196,20 @@ int RunBench(const ext::Registry& registry, BenchCommandLine line,
     std::cerr << "Error: selected provider has no text LoRA runner\n";
     return 1;
   }
-  if (provider == nullptr || provider->bench_driver == nullptr) {
+  if (provider == nullptr) {
+#if defined(ENGINE_ENABLE_HIP) && defined(GUFO_STAGING_MODELS)
+    // Staging engines have no registry provider or bench driver; they load
+    // through the shared InferenceBackend, which claims the architecture via
+    // its own staging dispatch. Benchmark them through that same runner path
+    // as `gufo serve` uses instead of rejecting them here.
+    return RunRunnerBench(opt, model_load_start);
+#else
+    std::cerr << "Error: unsupported model architecture for benchmark\n";
+    PrintModelLoadTime(model_load_start, false);
+    return 1;
+#endif
+  }
+  if (provider->bench_driver == nullptr) {
     std::cerr << "Error: unsupported model architecture for benchmark\n";
     PrintModelLoadTime(model_load_start, false);
     return 1;
