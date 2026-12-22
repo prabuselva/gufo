@@ -27,7 +27,10 @@
 #include "src/formats/json/cpp/json.hpp"
 #include "src/platform/os/env.hpp"
 #include "src/platform/os/os_info.hpp"
+#include "src/runtime/mem/ledger.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
+#include "tests/runtime/constraint/typed_tagged_syntax.hpp"
+#include "tests/serving/metrics/metrics_values.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -48,6 +51,7 @@ using gufo::server::TextRunnerDescriptor;
 using gufo::server::TextRunnerDiskCacheOptions;
 using gufo::server::TextRunnerMeasuredResources;
 using gufo::server::TextRunnerPool;
+using gufo::server::TextRunnerRamCacheOptions;
 using gufo::server::TextRunnerResourceClaim;
 using gufo::server::TextRunnerState;
 using gufo::server::TextRunnerToken;
@@ -217,6 +221,10 @@ public:
         {
             .kind = TextExecutionPlanKind::kBatched,
             .physical_width = 4,
+        },
+        {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = 8,
         },
     };
   }
@@ -468,6 +476,60 @@ void TestBoundedPrefillDecodeAndPrefixReuse() {
          "runner receives one decode advance per emitted token");
 }
 
+/// A long leading system message gets a branch point at its end, so the
+/// next conversation repeating it resumes there. A read-only request and a
+/// disabled cache plan none, so their first prefill pass is not split.
+void TestSharedPrefixCheckpoint() {
+  class LongRunner final : public FakeRunner {
+  public:
+    using FakeRunner::FakeRunner;
+    [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = FakeRunner::Descriptor();
+      descriptor.max_context = 2048;
+      return descriptor;
+    }
+  };
+  const auto prefill = [](TextRunnerPool& pool,
+                          std::vector<TextRunnerToken> prompt, bool capture) {
+    const gufo::sampling::SamplingConfig sampling;
+    auto request = pool.Acquire(std::move(prompt), sampling, {}, {}, true, 0,
+                                true, true, nullptr, {}, 0, capture, {}, 1100);
+    while (!request.Prefill(4096).decode_ready) {
+    }
+    request.Commit();
+  };
+  const std::vector<TextRunnerToken> prompt(1200, 7);
+  {
+    auto stats = std::make_shared<FakeStats>();
+    TextRunnerPool pool(std::make_shared<LongRunner>(stats), 1);
+    prefill(pool, prompt, true);
+    Expect(stats->prefill_spans == std::vector<std::size_t>({1100, 100}),
+           "the first prefill pass ends at the shared prefix");
+    auto repeated = prompt;
+    repeated.resize(1100);
+    repeated.resize(1250, 9);  // the same instructions, a new message
+    auto next = pool.Acquire(repeated);
+    Expect(next.cached_prompt_tokens() == 1100,
+           "a new conversation resumes at the shared prefix's end");
+    next.Invalidate();
+  }
+  {
+    auto stats = std::make_shared<FakeStats>();
+    TextRunnerPool pool(std::make_shared<LongRunner>(stats), 1);
+    prefill(pool, prompt, false);
+    Expect(stats->prefill_spans == std::vector<std::size_t>({1200}),
+           "a read-only request does not split its pass for a branch point");
+  }
+  {
+    auto stats = std::make_shared<FakeStats>();
+    TextRunnerPool pool(std::make_shared<LongRunner>(stats), 1, std::nullopt,
+                        TextRunnerRamCacheOptions{.enabled = false});
+    prefill(pool, prompt, true);
+    Expect(stats->prefill_spans == std::vector<std::size_t>({1200}),
+           "a disabled cache does not split the pass for a branch point");
+  }
+}
+
 void TestAbandonedRequestRollsBackState() {
   auto stats = std::make_shared<FakeStats>();
   auto runner = std::make_shared<FakeRunner>(stats);
@@ -527,6 +589,48 @@ void TestBatchedAdvancePreservesIndependentRequests() {
          "batched advance independently updates both request states");
   first.Invalidate();
   second.Invalidate();
+}
+
+void TestDecodeSubmissionRows() {
+  namespace metrics = gufo::server::testing;
+  constexpr auto name = "gufo_decode_submission_rows";
+  const auto count = metrics::HistogramCount(name);
+  const auto sum = metrics::HistogramSum(name);
+  const auto bucket = [](int limit) {
+    return metrics::Unsigned("gufo_decode_submission_rows_bucket{le=\"" +
+                             std::to_string(limit) + "\"}");
+  };
+  const auto singles = bucket(1);
+  const auto small = bucket(4);
+  const auto total = bucket(8);
+
+  auto stats = std::make_shared<FakeStats>();
+  TextRunnerPool pool(std::make_shared<FakeRunner>(stats, 64, 1024), 8);
+  const auto plan = pool.SelectDecodePlan(8);
+  TextRunnerToken prompt = 0;
+  for (const auto width : {8U, 8U, 4U, 1U}) {
+    std::vector<TextRunnerPool::Request> requests;
+    std::vector<TextRunnerPool::Request*> rows;
+    requests.reserve(width);
+    for (std::size_t i = 0; i < width; ++i) {
+      auto& request = requests.emplace_back(pool.Acquire({++prompt}));
+      Expect(request.Prefill(1).decode_ready && !request.SelectNext().stop,
+             "row ready to advance");
+      rows.push_back(&request);
+    }
+    if (width == 1) {
+      requests.front().Advance();
+    } else {
+      // The four-row submission also uses the width-eight plan.
+      pool.AdvanceBatch(rows, plan);
+    }
+  }
+  Expect(metrics::HistogramCount(name) - count == 4 &&
+             metrics::HistogramSum(name) - sum == 21,
+         "count each advance once and sum the rows submitted to the runner");
+  Expect(bucket(1) - singles == 1 && bucket(4) - small == 2 &&
+             bucket(8) - total == 4,
+         "bucket submitted rows independently of the plan width");
 }
 
 void TestReasoningDelimitersFollowTheRunner() {
@@ -608,6 +712,10 @@ void TestReasoningDelimitersFollowTheRunner() {
   Expect(opened && !opened->opener &&
              opened->prompt == std::vector<TextRunnerToken>{2},
          "a prompt-opened budget counts the prompt's open block");
+  const std::vector<TextRunnerToken> history{7, 2, 8, 1};
+  const auto closed = budget_runner.BuildReasoningBudget(4, history);
+  Expect(closed && closed->prompt.empty(),
+         "a closed history block consumes no budget");
 }
 
 void TestResourceClaimsAreValidatedBeforeAllocation() {
@@ -725,6 +833,128 @@ void TestMeminfoByteRange() {
 /// The host reserve and free CMA pages overlap (#1198): the OS keeps its
 /// reserve in pages pins cannot take, so the ceiling subtracts the larger of
 /// the two, never their sum, and still never counts CMA pages as pinnable.
+/// --cache-ram-reserve-bytes replaces the 4 GiB reserve, and the automatic
+/// budget becomes everything above it instead of half.
+void TestConfiguredHostReserve() {
+  using gufo::ext::HostMemorySample;
+  using gufo::ext::HostReserveShortfallBytes;
+  using gufo::ext::SnapshotBudgetBytes;
+  using gufo::ext::SnapshotCeilingBytes;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  const HostMemorySample host{.available = 100 * gib};
+  const auto default_floor = gufo::mem::HostFreeFloorBytes();
+  Expect(!gufo::mem::HostReserveConfigured() &&
+             gufo::mem::HostReserveBytes() == 4 * gib,
+         "the reserve defaults to 4 GiB");
+  Expect(SnapshotBudgetBytes(host) == 50 * gib,
+         "without a reserve the automatic budget is half");
+
+  gufo::mem::SetHostReserveBytes(16 * gib);
+  Expect(gufo::mem::HostReserveConfigured() &&
+             gufo::mem::HostReserveBytes() == 16 * gib,
+         "the configured reserve applies");
+  Expect(SnapshotCeilingBytes(host) == 84 * gib &&
+             SnapshotBudgetBytes(host) == 84 * gib,
+         "a configured reserve leaves the rest to the cache");
+  Expect(HostReserveShortfallBytes(HostMemorySample{.available = 10 * gib}) ==
+             6 * gib,
+         "pressure is measured against the configured reserve");
+  Expect(gufo::mem::HostFreeFloorBytes() == default_floor + 12 * gib,
+         "a larger reserve raises the growth floor");
+
+  gufo::mem::SetHostReserveBytes(1 * gib);
+  Expect(SnapshotBudgetBytes(host) == 99 * gib,
+         "a small reserve gives the cache nearly all available RAM");
+  Expect(gufo::mem::HostFreeFloorBytes() == default_floor,
+         "a smaller reserve keeps the free-page floor");
+
+  gufo::mem::SetHostReserveBytes(std::nullopt);
+  Expect(!gufo::mem::HostReserveConfigured() &&
+             SnapshotBudgetBytes(host) == 50 * gib,
+         "clearing the reserve restores the default");
+}
+
+/// CMA pages that hold page cache are no more pinnable than free ones
+/// (#2096). The DeepSeek V4.1 Flash report: 8.7 GiB of KHO scratch, CmaTotal
+/// 0, held 8.2 GiB of page cache at the load, which MemAvailable counted, so
+/// the streamed expert cache grew into the memory images still needed.
+void TestPinnableExcludesCmaPageCache() {
+  using gufo::ext::CmaPageCacheBytes;
+  using gufo::ext::HostMemorySample;
+  using gufo::ext::MeminfoAvailableBytes;
+  using gufo::ext::MeminfoSample;
+  using gufo::ext::PinnableBytes;
+  using gufo::ext::SnapshotCeilingBytes;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  constexpr std::uint64_t kib = 1024;
+
+  const auto parsed = MeminfoSample(
+      "MemTotal:       131144000 kB\n"
+      "MemAvailable:   111664788 kB\n"
+      "Active(file):     2000000 kB\n"
+      "Inactive(file):   9000000 kB\n"
+      "CmaTotal:               0 kB\n"
+      "CmaFree:           515472 kB\n");
+  Expect(parsed && parsed->file == 11000000 * kib &&
+             parsed->cma_free == 515472 * kib &&
+             parsed->cma_area == 515472 * kib,
+         "file pages parse; KHO scratch's area is at least its free pages");
+  Expect(CmaPageCacheBytes(*parsed) == 0,
+         "text alone cannot tell how much page cache KHO scratch holds");
+
+  // Once this process has seen the scratch drain (SampleHostMemory), its
+  // used pages count as CMA pages too, as far as page cache reaches.
+  HostMemorySample learned = *parsed;
+  learned.cma_area = 35 * gib / 4;  // 8.75 GiB
+  const std::uint64_t cma_cache = learned.cma_area - learned.cma_free;
+  Expect(CmaPageCacheBytes(learned) == cma_cache,
+         "used CMA pages may all hold page cache");
+  Expect(PinnableBytes(learned) == learned.available - learned.cma_area,
+         "neither free nor cached CMA pages are pinnable");
+  Expect(SnapshotCeilingBytes(learned) == learned.available - learned.cma_area,
+         "CMA pages beyond the reserve keep the reserve");
+  learned.file = 1 * gib;
+  Expect(CmaPageCacheBytes(learned) == 1 * gib &&
+             PinnableBytes(learned) ==
+                 learned.available - learned.cma_free - 1 * gib,
+         "CMA pages hold no more page cache than the host has");
+
+  // The failure: the scratch drained to 8.83 GiB free, the GPU took the rest.
+  HostMemorySample drained{.available = 8 * gib,
+                           .cma_free = 8 * gib,
+                           .cma_area = 9 * gib,
+                           .file = 4 * gib};
+  Expect(PinnableBytes(drained) == 0,
+         "a host whose available memory is all CMA pages has none to pin");
+
+  // Without CMA, or with all of it free, nothing changes.
+  const HostMemorySample none{.available = 40 * gib, .file = 20 * gib};
+  Expect(CmaPageCacheBytes(none) == 0 && PinnableBytes(none) == 40 * gib,
+         "no CMA area leaves page cache available");
+  const HostMemorySample free_area{.available = 40 * gib,
+                                   .cma_free = 8 * gib,
+                                   .cma_area = 8 * gib,
+                                   .file = 20 * gib};
+  Expect(PinnableBytes(free_area) == 32 * gib,
+         "an all-free CMA area is subtracted once");
+
+  // A registered CMA area is known from CmaTotal without draining.
+  Expect(MeminfoAvailableBytes("MemAvailable:   10485760 kB\n"
+                               "Inactive(file):  8388608 kB\n"
+                               "CmaTotal:        4194304 kB\n"
+                               "CmaFree:         1048576 kB\n") == 6 * gib,
+         "CmaTotal bounds the page cache in CMA pages");
+  Expect(MeminfoAvailableBytes("MemAvailable:   10485760 kB\n"
+                               "Active(file):    1048576 kB\n"
+                               "CmaTotal:        4194304 kB\n"
+                               "CmaFree:         1048576 kB\n") == 8 * gib,
+         "page cache bounds it when there is less");
+
+  const auto live = gufo::ext::SampleHostMemory();
+  Expect(live.cma_area >= live.cma_free,
+         "a live sample's CMA area covers its free pages");
+}
+
 void TestSnapshotCeilingOverlapsCmaWithReserve() {
   using gufo::ext::HostMemorySample;
   using gufo::ext::MeminfoSample;
@@ -835,6 +1065,239 @@ void TestSnapshotCeilingOverlapsCmaWithReserve() {
          "a cgroup limit is described when present");
 }
 
+/// Under a memory cgroup, session state (GTT) is budgeted where the kernel
+/// charges it (#2030). Readings follow the report: Strix Halo with 188 GiB of
+/// RAM and a 172 GiB GTT limit, gufo in an LXC container with
+/// memory.max = 72 GiB whose /proc/meminfo is LXCFS's view of the cgroup.
+void TestSnapshotCeilingBudgetsStateWhereCharged() {
+  using gufo::ext::HostMemorySample;
+  using gufo::ext::PinnableBytes;
+  using gufo::ext::SnapshotCeilingBytes;
+  using gufo::ext::SnapshotCeilingTerms;
+  constexpr std::uint64_t mib = std::uint64_t{1} << 20;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  constexpr auto unbounded = std::numeric_limits<std::uint64_t>::max();
+  constexpr std::uint64_t reserve = gufo::server::kHostSnapshotHeadroomBytes;
+
+  // No cgroup limit: GTT figures and the charge answer change nothing.
+  HostMemorySample host{.available = 100 * gib, .outstanding = 40 * gib};
+  const auto host_ceiling = SnapshotCeilingBytes(host);
+  Expect(host_ceiling == 100 * gib - reserve - 40 * gib,
+         "without a cgroup the ceiling is available less reserve and state");
+  HostMemorySample host_gtt = host;
+  host_gtt.gtt_total = 172 * gib;
+  host_gtt.gtt_used = 171 * gib;
+  host_gtt.gtt_charged = false;
+  host_gtt.meminfo_is_cgroup_view = true;
+  Expect(SnapshotCeilingBytes(host_gtt) == host_ceiling &&
+             PinnableBytes(host_gtt) == PinnableBytes(host),
+         "without a cgroup limit GTT and the charge answer are ignored");
+  const auto host_terms = SnapshotCeilingTerms(host_gtt, reserve);
+  Expect(host_terms.cgroup == unbounded && host_terms.gtt == unbounded,
+         "without a cgroup only the host term applies");
+
+  // memory.max = 72 GiB, at admission: 44,854 MiB promised to sessions,
+  // the container's cgroup room 63,916 MiB. Today's ceiling comes out at the
+  // reported 14.6 GiB, trimming a 32 GiB request.
+  HostMemorySample lxc{.available = 72817 * mib,
+                       .outstanding = 44854 * mib,
+                       .total = 72 * gib,
+                       .meminfo_is_cgroup_view = true,
+                       .cgroup_limit = 72 * gib,
+                       .gtt_total = 172 * gib,
+                       .gtt_used = 60 * gib};
+  lxc.cgroup_available = 63916 * mib;
+  Expect(SnapshotCeilingBytes(lxc) == 14966 * mib,
+         "until the charge is measured, state comes off the cgroup room");
+  HostMemorySample charged = lxc;
+  charged.gtt_charged = true;
+  Expect(SnapshotCeilingBytes(charged) == 14966 * mib,
+         "a kernel that charges GTT keeps today's subtraction");
+
+  HostMemorySample uncharged = lxc;
+  uncharged.gtt_charged = false;
+  const auto terms = SnapshotCeilingTerms(uncharged, reserve);
+  Expect(terms.host == unbounded,
+         "the container's MemAvailable is the cgroup's, not the host's");
+  Expect(terms.cgroup == 63916 * mib - reserve,
+         "state not charged to the cgroup leaves its room to the cache");
+  Expect(terms.gtt == 172 * gib - 60 * gib - reserve - 44854 * mib,
+         "state is budgeted against GTT headroom instead");
+  Expect(SnapshotCeilingBytes(uncharged) == 63916 * mib - reserve &&
+             SnapshotCeilingBytes(uncharged) >= 32 * gib,
+         "the 72 GiB container grants the 32 GiB request");
+  Expect(PinnableBytes(uncharged) == 63916 * mib,
+         "pinnable memory follows the same terms without the reserve");
+
+  // A systemd scope: /proc/meminfo is the host's, so MemAvailable still
+  // bounds state there.
+  HostMemorySample scope = uncharged;
+  scope.meminfo_is_cgroup_view = false;
+  scope.available = 50 * gib;
+  Expect(SnapshotCeilingBytes(scope) == 50 * gib - reserve - 44854 * mib,
+         "host MemAvailable less state still bounds a scope");
+
+  // Overcommit: a 172 GiB container sees far more than the host has; the
+  // host's other GPU servers hold GTT the container cannot see otherwise.
+  HostMemorySample roomy{.available = 140 * gib,
+                         .total = 172 * gib,
+                         .meminfo_is_cgroup_view = true,
+                         .cgroup_limit = 172 * gib,
+                         .gtt_total = 172 * gib,
+                         .gtt_used = 160 * gib,
+                         .gtt_charged = false};
+  roomy.cgroup_available = 140 * gib;
+  Expect(SnapshotCeilingBytes(roomy) == 8 * gib,
+         "GTT headroom clamps an overcommitted container");
+  roomy.gtt_charged = true;
+  Expect(SnapshotCeilingBytes(roomy) == 8 * gib,
+         "GTT headroom clamps whether or not GTT is charged");
+  roomy.gtt_charged = std::nullopt;
+  roomy.outstanding = 6 * gib;
+  Expect(
+      SnapshotCeilingBytes(roomy) == 2 * gib && PinnableBytes(roomy) == 6 * gib,
+      "outstanding state comes off GTT headroom");
+  roomy.gtt_total = 0;
+  Expect(SnapshotCeilingBytes(roomy) == 140 * gib - reserve - 6 * gib,
+         "without GTT figures the cgroup and host terms decide");
+
+  // A Kubernetes pod (#2159): memory.max = 93 GiB, /proc/meminfo the host's,
+  // 20 GiB of GTT with 15.6 GiB used by session state. A heap that small
+  // leaves the caches in pinned and managed host memory, which the GTT
+  // figures do not count, so free GTT does not bound them.
+  HostMemorySample pod{.available = 102 * gib,
+                       .total = 128 * gib,
+                       .cgroup_limit = 93 * gib,
+                       .gtt_total = 20 * gib,
+                       .gtt_used = 15613 * mib,
+                       .gtt_charged = false};
+  pod.cgroup_available = 92 * gib;
+  const auto pod_terms = SnapshotCeilingTerms(pod, reserve);
+  Expect(pod_terms.gtt == unbounded,
+         "with the host's /proc/meminfo free GTT does not bound host memory");
+  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve &&
+             PinnableBytes(pod) == 92 * gib,
+         "the pod's caches get its cgroup room");
+  pod.gtt_charged = std::nullopt;
+  pod.outstanding = 4 * gib;
+  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve - 4 * gib,
+         "until the charge is measured, state comes off the cgroup room");
+  // GTT that covers host memory (within the background floor) makes the
+  // caches device pages, which GTT counts: free GTT bounds them again.
+  HostMemorySample covered = pod;
+  covered.gtt_total = 120 * gib;
+  covered.gtt_used = 110 * gib;
+  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
+                 10 * gib - reserve - 4 * gib &&
+             SnapshotCeilingBytes(covered) == 10 * gib - reserve - 4 * gib,
+         "where the heap covers host memory free GTT bounds the caches");
+  covered.total = 0;
+  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
+             10 * gib - reserve - 4 * gib,
+         "without MemTotal the GTT term stays");
+
+  // A 96 GiB carve-out holds session state in VRAM: GTT headroom bounds the
+  // ceiling but takes no state, and the host term stays.
+  HostMemorySample carve = uncharged;
+  carve.vram_total = 96 * gib;
+  carve.gtt_total = 64 * gib;
+  carve.gtt_used = 2 * gib;
+  const auto carve_terms = SnapshotCeilingTerms(carve, reserve);
+  Expect(carve_terms.gtt == 62 * gib - reserve,
+         "state in a carve-out does not come off GTT headroom");
+  Expect(carve_terms.host == 72817 * mib - reserve - 44854 * mib,
+         "with state outside GTT the host term still applies");
+
+  // The ceiling reproduces from the description: every term is named.
+  const auto text = gufo::ext::DescribeHostMemory(uncharged);
+  for (const auto& field :
+       {"cgroup_limit_bytes=" + std::to_string(72 * gib),
+        "cgroup_available_bytes=" + std::to_string(63916 * mib),
+        "gtt_total_bytes=" + std::to_string(172 * gib),
+        "gtt_used_bytes=" + std::to_string(60 * gib),
+        std::string("gtt_charged=no"), std::string("meminfo_cgroup_view=yes"),
+        "outstanding_state_bytes=" + std::to_string(44854 * mib),
+        "cgroup_term_bytes=" + std::to_string(terms.cgroup),
+        "gtt_term_bytes=" + std::to_string(terms.gtt),
+        "host_ceiling_bytes=" + std::to_string(63916 * mib - reserve)})
+    Expect(text.find(field) != std::string::npos,
+           "the description names " + field);
+  Expect(text.find("host_term_bytes") == std::string::npos,
+         "a term that does not apply is not described");
+  Expect(gufo::ext::DescribeHostMemory(lxc).find("gtt_charged=unknown") !=
+             std::string::npos,
+         "an unmeasured charge is described as unknown");
+}
+
+/// The charge is judged from the process's own GTT against its cgroup's
+/// memory other than anonymous and file pages, so pinned host memory (Gufo's
+/// pinned anonymous pages, or hipHostMalloc shared memory) stays out of it.
+void TestGttChargeDetection() {
+  using gufo::ext::DrmFdinfoGtt;
+  using gufo::ext::GttChargedToCgroup;
+  using gufo::ext::GttChargeReading;
+  constexpr std::uint64_t mib = std::uint64_t{1} << 20;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  const GttChargeReading base{.process_gtt = 0, .cgroup_other = 5 * mib};
+  Expect(!GttChargedToCgroup(base,
+                             {.process_gtt = 1 * gib, .cgroup_other = 5 * mib}),
+         "small GTT growth decides nothing");
+  // Kernel 7.3.7, 10 GiB hipMalloc under memory.max = 6 GiB.
+  Expect(GttChargedToCgroup(base, {.process_gtt = 10 * gib,
+                                   .cgroup_other = 50 * mib}) == false,
+         "a flat cgroup beside growing GTT is not charged");
+  Expect(GttChargedToCgroup(
+             base, {.process_gtt = 10 * gib, .cgroup_other = 10 * gib}) == true,
+         "a cgroup growing with GTT is charged");
+  Expect(GttChargedToCgroup(base, {.process_gtt = 4 * gib,
+                                   .cgroup_other = 2 * gib + 5 * mib}) == true,
+         "half the growth counts as charged");
+  Expect(!GttChargedToCgroup({.process_gtt = 8 * gib, .cgroup_other = 0},
+                             {.process_gtt = 1 * gib, .cgroup_other = 0}),
+         "freed GTT decides nothing");
+
+  const auto amdgpu = DrmFdinfoGtt(
+      "pos:\t0\nflags:\t02100002\n"
+      "drm-driver:\tamdgpu\n"
+      "drm-pdev:\t0000:c5:00.0\n"
+      "drm-client-id:\t2957\n"
+      "drm-total-gtt:\t4202496 KiB\n"
+      "drm-total-vram:\t512 KiB\n");
+  Expect(amdgpu && amdgpu->bytes == 4202496ULL << 10,
+         "amdgpu fdinfo reports its GTT in KiB");
+  Expect(amdgpu && amdgpu->client == "0000:c5:00.0/2957",
+         "a descriptor names its DRM client, so duplicates count once");
+  const auto unnamed =
+      DrmFdinfoGtt("drm-driver:\tamdgpu\ndrm-total-gtt:\t3 MiB\n");
+  Expect(unnamed && unnamed->bytes == 3 * mib && unnamed->client.empty(),
+         "MiB units scale; a file without a client id has no key");
+  Expect(DrmFdinfoGtt("drm-driver:\tamdgpu\ndrm-total-gtt:\t4097\n")->bytes ==
+             4097,
+         "a figure without a unit is in bytes");
+  Expect(!DrmFdinfoGtt("drm-driver:\ti915\ndrm-total-gtt:\t3 MiB\n"),
+         "other drivers are not counted");
+  Expect(!DrmFdinfoGtt("pos:\t0\nflags:\t02\n"),
+         "files that are not DRM have no GTT");
+
+  using gufo::ext::ProcMeminfoIsLxcfs;
+  const std::string proc =
+      "50 45 0:47 / /proc rw,nosuid,nodev,noexec,relatime shared:17 - proc "
+      "proc rw\n";
+  Expect(!ProcMeminfoIsLxcfs(proc),
+         "a host's /proc/meminfo is the kernel's, whatever its memory.max");
+  Expect(ProcMeminfoIsLxcfs(proc +
+                            "123 50 0:52 /proc/meminfo /proc/meminfo "
+                            "rw,nosuid,nodev,relatime master:1 - fuse.lxcfs "
+                            "lxcfs rw,user_id=0,group_id=0,allow_other\n"),
+         "LXCFS mounted over /proc/meminfo is the cgroup's view");
+  Expect(ProcMeminfoIsLxcfs("88 50 0:40 /proc/meminfo /proc/meminfo rw - fuse "
+                            "lxcfs rw\n"),
+         "a plain fuse mount from lxcfs counts too");
+  Expect(!ProcMeminfoIsLxcfs("88 50 0:40 /proc/cpuinfo /proc/cpuinfo rw - "
+                             "fuse.lxcfs lxcfs rw\n"),
+         "only the meminfo mount matters");
+}
+
 void TestCgroupAvailableCountsReclaimableCache() {
   namespace fs = std::filesystem;
   using gufo::server::CgroupAvailableBytes;
@@ -902,6 +1365,36 @@ void TestCgroupAvailableCountsReclaimableCache() {
   level("pod", std::to_string(40 * gib), 30 * gib, 5 * gib);
   Expect(CgroupAvailableBytes(root, member, host) == 15 * gib,
          "a tighter parent limit wins");
+  {
+    const auto memory = gufo::ext::ReadCgroupMemory(root, member);
+    Expect(memory.available == 15 * gib && memory.limit == 40 * gib &&
+               memory.charged == 30 * gib && memory.reclaimable == 5 * gib,
+           "the binding level's figures are reported");
+    Expect(memory.limits == std::vector<std::uint64_t>{80 * gib, 40 * gib},
+           "every limit on the path is listed, own cgroup first");
+    Expect(!memory.other, "without a file line no other memory is known");
+    stat("anon " + std::to_string(4 * gib) + "\nfile " +
+         std::to_string(20 * gib) + "\ninactive_file " +
+         std::to_string(32 * gib) + "\n");
+    Expect(gufo::ext::ReadCgroupMemory(root, member).other == 55 * gib,
+           "own memory.current less anonymous and file pages is other");
+    level("pod/ctr", "max", 9 * gib, std::nullopt);
+    stat("anon " + std::to_string(3 * gib) + "\nfile " +
+         std::to_string(1 * gib) + "\n");
+    const auto unlimited_own = gufo::ext::ReadCgroupMemory(root, member);
+    Expect(unlimited_own.other == 5 * gib &&
+               unlimited_own.limits == std::vector<std::uint64_t>{40 * gib},
+           "an unlimited own cgroup still reports its other memory");
+    fs::remove_all(root / "pod");
+    level("pod/ctr", "max", 9 * gib, std::nullopt);
+    stat("anon " + std::to_string(3 * gib) + "\nfile " +
+         std::to_string(1 * gib) + "\n");
+    write("pod", "memory.max", "max");
+    write("pod", "memory.current", std::to_string(9 * gib));
+    Expect(!gufo::ext::ReadCgroupMemory(root, member).other,
+           "without a limit on the path, memory.stat is not read");
+    level("pod", std::to_string(40 * gib), 30 * gib, 5 * gib);
+  }
 
   level("pod/ctr", "max", 79 * gib, 32 * gib);
   Expect(CgroupAvailableBytes(root, member, host) == 15 * gib,
@@ -989,10 +1482,16 @@ void TestServerInstructionsAreFraming() {
   using namespace gufo::tokenization;
   class ConstraintRunner final : public FakeRunner {
   public:
-    explicit ConstraintRunner(gufo::sampling::JsonConstraint::ToolFormat format)
-        : FakeRunner(std::make_shared<FakeStats>()), format_(format) {}
+    explicit ConstraintRunner(gufo::sampling::JsonConstraint::ToolFormat format,
+                              std::string dialect = {})
+        : FakeRunner(std::make_shared<FakeStats>()),
+          format_(format),
+          dialect_(std::move(dialect)) {}
     gufo::sampling::JsonConstraint::ToolFormat ToolFormat() const override {
       return format_;
+    }
+    std::string ToolDialectId() const override {
+      return dialect_.empty() ? FakeRunner::ToolDialectId() : dialect_;
     }
     std::shared_ptr<const gufo::sampling::ConstraintVocabulary>
     BuildConstraintVocabulary() const override {
@@ -1005,6 +1504,7 @@ void TestServerInstructionsAreFraming() {
 
   private:
     gufo::sampling::JsonConstraint::ToolFormat format_;
+    std::string dialect_;
   };
   // Only runners without a native call syntax use the JSON envelope and its
   // instruction; a native runner never switches syntax for a schema (#383).
@@ -1012,10 +1512,27 @@ void TestServerInstructionsAreFraming() {
       gufo::sampling::JsonConstraint::ToolFormat::kJson);
   const ConstraintRunner native_runner(
       gufo::sampling::JsonConstraint::ToolFormat::kQwen);
-  for (const auto format :
-       {gufo::sampling::JsonConstraint::ToolFormat::kQwen,
-        gufo::sampling::JsonConstraint::ToolFormat::kDeepSeek}) {
-    const ConstraintRunner plain_runner(format);
+  // The typed-tagged block shape reaches runners as a provider dialect, which
+  // reports no built-in format.
+  gufo::ext::RegisterToolDialect({
+      .markers = {"<｜DSML｜tool_calls>"},
+      .scan_tool_calls = [](std::string_view, std::span<const std::string_view>,
+                            std::vector<gufo::ext::ScannedToolCall>*,
+                            std::vector<std::pair<std::size_t, std::size_t>>*,
+                            bool) {},
+      .id = "typed-tagged-block",
+      .syntax = gufo::sampling::test::TypedTaggedBlockSyntax(),
+  });
+  for (const std::string dialect : {"qwen", "typed-tagged-block"}) {
+    const bool qwen = dialect == "qwen";
+    const auto format =
+        qwen ? std::optional(gufo::sampling::JsonConstraint::ToolFormat::kQwen)
+             : std::nullopt;
+    const ConstraintRunner plain_runner(
+        format.value_or(gufo::sampling::JsonConstraint::ToolFormat::kJson),
+        qwen ? std::string() : dialect);
+    Expect(plain_runner.ToolDialectId() == dialect,
+           "the runner publishes its dialect identity");
     for (const bool json : {false, true}) {
       ChatRequest request;
       if (json)
@@ -1025,9 +1542,11 @@ void TestServerInstructionsAreFraming() {
             false);
       gufo::sampling::SamplingConfig sampling;
       std::optional<gufo::sampling::JsonConstraint::ToolFormat> observed;
+      std::string observed_dialect;
       const auto constrained = gufo::server::ConstrainChatRequest(
-          request, plain_runner, &sampling, &observed);
-      Expect(observed == format && constrained.has_value() == json,
+          request, plain_runner, &sampling, &observed, &observed_dialect);
+      Expect(observed == format && observed_dialect == dialect &&
+                 constrained.has_value() == json,
              "plain and JSON answers retain the native output dialect");
     }
   }
@@ -1403,7 +1922,7 @@ void TestProviderToolDialectSelection() {
            "a request without calls bans the dialect's call marker");
   }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
-  // spelling; parsing stays canonical.
+  // spelling; parsing keeps the published dialect.
   {
     class RawRunner final : public FakeRunner {
     public:
@@ -1452,6 +1971,28 @@ void TestProviderToolDialectSelection() {
                 grammar,
                 R"(<tool_call>{"name":"record","arguments":{"text":"hi"}}</tool_call>)"),
         "the grammar is written in the model's own spelling");
+    // A Qwen spelling without framing newlines (MiMo's) makes every byte of
+    // a value data for the response parsers (#2020).
+    Expect(!gufo::server::QwenVerbatimValues(raw, request),
+           "a non-Qwen grammar spelling keeps Qwen framing");
+    raw.syntax_ = Constraint::Syntax(Constraint::ToolFormat::kQwen);
+    Expect(!gufo::server::QwenVerbatimValues(raw, request),
+           "Qwen's own spelling frames values with newlines");
+    Expect(!gufo::server::QwenCompactCallHeader(raw, request),
+           "Qwen's own header ends reasoning after a newline");
+    raw.syntax_.name_prefix = "<function=";
+    raw.syntax_.name_suffix = ">";
+    raw.syntax_.close = "</function></tool_call>";
+    raw.syntax_.tagged->raw_value_open = ">";
+    raw.syntax_.tagged->typed_value_open = ">";
+    raw.syntax_.tagged->value_close = "</parameter>";
+    Expect(gufo::server::QwenVerbatimValues(raw, request),
+           "a compact Qwen spelling writes values verbatim");
+    Expect(gufo::server::QwenCompactCallHeader(raw, request),
+           "a compact Qwen header ends reasoning without a newline");
+    raw.syntax_.reasoning_header = false;
+    Expect(!gufo::server::QwenCompactCallHeader(raw, request),
+           "a grammar whose headers never end reasoning has none to parse");
   }
   // Under the ban, a grammar close that extends the parser's is strict, the
   // thought is required and the parser's close ends the answer: Inkling's
@@ -1637,15 +2178,21 @@ int main() {
   TestProviderToolDialectSelection();
   TestPreparedConstraintVocabularyKeepsGrammarBehavior();
   TestBoundedPrefillDecodeAndPrefixReuse();
+  TestSharedPrefixCheckpoint();
   TestAbandonedRequestRollsBackState();
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
+  TestDecodeSubmissionRows();
   TestResourceClaimsAreValidatedBeforeAllocation();
   TestRamCacheOptionParsing();
   TestMeminfoAvailableExcludesFreeCma();
   TestMeminfoByteRange();
   TestSnapshotCeilingOverlapsCmaWithReserve();
+  TestPinnableExcludesCmaPageCache();
+  TestConfiguredHostReserve();
   TestCgroupAvailableCountsReclaimableCache();
+  TestSnapshotCeilingBudgetsStateWhereCharged();
+  TestGttChargeDetection();
   std::cout << "All text model runner tests passed\n";
   return 0;
 }

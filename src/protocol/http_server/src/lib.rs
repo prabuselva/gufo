@@ -6,6 +6,7 @@
 
 mod bridge;
 mod connection;
+mod forwarded;
 mod listener;
 mod loading;
 mod platform;
@@ -26,7 +27,7 @@ pub use websocket::GufoWsSession;
 
 use bridge::HeartbeatCallback;
 use connection::{ConnectionOptions, HandlerCallback};
-use listener::DeviceLostCallback;
+use listener::{DeviceLostCallback, LivenessCallback};
 use websocket::WsHandlerCallback;
 
 #[repr(C)]
@@ -51,9 +52,9 @@ pub struct GufoHttpRequestView {
     pub body: GufoHttpSliceView,
     pub headers: *const GufoHttpHeaderView,
     pub headers_len: usize,
-    pub peer_addr: GufoHttpSliceView,
+    pub client_addr: GufoHttpSliceView,
     pub http11: c_int,
-    pub cancel: *mut GufoHttpCancel,
+    pub cancel: *const GufoHttpCancel,
     /// Nonzero when the transport refused the request before reading it
     /// whole: the HTTP status (400, 413, 431 or 500) to answer with. The body
     /// is then empty and the connection closes after the response.
@@ -64,6 +65,11 @@ pub type GufoHttpBytesSink = Option<extern "C" fn(*mut c_void, *const u8, usize)
 pub type GufoHttpHandlerFn =
     Option<extern "C" fn(*mut c_void, *const GufoHttpRequestView, *mut GufoHttpResponder)>;
 pub type GufoHttpDeviceLostFn = Option<extern "C" fn(*mut c_void) -> c_int>;
+/// Writes a whole health answer - status line, headers and body - into the
+/// transport's buffer and returns its byte count, or 0 having written nothing.
+/// The count is a length rather than a code, so 0 is the only way to say "no
+/// answer"; see `liveness` below.
+pub type GufoHttpLivenessFn = Option<extern "C" fn(*mut c_void, *mut u8, usize) -> usize>;
 pub type GufoWsHandlerFn = Option<extern "C" fn(*mut c_void, *mut GufoWsSession)>;
 
 #[repr(C)]
@@ -81,6 +87,14 @@ pub struct GufoHttpServerConfig {
     pub handler_context: *mut c_void,
     pub device_lost: GufoHttpDeviceLostFn,
     pub device_lost_context: *mut c_void,
+    /// Answers a health poll that arrives with the connection budget spent,
+    /// where no request slot exists to dispatch through. Appended last and
+    /// field-for-field ordered with `GufoHttpServerConfig` in
+    /// `include/gufo/http_server.h`: the two declarations change together.
+    /// Absent is not the same as unanswered - with no callback the transport
+    /// keeps its ordinary refusal byte-identical.
+    pub liveness: GufoHttpLivenessFn,
+    pub liveness_context: *mut c_void,
 }
 
 fn emit_bytes(sink: GufoHttpBytesSink, ctx: *mut c_void, bytes: &[u8]) {
@@ -180,7 +194,9 @@ pub unsafe extern "C" fn gufo_http_server_start(
         let device_lost = cfg
             .device_lost
             .map(|func| DeviceLostCallback { func, ctx: cfg.device_lost_context as usize });
-        match GufoHttpServer::start(host, cfg.port, options, device_lost) {
+        let liveness =
+            cfg.liveness.map(|func| LivenessCallback { func, ctx: cfg.liveness_context as usize });
+        match GufoHttpServer::start(host, cfg.port, options, device_lost, liveness) {
             Ok(server) => Box::into_raw(Box::new(server)),
             Err(err) => {
                 emit_bytes(error_sink, error_context, err.as_bytes());
@@ -241,7 +257,7 @@ gufo_ffi::export_free! {
 }
 
 /// # Safety
-/// `cancel` must be null or a valid pointer from `GufoHttpRequestView::cancel`.
+/// `cancel` must be null, borrowed for this call, or retained and still owned.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gufo_http_cancel_is_cancelled(cancel: *const GufoHttpCancel) -> c_int {
@@ -249,9 +265,63 @@ pub unsafe extern "C" fn gufo_http_cancel_is_cancelled(cancel: *const GufoHttpCa
         if cancel.is_null() {
             return 0;
         }
-        // SAFETY: caller guarantees `cancel` is valid during the handler call.
+        // SAFETY: the caller keeps the flag alive for this call.
         c_int::from(unsafe { &*cancel }.is_cancelled())
     })
+}
+
+/// # Safety
+/// `cancel` must be null, borrowed for this call, or retained and still owned.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_http_cancel_retain(
+    cancel: *const GufoHttpCancel,
+) -> *const GufoHttpCancel {
+    guard(std::ptr::null(), || {
+        if !cancel.is_null() {
+            // SAFETY: the transport supplies Arc::as_ptr and the caller
+            // guarantees a live owner throughout this call.
+            unsafe { Arc::increment_strong_count(cancel) };
+        }
+        cancel
+    })
+}
+
+/// # Safety
+/// `cancel` must be null or a reference owned through `gufo_http_cancel_retain`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gufo_http_cancel_release(cancel: *const GufoHttpCancel) {
+    guard((), || {
+        if !cancel.is_null() {
+            // SAFETY: the caller transfers one retained strong reference.
+            unsafe { Arc::decrement_strong_count(cancel) };
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn retained_cancel_keeps_the_shared_flag_alive() {
+        let transport = Arc::new(GufoHttpCancel::default());
+        let lifetime = Arc::downgrade(&transport);
+        // SAFETY: the transport owns the borrowed flag during retain, and
+        // each later query uses the retained strong reference.
+        unsafe {
+            let retained = gufo_http_cancel_retain(Arc::as_ptr(&transport));
+            assert!(!retained.is_null());
+            assert_eq!(gufo_http_cancel_is_cancelled(retained), 0);
+            transport.cancel();
+            drop(transport);
+            assert_eq!(gufo_http_cancel_is_cancelled(retained), 1);
+            gufo_http_cancel_release(retained);
+        }
+        assert!(lifetime.upgrade().is_none());
+    }
 }
 
 /// # Safety

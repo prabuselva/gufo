@@ -12,6 +12,14 @@ if(NOT DEFINED GUFO_SDK_BUILD_ID)
   message(FATAL_ERROR "configure the Gufo extension SDK with -C <sdk>/profile.cmake")
 endif()
 project(gufo_extension_module LANGUAGES C CXX)
+# Nix's compiler wrapper drops -march=native (any -m*=native) while this is set,
+# as in `nix develop`. A module builds for the machine that loads it: say so
+# here rather than in one compiler line among thousands (#1998).
+if("$ENV{NIX_ENFORCE_NO_NATIVE}" STREQUAL "1")
+  message(WARNING "NIX_ENFORCE_NO_NATIVE=1 is set: Nix's compiler wrapper drops "
+    "-march=native and other -m*=native flags from this extension's build. Unset "
+    "it before `gufo extension install` to build for this CPU.")
+endif()
 if(WIN32)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN PSAPI_VERSION=2)
 endif()
@@ -135,8 +143,50 @@ endif()
 set(GUFO_SURFACE_DIGESTS "${CMAKE_CURRENT_LIST_DIR}/surface-digests.txt")
 gufo_extension_build_id(build_id)
 if(NOT build_id STREQUAL GUFO_SDK_BUILD_ID)
+  # Name the entries that differ, such as a compiler version, so the reader
+  # sees what to install without comparing the two files. Characters that
+  # CMake lists treat specially (; [ ] \) are encoded while the lines are
+  # split, then restored for the message.
+  set(keys "")
+  foreach(side here sdk)
+    if(side STREQUAL here)
+      file(READ "${CMAKE_BINARY_DIR}/extension-build-id.txt" text)
+    else()
+      file(READ "${CMAKE_CURRENT_LIST_DIR}/extension-build-id.txt" text)
+    endif()
+    string(REPLACE "\\" "<gufo-bs>" text "${text}")
+    string(REPLACE ";" "<gufo-sc>" text "${text}")
+    string(REPLACE "[" "<gufo-lb>" text "${text}")
+    string(REPLACE "]" "<gufo-rb>" text "${text}")
+    string(REPLACE "\n" ";" lines "${text}")
+    foreach(line IN LISTS lines)
+      if(line MATCHES "^([^=]+)=(.*)$")
+        set("gufo_id_${side}_${CMAKE_MATCH_1}" "${CMAKE_MATCH_2}")
+        list(APPEND keys "${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES keys)
+  set(differences "")
+  foreach(key IN LISTS keys)
+    foreach(side here sdk)
+      if(DEFINED "gufo_id_${side}_${key}")
+        set(${side}_value "${gufo_id_${side}_${key}}")
+      else()
+        set(${side}_value "(unset)")
+      endif()
+    endforeach()
+    if(NOT here_value STREQUAL sdk_value)
+      string(APPEND differences "\n  ${key}: gufo ${sdk_value}, here ${here_value}")
+    endif()
+  endforeach()
+  string(REPLACE "<gufo-bs>" "\\" differences "${differences}")
+  string(REPLACE "<gufo-sc>" ";" differences "${differences}")
+  string(REPLACE "<gufo-lb>" "[" differences "${differences}")
+  string(REPLACE "<gufo-rb>" "]" differences "${differences}")
   message(FATAL_ERROR "this toolchain does not match the gufo build that "
-    "installed this SDK: build identity ${build_id}, gufo ${GUFO_SDK_BUILD_ID}. "
+    "installed this SDK: build identity ${build_id}, gufo ${GUFO_SDK_BUILD_ID}."
+    "${differences}\n"
     "Compare ${CMAKE_BINARY_DIR}/extension-build-id.txt with "
     "${CMAKE_CURRENT_LIST_DIR}/extension-build-id.txt.")
 endif()

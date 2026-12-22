@@ -24,14 +24,15 @@ const STREAM_CHANNEL_CAPACITY: usize = 4;
 
 const SSE_PING: &[u8] = b": ping\n\n";
 
-/// Shared cancellation flag observed by C++ handlers via `is_cancelled`.
+/// Shared cancellation flag. The transport and its observers own Arc refs.
+#[derive(Default)]
 pub struct GufoHttpCancel {
-    cancelled: Arc<AtomicBool>,
+    cancelled: AtomicBool,
 }
 
 impl GufoHttpCancel {
-    pub(crate) fn new(cancelled: Arc<AtomicBool>) -> Self {
-        Self { cancelled }
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -87,7 +88,7 @@ pub(crate) enum ResponseBody {
         heartbeat: Option<Pin<Box<Sleep>>>,
         heartbeat_interval: Duration,
         on_heartbeat: Arc<Mutex<Option<HeartbeatCallback>>>,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<GufoHttpCancel>,
         done: bool,
         yielded_chunk: bool,
         pending_abort: bool,
@@ -96,10 +97,10 @@ pub(crate) enum ResponseBody {
 
 impl Drop for ResponseBody {
     fn drop(&mut self) {
-        if let Self::Stream { cancel, done, .. } = self {
-            if !*done {
-                cancel.store(true, Ordering::Release);
-            }
+        if let Self::Stream { cancel, done, .. } = self
+            && !*done
+        {
+            cancel.cancel();
         }
     }
 }
@@ -173,10 +174,10 @@ impl Body for ResponseBody {
                             });
                             if sleep.as_mut().poll(cx).is_ready() {
                                 sleep.as_mut().reset(Instant::now() + *heartbeat_interval);
-                                if let Ok(guard) = on_heartbeat.lock() {
-                                    if let Some(cb) = guard.as_ref() {
-                                        cb.notify(SSE_PING);
-                                    }
+                                if let Ok(guard) = on_heartbeat.lock()
+                                    && let Some(cb) = guard.as_ref()
+                                {
+                                    cb.notify(SSE_PING);
                                 }
                                 return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
                                     SSE_PING,
@@ -214,7 +215,7 @@ pub struct GufoHttpResponder {
     upgrade: Option<OnUpgrade>,
     runtime: Handle,
     shutdown: watch::Receiver<bool>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<GufoHttpCancel>,
     is_head: bool,
     force_close: bool,
     sse_heartbeat_interval: Duration,
@@ -227,7 +228,7 @@ impl GufoHttpResponder {
         upgrade: Option<OnUpgrade>,
         runtime: Handle,
         shutdown: watch::Receiver<bool>,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<GufoHttpCancel>,
         is_head: bool,
         force_close: bool,
         sse_heartbeat_interval: Duration,
@@ -265,10 +266,9 @@ impl GufoHttpResponder {
                 && status_code != StatusCode::NOT_MODIFIED
                 && !status_code.is_informational()
                 && !map.contains_key(http::header::CONTENT_LENGTH)
+                && let Ok(val) = HeaderValue::from_str(&body.len().to_string())
             {
-                if let Ok(val) = HeaderValue::from_str(&body.len().to_string()) {
-                    map.insert(http::header::CONTENT_LENGTH, val);
-                }
+                map.insert(http::header::CONTENT_LENGTH, val);
             }
             if !map.contains_key(http::header::CONNECTION) {
                 map.insert(
@@ -390,7 +390,7 @@ struct PendingStreamHead {
     chunk_rx: Option<mpsc::Receiver<StreamItem>>,
     heartbeat_interval: Duration,
     on_heartbeat: Arc<Mutex<Option<HeartbeatCallback>>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<GufoHttpCancel>,
 }
 
 /// Active streaming response handle owned by the C++ handler during
@@ -503,10 +503,10 @@ impl GufoHttpStream {
     }
 
     pub(crate) fn abort_deferred(mut self, responder: &mut GufoHttpResponder) {
-        if !self.started {
-            if let Some(tx) = self.responder_tx.take() {
-                responder.restore_tx(tx);
-            }
+        if !self.started
+            && let Some(tx) = self.responder_tx.take()
+        {
+            responder.restore_tx(tx);
         }
     }
 }

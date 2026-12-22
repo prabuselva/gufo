@@ -54,31 +54,31 @@ pub struct GufoChatReasoning {
 #[repr(C)]
 pub struct GufoChatDefaults {
     pub model_id: GufoChatBytes,
-    pub require_model: u8,
     pub reasoning: GufoChatReasoning,
     pub tool_names: *const GufoChatBytes,
     pub tool_name_count: usize,
     pub tool_choice: i32,
+    pub lora_count: usize,
 }
 
 /// The decode's view of `GufoChatDefaults`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defaults {
     pub model_id: String,
-    pub require_model: bool,
     pub reasoning: Reasoning,
     pub tool_names: Vec<Vec<u8>>,
     pub tool_choice: ToolChoice,
+    pub lora_count: usize,
 }
 
 impl Default for Defaults {
     fn default() -> Self {
         Self {
             model_id: String::new(),
-            require_model: true,
             reasoning: Reasoning::default(),
             tool_names: Vec::new(),
             tool_choice: ToolChoice::Auto,
+            lora_count: 0,
         }
     }
 }
@@ -146,7 +146,7 @@ impl GufoChatDefaults {
             };
             Ok(Defaults {
                 model_id,
-                require_model: self.require_model != 0,
+                lora_count: self.lora_count,
                 reasoning,
                 tool_names,
                 tool_choice,
@@ -179,6 +179,7 @@ pub enum Api {
     ResponseControls,
     ResponseItem,
     AnthropicTools,
+    Lora,
 }
 
 impl Api {
@@ -190,6 +191,7 @@ impl Api {
             3 => Self::ResponseControls,
             4 => Self::ResponseItem,
             5 => Self::AnthropicTools,
+            6 => Self::Lora,
             _ => return None,
         })
     }
@@ -219,6 +221,11 @@ pub fn decode(
         Api::ResponseItem => {
             let mut draft = fragment()?;
             responses::decode_item(body, &mut draft, host).map(|()| draft)
+        }
+        Api::Lora => {
+            let mut draft = fragment()?;
+            draft.read_lora(&chat::parse_body(body)?, defaults.lora_count)?;
+            Ok(draft)
         }
         Api::AnthropicTools => {
             let mut draft = fragment()?;

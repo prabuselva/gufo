@@ -16,6 +16,16 @@
         "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
         "mmproj-BF16.gguf"
       ]
+    },
+    "flash-next-dflash2": {
+      "repo": "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
+      "revision": "4f5a39be8f0a9e9a573ac9824251830a8f4096d9",
+      "patterns": [
+        "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"
+      ],
+      "required": [
+        "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"
+      ]
     }
   },
   "models": {
@@ -25,11 +35,52 @@
       "asset": "flash-next",
       "target": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
       "projector": "mmproj-BF16.gguf",
-      "draft_asset": "flash-next",
-      "draft": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
-      "draft_option": "--mtp-model",
-      "mode": "mtp",
-      "sampling": "qwen38"
+      "draft_asset": "flash-next-dflash2",
+      "draft": "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
+      "draft_option": "--dflash-model",
+      "mode": "dflash2",
+      "sampling": "qwen38",
+      "store": "flash-next-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen4exp-kernels"
+          ],
+          "rules": [
+            "shared-qwen4exp"
+          ]
+        },
+        {
+          "labels": [
+            "core-gpu"
+          ],
+          "rules": [
+            "shared-infrastructure",
+            "shared-text",
+            "unmapped-conservative-fallback"
+          ]
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu"
+          ],
+          "rules": [
+            "private-flash-next"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     }
   },
   "rules": [
@@ -37,8 +88,7 @@
       "id": "private-flash-next",
       "priority": 20,
       "paths": [
-        "src/models/qwen38_flash_next/**",
-        "tests/models/qwen38_flash_next/**"
+        "src/models/qwen38_flash_next/**"
       ],
       "owners": [
         "flash-next-q4"

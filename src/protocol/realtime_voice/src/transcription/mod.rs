@@ -43,7 +43,8 @@ pub(crate) trait Host {
     /// One info line, without the request id.
     fn log_info(&self, line: &str);
     /// Transcribes PCM16 at 24 kHz; cumulative text goes to `on_text`.
-    /// Also returns the chunks and the 16 kHz samples transcribed.
+    /// Also returns the chunks and the samples transcribed at the model's
+    /// input rate (16 kHz unless its provider declares another).
     fn transcribe(
         &self,
         pcm16: &[u8],
@@ -51,7 +52,8 @@ pub(crate) trait Host {
         prompt: &str,
         on_text: OnText,
     ) -> (Call, usize, usize);
-    fn live_open(&self) -> Result<Handle, String>;
+    /// Opens a live stream; `language` is the session's, possibly empty.
+    fn live_open(&self, language: &str) -> Result<Handle, String>;
     fn live_push(&self, live: Handle, samples: &[f32], on_text: OnText) -> Call;
     fn live_finish(&self, live: Handle, on_text: OnText) -> Call;
     fn live_free(&self, live: Handle);

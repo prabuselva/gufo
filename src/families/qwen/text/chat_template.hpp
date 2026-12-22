@@ -52,13 +52,16 @@ struct QwenToolSyntax {
   /// The exact canonical opener the renderer writes. Requests constrained to
   /// the native dialect admit this spelling as an implicit reasoning boundary.
   static constexpr std::string_view kNativeCallOpen = "<tool_call>\n<function=";
+  /// The opener of a runner whose ToolGrammarSyntax drops the newline, as
+  /// MiMo's template does; its grammar ends reasoning at this header.
+  static constexpr std::string_view kCompactCallOpen = "<tool_call><function=";
 };
 
 /// One parameter exactly as the model wrote it, before the API surface decides
 /// whether it is a string or JSON.
 struct QwenToolCallParameter {
   std::string name;    ///< Spelled between "<parameter=" and ">".
-  std::string value;   ///< Canonical framing newlines removed; all else kept.
+  std::string value;   ///< Framing newlines removed (none when verbatim).
   bool framed{false};  ///< The opening newline frame was present.
   /// Bytes of the scanned text consumed through this parameter. Recovery
   /// resumes here when the API surface rejects this parameter.
@@ -95,17 +98,34 @@ struct QwenToolCallScan {
 };
 
 /// Scans the Qwen call beginning at `text[0]`, if any. Schema interpretation,
-/// argument coercion and OpenAI shaping stay with the API surface.
-[[nodiscard]] QwenToolCallScan ScanQwenToolCall(std::string_view text);
+/// argument coercion and OpenAI shaping stay with the API surface. With
+/// `verbatim_values`, for a model whose values carry no framing newlines
+/// (`<parameter=k>VALUE</parameter>`, as MiMo writes them), every value runs to
+/// the first "</parameter>" and keeps all its bytes.
+[[nodiscard]] QwenToolCallScan ScanQwenToolCall(std::string_view text,
+                                                bool verbatim_values = false);
 
 enum class QwenReasoningEffort : std::uint8_t {
   kLow,
-  kMedium,
+  kMedium,  ///< Qwen3.8 only.
+  kHigh,    ///< Qwen4 only.
   kXHigh,
+};
+
+/// The chat protocol a Qwen model was trained on.
+enum class QwenChatDialect : std::uint8_t {
+  /// Qwen3.8 (27B, Flash-Next): one leading system turn, tool results as
+  /// `<tool_response>` blocks in a user turn, `<think>\n...\n</think>\n\n`.
+  kQwen38,
+  /// Qwen4 (`encoding_qwen4.py`): a reasoning-effort system turn, system and
+  /// tool turns in place, tight `<think>...</think>` blocks, and each data
+  /// segment tokenized on its own.
+  kQwen4,
 };
 
 /// Formatting options for rendering a conversation into a text prompt.
 struct ChatTemplateOptions {
+  QwenChatDialect dialect{QwenChatDialect::kQwen38};
   bool add_generation_prompt{true};
   bool enable_thinking{true};
   QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kXHigh};
@@ -132,12 +152,16 @@ inline constexpr std::size_t kMaxRenderedBytesPerToken = 128;
     std::uint32_t context_tokens) noexcept;
 
 /// Suffix opened for a new assistant turn, outside the stable conversation.
-[[nodiscard]] std::string_view GenerationPrompt(bool enable_thinking);
+[[nodiscard]] std::string_view GenerationPrompt(
+    bool enable_thinking, QwenChatDialect dialect = QwenChatDialect::kQwen38);
 
-/// Resolve CLI/API controls against the official Qwen3.8 template defaults.
-/// Provider-neutral minimal/high/max map to native low/xhigh/xhigh.
+/// Resolve CLI/API controls against the official template defaults.
+/// Qwen3.8: provider-neutral minimal/high/max map to native low/xhigh/xhigh.
+/// Qwen4: minimal/low map to low, medium/high to high (its default) and
+/// xhigh/max to xhigh; thinking off is effort `off`.
 [[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
-    const ReasoningOptions& reasoning, bool add_vision_id = false);
+    const ReasoningOptions& reasoning, bool add_vision_id = false,
+    QwenChatDialect dialect = QwenChatDialect::kQwen38);
 
 /// Deterministic, bounded Qwen ChatML formatter.
 class QwenChatTemplate {
@@ -145,6 +169,7 @@ public:
   enum class Profile : std::uint8_t {
     kLegacyChatMl,
     kQwen38Reasoning,
+    kQwen4Encoding,
   };
 
   ~QwenChatTemplate() = default;
@@ -159,8 +184,8 @@ public:
   [[nodiscard]] static std::unique_ptr<QwenChatTemplate> CreateFromGguf(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 
-  /// Validates that a Qwen3.8 artifact carries a recognized, pinned chat
-  /// template. Other Qwen model revisions retain their legacy formatter.
+  /// Validates that a Qwen3.8 or Qwen4 artifact carries a recognized, pinned
+  /// chat template. Other Qwen model revisions retain their legacy formatter.
   [[nodiscard]] static bool ValidateGgufTemplate(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
 
@@ -175,6 +200,10 @@ public:
     return template_sha256_;
   }
   [[nodiscard]] Profile GetProfile() const noexcept { return profile_; }
+  [[nodiscard]] QwenChatDialect GetDialect() const noexcept {
+    return profile_ == Profile::kQwen4Encoding ? QwenChatDialect::kQwen4
+                                               : QwenChatDialect::kQwen38;
+  }
   [[nodiscard]] std::string_view GetTemplateId() const noexcept;
 
   [[nodiscard]] static constexpr std::string_view
@@ -182,10 +211,42 @@ public:
     return "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
   }
 
+  /// `Qwen/Qwen3.8-27B` `chat_template.jinja` at `37561816` (also
+  /// `Qwen/Qwen3.8-Flash-Next` at `812d96e1`): the official template with
+  /// `{% generation %}` markers; it renders the same bytes as
+  /// `OfficialTemplateSha256()`.
+  [[nodiscard]] static constexpr std::string_view
+  OfficialGenerationTemplateSha256() noexcept {
+    return "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375";
+  }
+
   [[nodiscard]] static constexpr std::string_view
   UnslothArtifactTemplateSha256() noexcept {
     return "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce";
   }
+
+  /// `Qwen/Qwen4-35B-A3B` `tokenizer-compat/chat_template.jinja`.
+  [[nodiscard]] static constexpr std::string_view
+  OfficialQwen4TemplateSha256() noexcept {
+    return "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0";
+  }
+
+  /// `unsloth/Qwen4-35B-A3B-GGUF` tokenizer.chat_template.
+  [[nodiscard]] static constexpr std::string_view
+  UnslothQwen4TemplateSha256() noexcept {
+    return "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
+  }
+
+  /// `ggml-org/Qwen4-35B-A3B-GGUF` tokenizer.chat_template.
+  [[nodiscard]] static constexpr std::string_view
+  GgmlOrgQwen4TemplateSha256() noexcept {
+    return "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
+  }
+
+  /// The dialect of a GGUF artifact's recognized template; Qwen3.8 for any
+  /// other template.
+  [[nodiscard]] static QwenChatDialect DialectOf(
+      const core::GgufReader& reader) noexcept;
 
   /// Formats a list of messages into a deterministic UTF-8 prompt string.
   [[nodiscard]] static std::optional<std::string> Render(
@@ -193,12 +254,16 @@ public:
       const ChatTemplateOptions& options = {},
       std::string* error_msg = nullptr);
 
+  /// When Qwen4 reorders tool results, rendered_order borrows the input
+  /// messages in the same order as their image offsets. Other dialects
+  /// preserve image order and leave rendered_order empty.
   [[nodiscard]] static std::optional<std::string> Render(
       std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
       const ChatTemplateOptions& options = {}, std::string* error_msg = nullptr,
       std::vector<std::size_t>* image_offsets = nullptr,
       std::size_t* stable_prefix_bytes = nullptr,
-      std::vector<ContentSpan>* content_spans = nullptr);
+      std::vector<ContentSpan>* content_spans = nullptr,
+      std::vector<const ChatMessage*>* rendered_order = nullptr);
 
   /// Formats messages and tokenizes the rendered prompt with the given
   /// tokenizer.
@@ -217,11 +282,14 @@ public:
   /// control token a client spelled stays the characters it wrote. `begin` must
   /// fall on a token boundary. A slice that spells no vocabulary token gets the
   /// plain framing reading, which is what ordinary prompts get.
+  /// Qwen4 reads every content span on its own, as its reference encoder
+  /// tokenizes each data segment separately.
   [[nodiscard]] static std::vector<TokenId> EncodeRendered(
       const QwenTokenizer& tokenizer, std::string_view rendered,
       std::size_t begin, std::size_t end,
       std::span<const ContentSpan> content_spans,
-      const TokenizerOptions& options);
+      const TokenizerOptions& options,
+      QwenChatDialect dialect = QwenChatDialect::kQwen38);
 
 private:
   QwenChatTemplate(std::string template_str, std::string template_sha256,

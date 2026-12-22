@@ -98,6 +98,20 @@ def provenance():
     }
 
 
+def debug_log_options(command, selected):
+    """Server options that make the cache suite's debug-level events visible.
+
+    disk-spacing counts `persistence_refused reason=min_step`, which the
+    server logs only at debug level.
+    """
+    if "cache" not in selected or {"-v", "--verbose"} & set(command):
+        return []
+    level = option(command, "--log-level")
+    if level not in (None, "debug"):
+        raise ValueError("cache needs --log-level debug, or no --log-level, in the server command")
+    return [] if level else ["--log-level", "debug"]
+
+
 def option(command, name, default=None):
     values = []
     for index, arg in enumerate(command):
@@ -124,17 +138,27 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def execution_coverage(directory, requested):
-    """Verify the loaded mode and actual draft work, including after restart."""
+def execution_coverage(directory, requested, defaults=None):
+    """Verify the loaded mode and actual draft work, including after restart.
+    `defaults` are the server's sampling overrides (sampling_overrides)."""
+    defaults = defaults or {}
+    greedy_default = defaults.get("temperature") == 0 or defaults.get("top_k") == 1
     logs = [directory / "server.log"]
     if (directory / "server-restarted.log").is_file():
         logs.append(directory / "server-restarted.log")
+    # A runner that verifies grammar forced tokens without a drafter says so
+    # at load (event=runner_capability, #1774); every load must say it.
+    forced_spans = True
     for path in logs:
-        modes = [match.group(1) for line in path.read_text().splitlines()
+        lines = path.read_text().splitlines()
+        modes = [match.group(1) for line in lines
                  if "event=load_completed" in line and "kind=text" in line
                  for match in [re.search(r"\bspeculative=(\w+)", line)] if match]
         if modes != [requested]:
             raise ValueError(f"{path.name}: requested {requested}, loaded modes {modes}")
+        forced_spans = forced_spans and any(
+            "event=runner_capability" in line
+            and "constrained_multi_token_decode=on" in line for line in lines)
     proposed, accepted = 0, 0
     for path in directory.glob("*.requests.json"):
         for row in json.loads(path.read_text())["requests"]:
@@ -144,7 +168,12 @@ def execution_coverage(directory, requested):
             p, a = metrics.get("draft_tokens"), metrics.get("draft_tokens_accepted")
             if type(p) is not int or type(a) is not int or not 0 <= a <= p:
                 raise ValueError(f"{path.name}: missing/invalid speculative counters")
-            if requested == "off" and p:
+            # Without a drafter, only a greedy constrained request's grammar
+            # forced tokens are verified (#1774).
+            greedy = row.get("greedy")
+            forced = forced_spans and row.get("constrained") and (
+                greedy if greedy is not None else greedy_default)
+            if requested == "off" and p and not forced:
                 raise ValueError(f"{path.name}: AR request executed speculative drafts")
             proposed += p
             accepted += a
@@ -257,7 +286,7 @@ def main():
                         help="New report directory; existing results are never overwritten")
     parser.add_argument("--thinking-off-reasons", action="store_true",
                         help="The model still thinks with thinking off (tests/functional/thinking.py)")
-    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek4", "provider"), required=True,
+    parser.add_argument("--sampling-preset", choices=("qwen38", "deepseek41", "provider"), required=True,
                         help="Expected text defaults; provider reads the served model's own from /props")
     parser.add_argument("--suite", action="append", choices=("all", *SUITES), required=True,
                         help="Repeat to select affected suites; use all for an explicit full run")
@@ -335,6 +364,7 @@ def main():
                 raise ValueError("--through-case requires a selected SDK suite and case name")
             selected = selected[:selected.index(through_suite) + 1]
             selected = [suite for suite in selected if suite != "cache"]
+        log_options = debug_log_options(command, selected)
         if args.baseline and not (args.baseline / "report.json").is_file():
             raise ValueError("--baseline must contain report.json")
         args.output.mkdir(parents=True, exist_ok=False)
@@ -351,6 +381,7 @@ def main():
                           ("--max-pending-per-client", str(max(4, sessions)))):
         if option(command, flag) is None:
             command += [flag, default]
+    command += log_options
     if disk_enabled:
         command += ["--cache-disk", str(output / "disk"),
                     "--cache-disk-bytes", str(args.cache_disk_bytes),
@@ -554,7 +585,7 @@ def main():
                         else "failed")
     try:
         join_server_timings(output)
-        report["execution"] = execution_coverage(output, speculative)
+        report["execution"] = execution_coverage(output, speculative, overrides)
         if ("metrics" in selected and through_suite != "metrics"
                 and report["suites"]["metrics"]["status"] == "passed"):
             from server_metrics import validate_metrics_report

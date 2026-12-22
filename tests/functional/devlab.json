@@ -48,26 +48,6 @@
         "Qwen3.8-27B-DFlash2-Q4_K_M.gguf"
       ]
     },
-    "deepseek4": {
-      "repo": "antirez/deepseek-v4-gguf",
-      "revision": "1cd7b564460821938add0475a60b942c409295e0",
-      "patterns": [
-        "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
-      ],
-      "required": [
-        "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
-      ]
-    },
-    "dspark": {
-      "repo": "antirez/deepseek-v4-gguf",
-      "revision": "e7f04037032990db0346398d249baf9fb9df1ccc",
-      "patterns": [
-        "DeepSeek-V4-Flash-DSpark-support-0731.gguf"
-      ],
-      "required": [
-        "DeepSeek-V4-Flash-DSpark-support-0731.gguf"
-      ]
-    },
     "embedding": {
       "repo": "google/embeddinggemma-2",
       "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
@@ -191,6 +171,43 @@
         "vae/diffusion_pytorch_model.safetensors"
       ]
     },
+    "deepseek41": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "patterns": [
+        "UD-IQ2_XXS/*.gguf",
+        "mmproj-BF16.gguf"
+      ],
+      "required": [
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+        "mmproj-BF16.gguf"
+      ]
+    },
+    "deepseek41-dspark": {
+      "repo": "Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF",
+      "revision": "8b218357ba980f6f20a235683ab4084b402a58a3",
+      "patterns": [
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+      ],
+      "required": [
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+      ]
+    },
+    "flash-next-dflash2": {
+      "repo": "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF",
+      "revision": "4f5a39be8f0a9e9a573ac9824251830a8f4096d9",
+      "patterns": [
+        "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"
+      ],
+      "required": [
+        "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf"
+      ]
+    },
     "inkling2": {
       "repo": "unsloth/Inkling-2-Mini-GGUF",
       "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
@@ -215,7 +232,7 @@
     },
     "loom-qwen35-2b": {
       "repo": "loom-fun/unsloth-Qwen3.5-2B-loom",
-      "revision": "0841f9d4e1058fa2efdd8dcc663504c255aae1a6",
+      "revision": "0cda97057e7ddadb7e472c665a9b6de5c828b411",
       "patterns": [
         "*.json",
         "*.lock",
@@ -241,6 +258,44 @@
         "mmproj-F16.gguf"
       ]
     },
+    "nemochonk-nano": {
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290",
+      "patterns": [
+        "UD-Q4_K_XL/*.gguf",
+        "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "mmproj-BF16.gguf"
+      ],
+      "required": [
+        "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+        "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "mmproj-BF16.gguf"
+      ]
+    },
+    "qwen4-35b-a3b": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+      "patterns": [
+        "UD-Q4_K_XL/*.gguf",
+        "mmproj-BF16.gguf"
+      ],
+      "required": [
+        "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "mmproj-BF16.gguf"
+      ]
+    },
+    "qwen4-35b-a3b-dflash2": {
+      "repo": "gufo-org/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "66d7eb473e4a26ce6331e7cf78a2551b439e341a",
+      "patterns": [
+        "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+      ],
+      "required": [
+        "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+      ]
+    },
     "reranker": {
       "repo": "Qwen/Qwen3-Reranker-0.6B",
       "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
@@ -256,6 +311,41 @@
         "tokenizer.json",
         "chat_template.jinja"
       ]
+    },
+    "yue2": {
+      "repo": "m-a-p/YuE2-3B",
+      "revision": "8f24312f187763b9854adeec87e437e2b03bbff1",
+      "patterns": [
+        "*.json",
+        "*.safetensors",
+        "*.tiktoken",
+        "LICENSE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+        "licenses/*"
+      ],
+      "required": [
+        "config.json",
+        "yue2_generation_config.json",
+        "model.safetensors",
+        "qwen.tiktoken"
+      ]
+    },
+    "yue2-vae": {
+      "repo": "m-a-p/YuE2-Vae",
+      "revision": "152733a19ad43aa67e367f9b5503ef8075bb5126",
+      "patterns": [
+        "*.json",
+        "*.safetensors",
+        "LICENSE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+        "licenses/*"
+      ],
+      "required": [
+        "config.json",
+        "model.safetensors"
+      ]
     }
   },
   "models": {
@@ -265,11 +355,52 @@
       "asset": "flash-next",
       "target": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
       "projector": "mmproj-BF16.gguf",
-      "draft_asset": "flash-next",
-      "draft": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
-      "draft_option": "--mtp-model",
-      "mode": "mtp",
-      "sampling": "qwen38"
+      "draft_asset": "flash-next-dflash2",
+      "draft": "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
+      "draft_option": "--dflash-model",
+      "mode": "dflash2",
+      "sampling": "qwen38",
+      "store": "flash-next-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen4exp-kernels"
+          ],
+          "rules": [
+            "shared-qwen4exp"
+          ]
+        },
+        {
+          "labels": [
+            "core-gpu"
+          ],
+          "rules": [
+            "shared-infrastructure",
+            "shared-text",
+            "unmapped-conservative-fallback"
+          ]
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu"
+          ],
+          "rules": [
+            "private-flash-next"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen27-q4": {
       "title": "Qwen27 Q4",
@@ -305,79 +436,101 @@
         "cache-shared-prefix",
         "cache-bridge",
         "cache"
-      ]
-    },
-    "deepseek4": {
-      "title": "DeepSeek V4 Flash",
-      "category": "llm",
-      "asset": "deepseek4",
-      "target": "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf",
-      "draft_asset": "dspark",
-      "draft": "DeepSeek-V4-Flash-DSpark-support-0731.gguf",
-      "draft_option": "--dspark-model",
-      "mode": "dspark",
-      "sampling": "deepseek4",
-      "ctest": {
-        "labels": [
-          "ds4"
-        ],
-        "rules": [
-          "private-deepseek",
-          "gpu-test-bundles"
-        ],
-        "environment": {
-          "GUFO_DEEPSEEK_V4_FLASH_MODEL": "target",
-          "GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL": "draft"
-        }
-      },
-      "settings": {
-        "cache-pressure": {
-          "cache_ram_bytes": 1073741824
-        }
-      },
-      "suites": [
-        "logprobs",
-        "discovery",
-        "messages-image-counts",
-        "responses",
-        "stops",
-        "conversation",
-        "structured",
-        "tool-streaming",
-        "reasoning-separator",
-        "reasoning-budget",
-        "tools",
-        "tool-native-schemas",
-        "sampling-defaults",
-        "batch",
-        "state-edges",
-        "prefill-scheduling",
-        "cache-edits",
-        "cache-depth",
-        "cache-bridge",
-        "system-injection",
-        "cache"
       ],
-      "max_jobs": 1
+      "store": "qwen27-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen27b-gpu"
+          ],
+          "rules": [
+            "private-qwen27",
+            "shared-qwen-kernels"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store",
+            "GUFO_QWEN_HIDDEN_MODEL": "target"
+          }
+        },
+        {
+          "labels": [
+            "qwen4exp-kernels"
+          ],
+          "rules": [
+            "shared-qwen-kernels"
+          ]
+        },
+        {
+          "labels": [
+            "qwen27b-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "embedding-gemma2": {
       "title": "EmbeddingGemma 2",
       "category": "embedding",
       "asset": "embedding",
-      "service": "embedding"
+      "service": "embedding",
+      "store": "embeddinggemma-2",
+      "ctest": [
+        {
+          "labels": [
+            "embedding-gemma2-gpu"
+          ],
+          "rules": [
+            "embedding"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen3-asr": {
       "title": "Qwen3-ASR",
       "category": "asr",
       "asset": "asr",
-      "service": "asr"
+      "service": "asr",
+      "store": "qwen3-asr",
+      "ctest": [
+        {
+          "labels": [
+            "qwen3-asr-gpu"
+          ],
+          "rules": [
+            "asr"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen3-tts-base": {
       "title": "Qwen3-TTS base",
       "category": "tts",
       "asset": "tts-base",
       "service": "tts",
-      "variant": "base"
+      "variant": "base",
+      "store": "qwen3-tts",
+      "ctest": [
+        {
+          "labels": [
+            "qwen3-tts-gpu"
+          ],
+          "rules": [
+            "tts"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen3-tts-custom": {
       "title": "Qwen3-TTS custom",
@@ -397,7 +550,17 @@
       "title": "Qwen-Image-2.1-Turbo",
       "category": "image",
       "asset": "image-turbo",
-      "service": "image"
+      "service": "image",
+      "ctest": [
+        {
+          "labels": [
+            "qwen-image-gpu"
+          ],
+          "rules": [
+            "image"
+          ]
+        }
+      ]
     },
     "qwen-image": {
       "title": "Qwen-Image-2.1",
@@ -426,6 +589,74 @@
       "service": "tts",
       "variant": "custom",
       "npu": true
+    },
+    "deepseek41": {
+      "title": "DeepSeek V4.1 Flash",
+      "category": "llm",
+      "asset": "deepseek41",
+      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+      "projector": "mmproj-BF16.gguf",
+      "draft_asset": "deepseek41-dspark",
+      "draft": "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
+      "draft_option": "--dspark-model",
+      "mode": "dspark",
+      "sampling": "deepseek41",
+      "own_paths_on_pr": true,
+      "suites": [
+        "logprobs",
+        "discovery",
+        "messages-image-counts",
+        "responses",
+        "stops",
+        "conversation",
+        "image-inputs",
+        "tool-images",
+        "structured",
+        "tool-streaming",
+        "reasoning-separator",
+        "reasoning-budget",
+        "tools",
+        "tool-native-schemas",
+        "sampling-defaults",
+        "batch",
+        "long-context",
+        "state-edges",
+        "prefill-scheduling",
+        "cache-edits",
+        "cache-depth",
+        "cache-bridge",
+        "system-injection",
+        "cache"
+      ],
+      "settings": {
+        "cache-pressure": {
+          "cache_ram_bytes": 251658240
+        }
+      },
+      "max_jobs": 2,
+      "store": "deepseek41",
+      "ctest": [
+        {
+          "labels": [
+            "deepseek41flash-gpu"
+          ],
+          "rules": [
+            "private-deepseek41"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "deepseek41flash-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "inkling-2-mini": {
       "title": "Inkling 2 Mini",
@@ -463,6 +694,20 @@
         "cache-bridge",
         "system-injection",
         "cache"
+      ],
+      "store": "inkling-2-mini",
+      "ctest": [
+        {
+          "labels": [
+            "inkling2-gpu"
+          ],
+          "rules": [
+            "private-inkling2"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
       ]
     },
     "loom-qwen3.5-2b": {
@@ -471,22 +716,159 @@
       "asset": "loom-qwen35-2b",
       "checkpoint_asset": "loom-qwen35-2b-gguf"
     },
+    "nemochonk-nano": {
+      "title": "NemoChonk Nano",
+      "category": "llm",
+      "asset": "nemochonk-nano",
+      "target": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+      "projector": "mmproj-BF16.gguf",
+      "draft_asset": "nemochonk-nano",
+      "draft": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "draft_option": "--mtp-model",
+      "mode": "mtp",
+      "sampling": "provider",
+      "thinking_off_reasons": true,
+      "settings": {
+        "cache-pressure": {
+          "cache_ram_bytes": 1073741824
+        }
+      },
+      "suites": [
+        "logprobs",
+        "discovery",
+        "messages-image-counts",
+        "responses",
+        "stops",
+        "structured",
+        "tool-history",
+        "messages-tools",
+        "tool-choice-cache",
+        "tool-type-unions",
+        "tool-schema-edges",
+        "tool-parameter-order",
+        "tool-agent",
+        "sampling-defaults",
+        "state-edges",
+        "prefill-scheduling",
+        "long-context",
+        "cache-edits",
+        "cache-depth",
+        "cache-concurrency",
+        "cache-bridge",
+        "cache"
+      ],
+      "ctest": [
+        {
+          "labels": [
+            "nemochonk-nano-gpu"
+          ],
+          "rules": [
+            "private-nemochonk-nano"
+          ]
+        }
+      ]
+    },
     "qwen3-reranker-0.6b": {
       "title": "Qwen3-Reranker-0.6B",
       "category": "rerank",
       "asset": "reranker",
       "service": "rerank",
-      "ctest": {
-        "labels": [
-          "qwen3-reranker-gpu"
-        ],
-        "rules": [
-          "rerank"
-        ],
-        "environment": {
-          "GUFO_QWEN3_RERANKER_MODEL": "asset"
+      "ctest": [
+        {
+          "labels": [
+            "qwen3-reranker-gpu"
+          ],
+          "rules": [
+            "rerank"
+          ],
+          "environment": {
+            "GUFO_QWEN3_RERANKER_MODEL": "asset"
+          }
         }
-      }
+      ]
+    },
+    "qwen4-35b-a3b-q4": {
+      "title": "Qwen4 35B-A3B Q4",
+      "category": "llm",
+      "asset": "qwen4-35b-a3b",
+      "target": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "projector": "mmproj-BF16.gguf",
+      "draft_asset": "qwen4-35b-a3b-dflash2",
+      "draft": "Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf",
+      "draft_option": "--dflash-model",
+      "mode": "dflash2",
+      "sampling": "provider",
+      "cache_disk_bytes": 25769803776,
+      "settings": {
+        "cache-pressure": {
+          "cache_ram_bytes": 1073741824
+        }
+      },
+      "suites": [
+        "discovery",
+        "openai-count-tokens",
+        "messages-count-tokens",
+        "messages-image-counts",
+        "responses",
+        "stops",
+        "conversation",
+        "image-inputs",
+        "image-count",
+        "image-detail",
+        "structured",
+        "tool-streaming",
+        "reasoning-separator",
+        "tools",
+        "auto-tools",
+        "tool-agent",
+        "tool-agent-loop",
+        "tool-history",
+        "messages-tools",
+        "tool-native-types",
+        "tool-parameter-order",
+        "tool-type-unions",
+        "tool-schema-edges",
+        "sampling-ranges",
+        "logprobs",
+        "responses-logprobs",
+        "batch",
+        "long-context",
+        "state-edges",
+        "progress",
+        "stream-start",
+        "prefill-scheduling",
+        "metrics",
+        "cache-edits",
+        "cache-depth",
+        "cache-rotation",
+        "cache-concurrency",
+        "cache-shared-prefix",
+        "cache-bridge",
+        "cache-messages-loop",
+        "cache-stalls"
+      ],
+      "store": "qwen4-35b-a3b-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen4-35b-a3b-gpu"
+          ],
+          "rules": [
+            "private-qwen4-35b-a3b"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
+    },
+    "yue2-3b": {
+      "title": "YuE2-3B",
+      "category": "music",
+      "asset": "yue2",
+      "vae_asset": "yue2-vae",
+      "service": "music",
+      "serve": "audio-generation"
     }
   },
   "rules": [
@@ -509,7 +891,6 @@
       "priority": 20,
       "paths": [
         "src/models/minimax_h3/**",
-        "tests/models/minimax_h3*",
         "tools/h3/**",
         "tools/gufo/h3*",
         "tests/cli/video/**",
@@ -525,8 +906,6 @@
       "paths": [
         "src/models/qwen/**",
         "src/families/qwen/**",
-        "tests/models/qwen/**",
-        "tests/models/qwen27b/**",
         "tests/families/qwen/**"
       ],
       "owners": [
@@ -537,22 +916,10 @@
       "id": "private-flash-next",
       "priority": 20,
       "paths": [
-        "src/models/qwen38_flash_next/**",
-        "tests/models/qwen38_flash_next/**"
+        "src/models/qwen38_flash_next/**"
       ],
       "owners": [
         "flash-next-q4"
-      ]
-    },
-    {
-      "id": "private-deepseek",
-      "priority": 20,
-      "paths": [
-        "src/models/deepseek_v4_flash/**",
-        "tests/models/deepseek_v4_flash/**"
-      ],
-      "owners": [
-        "deepseek4"
       ]
     },
     {
@@ -560,7 +927,6 @@
       "priority": 20,
       "paths": [
         "src/models/embedding_gemma2/**",
-        "tests/models/embedding_gemma2/**",
         "tests/fixtures/embedding_gemma2/**",
         "tools/models/embedding_gemma2/**",
         "src/serving/*/embedding*",
@@ -595,7 +961,6 @@
       "priority": 20,
       "paths": [
         "src/models/qwen3_tts/**",
-        "tests/models/qwen3_tts/**",
         "src/serving/*/tts*",
         "src/serving/*/audio_tts*",
         "src/protocol/speech_request/**",
@@ -612,7 +977,6 @@
       "priority": 20,
       "paths": [
         "src/models/qwen_image_21/**",
-        "tests/models/qwen_image_21/**",
         "tools/models/qwen_image_21/**",
         "src/serving/*/image*",
         "src/serving/*/sdapi*",
@@ -683,6 +1047,7 @@
       ],
       "owners": [
         "flash-next-q4",
+        "qwen4-35b-a3b-q4",
         "qwen27-q4"
       ]
     },
@@ -695,6 +1060,7 @@
       ],
       "owners": [
         "flash-next-q4",
+        "qwen4-35b-a3b-q4",
         "qwen27-q4",
         "image",
         "tts"
@@ -717,7 +1083,7 @@
         "src/serving/*/stop_sequences*",
         "src/serving/*/generation_parse*",
         "src/serving/text/generation_parse/**",
-        "src/cli/sampling_options.hpp",
+        "src/cli/dispatch/src/sampling.rs",
         "src/serving/text/sampling_request.hpp",
         "src/serving/*/chat*",
         "src/serving/*/token*",
@@ -742,19 +1108,16 @@
       "id": "hosted-checks",
       "priority": 20,
       "paths": [
-        "cmake/Checks.cmake",
-        "tests/cli/arg_parser_test.cpp",
         "tests/cli/bench/bench_test.cpp",
-        "tests/serving/text/component_text_cache_test.cpp",
+        "tests/serving/text/component_text_cache_*",
         "tests/protocol/http_server/http_server_signals_test.cpp",
-        "tests/serving/api/http_server_test.cpp",
-        "tests/serving/api/http_server_test_support.hpp",
+        "tests/serving/api/http_server_*",
         "tests/runtime/sampling/logit_sampler_test.cpp",
         "tests/serving/text/generation_parse_*",
-        "tests/serving/api/openai_chat_test.cpp",
+        "tests/serving/api/openai_chat_*",
         "tests/cli/prompt/prompt_test.cpp",
         "tests/cli/serve/serve_test.py",
-        "tests/serving/text/text_generation_scheduler_test.cpp",
+        "tests/serving/text/text_generation_scheduler_*",
         "tests/serving/text/text_model_runner_test.cpp",
         "tests/runtime/logging/trace_test.cpp"
       ],
@@ -812,18 +1175,6 @@
       ]
     },
     {
-      "id": "gpu-test-bundles",
-      "priority": 30,
-      "paths": [
-        "tools/ci/ctest_bundle.py",
-        "tests/support/source_path.hpp",
-        "tests/functional/devlab_run.py"
-      ],
-      "owners": [
-        "deepseek4"
-      ]
-    },
-    {
       "id": "loom",
       "priority": 20,
       "paths": [
@@ -835,6 +1186,35 @@
       ]
     },
     {
+      "id": "music",
+      "priority": 20,
+      "paths": [
+        "src/models/yue2/**",
+        "src/ext/audio_generation*",
+        "include/gufo/ext/experimental/audio_generation.hpp",
+        "src/serving/media/media_jobs*",
+        "src/serving/media/media_service*",
+        "src/serving/media/media_serve_launch*",
+        "src/serving/api/media_api*",
+        "src/cli/dispatch/src/serve/media.rs",
+        "tests/functional/music_service.py"
+      ],
+      "owners": [
+        "yue2-3b"
+      ]
+    },
+    {
+      "id": "private-deepseek41",
+      "priority": 20,
+      "paths": [
+        "src/models/deepseek41flash/**",
+        "tools/models/deepseek41flash/**"
+      ],
+      "owners": [
+        "deepseek41"
+      ]
+    },
+    {
       "id": "private-inkling2",
       "priority": 20,
       "paths": [
@@ -842,6 +1222,26 @@
       ],
       "owners": [
         "inkling-2-mini"
+      ]
+    },
+    {
+      "id": "private-nemochonk-nano",
+      "priority": 20,
+      "paths": [
+        "src/models/nemochonk_nano/**"
+      ],
+      "owners": [
+        "nemochonk-nano"
+      ]
+    },
+    {
+      "id": "private-qwen4-35b-a3b",
+      "priority": 20,
+      "paths": [
+        "src/models/qwen4_35b_a3b/**"
+      ],
+      "owners": [
+        "qwen4-35b-a3b-q4"
       ]
     },
     {
@@ -867,6 +1267,31 @@
       ],
       "owners": [
         "qwen3-reranker-0.6b"
+      ]
+    },
+    {
+      "id": "shared-qwen-kernels",
+      "priority": 30,
+      "paths": [
+        "src/families/qwen/kernels/**",
+        "src/families/qwen/hip_common/**"
+      ],
+      "owners": [
+        "qwen27-q4"
+      ]
+    },
+    {
+      "id": "shared-qwen4exp",
+      "priority": 30,
+      "paths": [
+        "src/families/qwen/qwen4exp_*/**",
+        "tests/families/qwen/qwen4exp/**",
+        "include/gufo/ext/families/qwen/qwen4exp_*/**",
+        "include/gufo/ext/families/qwen/models/flash_next/**"
+      ],
+      "owners": [
+        "flash-next-q4",
+        "qwen4-35b-a3b-q4"
       ]
     }
   ]

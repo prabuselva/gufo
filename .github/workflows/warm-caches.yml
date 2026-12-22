@@ -91,7 +91,7 @@ jobs:
 
       # Dependencies come from Cachix, pull-only; the check variants build.
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           determinate: false
           extra-conf: |
@@ -113,8 +113,8 @@ jobs:
         id: growth
         if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.compile.outcome)
         run: |
-          echo "ccache-$(python3 tools/ci/cache_growth.py check /tmp/gufo-ccache "$RUNNER_TEMP/cache-growth/ccache.json")" >> "$GITHUB_OUTPUT"
-          echo "rust-$(python3 tools/ci/cache_growth.py check /tmp/gufo-rust-cache "$RUNNER_TEMP/cache-growth/rust.json")" >> "$GITHUB_OUTPUT"
+          echo "ccache-$(python3 tools/ci/cache_growth.py check /tmp/gufo-ccache "$RUNNER_TEMP/cache-growth/ccache.json" --min-fraction 0)" >> "$GITHUB_OUTPUT"
+          echo "rust-$(python3 tools/ci/cache_growth.py check /tmp/gufo-rust-cache "$RUNNER_TEMP/cache-growth/rust.json" --min-fraction 0)" >> "$GITHUB_OUTPUT"
 
       - name: Save compiler cache
         if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.compile.outcome) && steps.growth.outputs.ccache-save != 'false'

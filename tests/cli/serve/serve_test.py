@@ -34,29 +34,40 @@ def main():
             help_text = check(["serve", modality, "--help"], 0,
                               "--model")
             assert "--sessions" not in help_text
-            check(["serve", modality, "--sessions", "2"], 2, "Unknown option")
-            check(["serve", "--sessions", "2", modality], 2, "Unknown option")
+            check(["serve", modality, "--sessions", "2"], 2, "unexpected argument")
+            check(["serve", "--sessions", "2", modality], 2, "unexpected argument")
         else:
             check(["serve", modality, "--sessions", "0"], 2,
                   "server limits must be positive")
-        check(["serve", modality, "unexpected"], 2, "Unexpected argument")
+        check(["serve", modality, "unexpected"], 2, "unexpected argument")
         check(["serve", modality, "--port", "65536"], 2, "--port must")
         check(["serve", modality, "--host", "bad.address"], 2, "--host must")
     # Repeated --served-model-name is accepted by every naming modality, with
     # duplicates refused at parse time (#957).
     for modality in ("llm", "tts", "asr", "image", "embedding", "decision",
-                     "rerank", "video"):
+                     "rerank", "audio-generation", "frame-postprocess",
+                     "object-generation", "video"):
         check(["serve", modality, "--help"], 0, "repeatable")
         check(["serve", modality, "--served-model-name", "dup",
                "--served-model-name", "dup", "--model", "missing.gguf"], 2,
               "duplicate --served-model-name")
     check(["serve", "image"], 2, "--model <DIR> is required")
+    # The experimental media modalities select a provider by probing; with no
+    # provider claiming the directory the launch is a usage error (#1066).
+    check(["serve", "frame-postprocess"], 2, "--model <DIR> is required")
+    check(["serve", "frame-postprocess", "--model", "/missing", "--ttl", "0"],
+          2, "--ttl must be between 1 and")
+    for modality, capability in (("audio-generation", "audio_generation"),
+                                 ("frame-postprocess", "frame_postprocess"),
+                                 ("object-generation", "object_generation")):
+        check(["serve", modality, "--model", "/missing"], 2,
+              f"no {capability} provider claims /missing")
     # Image provider options come from manifests of built, available providers
     # (#974). Undeclared spellings stay usage errors before any model loads,
     # and a host option keeps a value that looks like a provider option.
     check(["serve", "image", "--help"], 0, "Image model directory")
     check(["serve", "image", "--model", "/missing", "--not-declared", "x"], 2,
-          "Unknown option: --not-declared")
+          "unexpected argument '--not-declared' found")
     check(["serve", "image", "--served-model-name", "--not-declared"], 2,
           "--model <DIR> is required")
     check(["serve", "embedding"], 2, "--model <DIR> is required")
@@ -67,17 +78,21 @@ def main():
     for spec in ("x", "x:", ":1", "x:1y"):
         check(["serve", "image", "--model", "x", "--lora-default", spec], 2,
               "--lora-default expects NAME:SCALE")
+    assert "--steps-default <N>" in text
+    for steps in ("1", "101", "x"):
+        check(["serve", "image", "--model", "x", "--steps-default", steps], 2,
+              "--steps-default must be an integer from 2 to 100")
     # Adapter names and defaults are usage errors, checked before any file
     # is opened.
     check(["serve", "image", "--model", "/missing", "--lora", "a b=/x"], 2,
           "must be 1-64 of [A-Za-z0-9._-]")
     check(["serve", "image", "--model", "/missing", "--lora", "a=/x",
            "--lora-default", "b:1"], 2, "--lora-default names unknown adapter")
-    check(["serve", "tts", "--lora", "a=b"], 2, "Unknown option")
+    check(["serve", "tts", "--lora", "a=b"], 2, "unexpected argument")
     text = check(["serve", "embedding", "--help"], 0, "--served-model-name")
     assert "--context" not in text and "--sessions" not in text
     assert "--default-prompt-name" in text
-    check(["serve", "embedding", "--context", "8"], 2, "Unknown option")
+    check(["serve", "embedding", "--context", "8"], 2, "unexpected argument")
     check(["serve", "help", "embedding"], 0, "EmbeddingGemma 2")
     check(["serve", "embedding", "--model", "/missing"], 1,
           "Error enabling EmbeddingGemma 2 service")
@@ -89,7 +104,7 @@ def main():
         text = check(["serve", modality, "--help"], 0, "--context")
         assert ("--voice " in text) == (modality == "tts")
         assert "--served-model-name" in text
-    check(["serve", "asr", "--voice", "x=y"], 2, "Unknown option")
+    check(["serve", "asr", "--voice", "x=y"], 2, "unexpected argument")
     text = check(["transcribe", "--help"], 0, "--prompt")
     assert "--context" in text
 
@@ -112,6 +127,7 @@ def main():
     assert "8589934592" in help_text
     assert "0 = auto, at most the disk budget and 1/8 available RAM" in help_text
     assert "--log-progress" in help_text
+    assert "--cache-events" in help_text
     assert "--enable-yarn" in help_text
     assert "--cache-ram-bytes <N|off>" in help_text
     for value in ("off", "0", "536870912"):
@@ -169,11 +185,11 @@ def main():
         check(load + both, 2, "cannot combine with --log-level")
     # The removed --api-key option no longer parses (#957).
     check(["serve", "--api-key", "k", "llm", "--model", "audio"], 2,
-          "Unknown option")
+          "unexpected argument")
     # Structured output is prepared automatically, without a separate option.
     assert "--prepare-structured-output" not in help_text
     check(["serve", "llm", "--model", "missing.gguf",
-           "--prepare-structured-output"], 2, "Unknown option")
+           "--prepare-structured-output"], 2, "unexpected argument")
     for bad in ("trace", "Debug", "", "info,debug"):
         check(["serve", "llm", "--log-level", bad, "--model", "missing.gguf"],
               2, "--log-level must be error, warn, info or debug")
@@ -195,7 +211,7 @@ def main():
     # fails before the model opens when the file cannot be written, and the
     # startup log says the file is armed.
     assert "--trace" in help_text
-    check(["serve", "tts", "--trace", "trace.jsonl"], 2, "Unknown option")
+    check(["serve", "tts", "--trace", "trace.jsonl"], 2, "unexpected argument")
     check(load + ["--trace", "/nonexistent-gufo-dir/trace.jsonl"], 2,
           "cannot open --trace file")
     with tempfile.TemporaryDirectory() as directory:
@@ -268,8 +284,8 @@ def main():
         check([command, "--help"], 0, "--draft-policy")
         check([command, "--draft-tokens", "0"], 2 if command == "bench" else 0,
               "--draft-tokens is deprecated")
-    check(["chat", "unexpected"], 2, "Unexpected argument")
-    check(["chat", "--prompt", "unused"], 2, "Unknown option")
+    check(["chat", "unexpected"], 2, "unexpected argument")
+    check(["chat", "--prompt", "unused"], 2, "unexpected argument")
     print("Serving and text CLI checks passed.")
 
 

@@ -64,6 +64,17 @@ turn still reuses everything up to it.
 
 ## RAM
 
+A conversation's state lives in up to three places. The session that answered
+the last turn holds it in GPU memory, and the next turn continues there
+without restoring anything. Checkpoints are captured into host RAM, which a
+restart clears, and with `--cache-disk` they're also written to disk while the
+server is idle. A request that doesn't continue a session restores the longest
+matching checkpoint from RAM or disk into a free session.
+
+![A conversation's state lives in a GPU session, is captured into RAM checkpoints and written to disk when idle, and is restored from either tier into a session.](figures/cache-tiers.svg)
+
+*Figure 2. State moves down from the GPU to RAM and disk, and is restored from whichever tier holds it.*
+
 The cache lives in host RAM. By default it takes half of the RAM available
 when the model loads, up to 32 GiB, and always leaves 4 GiB for the system.
 
@@ -73,9 +84,23 @@ gufo serve llm --model "$MODEL" --cache-ram-bytes 17179869184   # 16 GiB
 
 `--cache-ram-bytes` takes a byte count; `0` means automatic and `off` turns the
 RAM cache off. When the cache is full, Gufo drops the checkpoints it ranks as
-least useful; the [cache reference](internal/cache.md#what-gets-retained)
-describes the order. More RAM keeps more conversations warm; the startup log
+least useful first. More RAM keeps more conversations warm; the startup log
 reports the budget it settled on.
+
+To let the cache use all free RAM except what you keep for the system, set
+`--cache-ram-reserve-bytes`:
+
+```sh
+gufo serve llm --model "$MODEL" --cache-ram-reserve-bytes 8589934592   # leave 8 GiB
+```
+
+With a reserve set, the automatic budget is the RAM available at load minus
+the reserve, without the 32 GiB cap. When other processes later push available
+RAM below the reserve, the cache gives memory back until it recovers.
+
+In a container with a memory limit, the cache is budgeted against the room
+under the limit, and session state against the GPU memory it uses, unless
+the kernel charges GPU memory to the container.
 
 A checkpoint that can't fit in the RAM budget is kept on disk only, or not at
 all without `--cache-disk`. Size an explicit `--cache-ram-bytes` to at least
@@ -99,6 +124,10 @@ gufo serve llm --model "$MODEL" \
 - `--cache-disk-bytes` caps the directory, 8 GiB by default. Under pressure,
   superseded history leaves before conversation frontiers; access recency
   includes each checkpoint's descendants.
+- `--cache-disk-max-age` removes checkpoints that haven't been stored or
+  restored for that long, at startup and while the server is idle. It takes a
+  whole number followed by `s`, `m`, `h` or `d`, such as `24h`; by default
+  checkpoints stay until the space is needed. Checkpoints in RAM don't expire.
 - One server owns a directory; a second server pointed at it fails at startup.
   Give each server its own.
 - Finished requests retain their exact executed frontier when the budgets
@@ -116,8 +145,9 @@ took 1.8 s, against about 50 s from scratch.
 | --- | --- |
 | `cache_prompt: false` | Don't reuse a checkpoint for this request. Its result can still be kept. |
 | `cache_persist: false` | Keep this request's checkpoints in RAM only, never on disk. |
+| `cache_capture: false` | Reuse matching checkpoints, but keep nothing new from this request in RAM or on disk. When memory is short, it can use up another conversation's in-memory state. |
 
-Both work on `/v1/chat/completions`, `/v1/responses`, `/v1/completions` and
+All three work on `/v1/chat/completions`, `/v1/responses`, `/v1/completions` and
 `/completion`.
 
 ## Checking reuse
@@ -126,7 +156,68 @@ Each response reports how much was reused: `timings.cache_n` tokens came from
 the cache and `timings.prompt_n` were processed. In Prometheus,
 `llamacpp:prompt_tokens_cached_total` adds them up.
 
-When `cache_n` is lower than you expect, start the server with
-`--log-level debug`: each skipped checkpoint is logged with the reason it
-didn't match. The [cache reference](internal/cache.md) explains every log line
-and the design behind the cache.
+Chat Completions responses also carry `usage.gufo`, and the request log the
+same fields:
+
+- `cache_hit`, and on a miss `cache_miss_reason`: `no_checkpoint`,
+  `prefix_changed`, `input_changed`, `no_compatible_boundary` or `disabled`;
+- `cache_common_prefix_tokens`, the longest prefix any stored prompt shares,
+  and `cache_checkpoint_tokens`, the deepest checkpoint that could be restored;
+- `cache_disk_hit` when the prefix came from disk, with `cache_restore_bytes`
+  and `cache_restore_ms`;
+- `shared_prefix_wait_ms`, the time spent waiting for a concurrent request
+  that was prefilling the same prefix.
+
+Read them across turns:
+
+- `cache_n` grows each turn while `prompt_n` stays small: healthy reuse.
+- `cache_n` stays at the same value while `prompt_n` grows: the checkpoint
+  stopped advancing, often because the client rewrites earlier messages.
+- A large `cache_common_prefix_tokens` on a miss: a long prefix matched but
+  couldn't be resumed, after an edit in the middle of the history or an
+  evicted checkpoint.
+
+With `--log-level debug`, each skipped checkpoint is logged with the reason it
+didn't match.
+
+## Watching the cache
+
+**Experimental:** these routes, their fields and their events may change
+between releases.
+
+Start the server with `--cache-events` to let a tool outside Gufo, such as a
+router or a heat map, follow what the cache holds. Two routes appear:
+
+- `GET /cache` lists every retained checkpoint, one entry per tier: `id`,
+  `parent_id` (the deepest retained checkpoint it extends, or `null`),
+  `depth_tokens`, `tier` (`ram` or `disk`), `bytes`, `purpose`, `partition`
+  (the model and adapter selection) and `last_used_at` (Unix seconds). Its
+  `sequence` is the last event the listing includes.
+- `GET /cache/events` streams server-sent events after a sequence, given as
+  `Last-Event-ID` or `?after=`: `CheckpointStored`, `CheckpointRemoved` (with
+  a `reason`) and `CacheCleared`. Each event's `id` is its sequence.
+
+```sh
+curl -s localhost:8080/cache | jq '.sequence, .entries[0]'
+curl -N "localhost:8080/cache/events?after=$(curl -s localhost:8080/cache | jq .sequence)"
+```
+
+Keep a copy of the listing and apply each event to it. An `id` names the
+checkpoint's content, so the same checkpoint has the same `id` in RAM and on
+disk and, while the disk directory keeps its `cache-events.key`, across
+restarts. When a checkpoint leaves every tier, its children's parent becomes
+its own parent. On `lagged` (the server no longer holds the events you
+missed) or `CacheCleared`, drop your copy and list again; the stream goes on,
+so skip its events whose `id` is at or below the new listing's `sequence`.
+The stream starts with a `hello` event; a different `instance` there means
+the server restarted.
+
+Neither route shows tokens or prompt text, and ids are keyed hashes, so a
+client that only reads these routes can't tell whether a prompt it guesses
+is cached. A client that can also send requests can still learn that, as it
+can from the usage counts and timing of its own requests. Up to four streams
+run at once; another gets 503 `cache_events_busy`.
+
+> **Warning:** Gufo has no authentication. The listing still shows how many
+> conversations the server keeps and how long they are, so don't expose it
+> beyond the clients you trust.

@@ -180,8 +180,8 @@ struct DiskStartupStats {
   std::uint64_t dependency_stats{}, rejected_manifests{};
   std::uint64_t managed_bytes{};
   // Decoded references versus unique (namespace, file ID) observations during
-  // cold recovery. dependency_stats counts actual dependency StatAt calls;
-  // the initial directory enumeration also stats files independently.
+  // cold recovery. dependency_stats counts the observations taken, one per
+  // distinct file, all read from the one directory enumeration at open.
   std::uint64_t dependency_references{}, distinct_dependency_files{};
 };
 // Host-buffer publication only; caller retains and admits immutable buffers
@@ -230,6 +230,7 @@ private:
   std::uint64_t epoch_{};
 };
 class DiskStore;
+struct DiskUseHistory;
 // Admitted immutable metadata without a dependency pin or any RAM payload.
 // Store and ledger outlive descriptions and candidates. Epochs prevent an old
 // description from acquiring a replacement publication with the same ID.
@@ -246,6 +247,8 @@ public:
   // Quarantine survives physical retirement; ordinary eviction does not poison
   // a coherent RAM copy bound to this publication. Safe on worker threads.
   [[nodiscard]] bool Quarantined() const;
+  // Records use only while this publication remains available.
+  [[nodiscard]] bool TryRecordUse(const DiskUseHistory&) const;
 
 private:
   friend class DiskStore;
@@ -255,6 +258,7 @@ private:
   std::shared_ptr<const DiskManifest> manifest_;
   std::shared_ptr<detail::DiskAvailability> availability_;
   DiskStore* store_{};
+  std::size_t entry_index_{};
   std::uint64_t epoch_{};
   std::uint64_t token_count_{};
 };
@@ -319,6 +323,9 @@ enum class DiskPublicationStep {
 struct DiskUseHistory {
   std::uint64_t last_used{}, admitted_bytes{};
   std::optional<std::uint64_t> reused_at;
+  // Wall-clock time of the last store or restore, in seconds since the Unix
+  // epoch; 0 when unknown.
+  std::int64_t used_at_seconds{};
 };
 // Under kSeparate, a span from Tokens or DiskDescription::Tokens is valid
 // until ReleaseTokens for that checkpoint, its retirement or the store's
@@ -402,8 +409,10 @@ public:
       DiskReadStats* observation = nullptr);
   [[nodiscard]] DiskReadPin Pin(CheckpointId, std::uint64_t epoch = 0) const;
   // Advisory use history, independently checksummed and budgeted. Invalid or
-  // absent history returns zero. Writing never waits for a busy store; failure
-  // leaves the checkpoint and its immutable dependencies unchanged.
+  // absent history returns zero, except used_at_seconds: a record without it
+  // gives the manifest's modification time, the publication's. Writing never
+  // waits for a busy store; failure leaves the checkpoint and its immutable
+  // dependencies unchanged.
   [[nodiscard]] DiskUseHistory UseHistory(CheckpointId) const;
   [[nodiscard]] std::uint64_t LastUse(CheckpointId) const;
   [[nodiscard]] bool TryRecordUse(CheckpointId, std::uint64_t);
@@ -417,7 +426,10 @@ public:
   // manifest before releasing any dependency; shared chunks remain referenced.
   bool Retire(CheckpointId);
   [[nodiscard]] DiskRetireResult TryRetire(CheckpointId, std::uint64_t epoch);
-  // Explicitly schedule a worker after complete startup discovery. A run's
+  // Explicitly schedule a worker after complete startup discovery. The first
+  // run after opening removes the orphans the constructor's listing found,
+  // unless a publication or retirement ran first; other runs list every
+  // managed directory. A run's
   // failure is reported by every WaitForReclamation() until the next
   // ReclaimOrphans(), which clears it and schedules a new run; if no wait has
   // reported it, that call reports it instead of scheduling. Destruction
@@ -425,14 +437,24 @@ public:
   // running worker.
   void ReclaimOrphans();
   void WaitForReclamation();
+  // Optional. Runs after each chunk or private file is unlinked, by any path
+  // (retirement, reclamation), under the store's locks: it must be quick and
+  // must not call back into the store. Set before ReclaimOrphans.
+  void SetRemovalObserver(
+      std::function<void(bool private_file, DiskFileId)> observer);
 #ifdef GUFO_CACHE_TESTING
   void SetCrashHook(std::function<void(DiskPublicationStep)>);
+  // Throws if the claim index drifted from a full walk of the tier.
+  void CheckClaimsForTesting() const;
   // Current-thread scope around reference validation, after filesystem
   // discovery. Both notifications are nonthrowing, including during unwind.
   static void SetReferenceValidationHook(void (*)(bool entering) noexcept);
 #endif
 
 private:
+  friend class DiskDescription;
+  bool TryRecordUseAt(CheckpointId, const DiskUseHistory&,
+                      const DiskDescription*);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -1,0 +1,282 @@
+# DeepSeek V4.1 Flash on ROCm
+
+How the `gfx1151` engine runs the streamed `UD-IQ2_XXS` build: what stays
+resident, how routed experts reach the kernels, and how decode, DSpark and
+prefill are organized. The expert cache, reads and prefetch are Gufo's
+expert store ([RFC](../../design/expert-stream/RFC.md)); this page covers the
+DeepSeek side. The measured history behind each choice is in
+[EXPERIMENTS.md](EXPERIMENTS.md).
+
+## Model and memory
+
+The model has 40 layers, each with 384 routed experts (top 6 plus one shared
+expert); layers 0-19 are the encoder and 20-39 the decoder, and layers 1 and 14
+read the Engram table. Unsloth's `UD-IQ2_XXS` quantizes routed
+gate/up to IQ1_S (layers 0-9), IQ2_XXS (10-24) and IQ2_S (25-39), and routed
+down to Q2_K, IQ2_XS, IQ2_XXS, IQ2_S and IQ3_XXS. `UD-Q2_K_XL` quantizes routed
+gate/up to IQ2_XS (0-1), IQ2_XXS (2-14), IQ2_S (15-24) and IQ3_XXS (25-39), and
+routed down to MXFP4 (0-1, 15-19), IQ2_XXS (2-4), IQ3_XXS (5-14, 30-39) and
+IQ3_S (20-29). Its experts take 178.0 GiB, against 146.1 GiB, in seven slot
+size classes each, so a given expert cache holds a smaller share of them.
+
+`gufo model install deepseek41-q2` fetches the 1214 `UD-Q2_K_XL`, and
+`deepseek41` the 1214 `UD-IQ2_XXS`. The shards `-0000{1..6}-of-00007.gguf`
+hold 185.8 GiB, and the last is the same 125.9 GiB `Q5_K` Engram table.
+
+`UD-Q4_K_XL` (`gufo model install deepseek41-q4`) quantizes every routed
+projection to MXFP4: 268.9 GiB of experts, 17.9 MiB each, in one slot size
+class. Its indexer projections are `Q8_0`, and its Engram table is a 194.6 GiB
+`Q8_0` one in shard 8 of 9, before a last shard of dense tensors. The loader
+finds the Engram shard as the one holding a single tensor.
+
+| Part | Size | Where |
+| --- | ---: | --- |
+| Dense weights (attention, shared experts, head, router, mix) | 7.0 GiB | Device heap |
+| Routed experts, 15,360 of 7.3-11.5 MiB | 146.1 GiB | SSD, cached in free memory |
+| Engram table (`Q5_K` 126 GiB, `MXFP8` 189 GiB) | | SSD, rows read per token |
+
+A decode token reads six experts in each of 40 layers, so streamed decode
+depends on the route-hit rate: about 90% of resident speed needs about 99% of
+routes to hit. The cache fills the memory the sessions and the prompt cache
+leave, about 95-100 GiB on a 128 GiB system.
+
+## Expert store policy
+
+`runtime/expert_store.{h,cpp}` describes the expert tensors to Gufo's store and
+sets its policy:
+
+- **Slots by size class.** Each distinct per-layer expert size is a class; an
+  expert takes a slot of its class, or the smallest larger free slot once its
+  class can no longer grow.
+- **Admission and eviction.** Uses decay with a half-life of 2,048 tokens of
+  the layer's clock. Once the cache is full, a large prefill admits only its
+  final 16 rows and its unusually frequent experts, so a scan doesn't displace
+  the decode working set. The victim has the largest age / 2^class.
+- **Ranking.** The cache starts filled from the built-in ranking of all
+  15,360 experts (`runtime/expert_rank.inc`), or from
+  `MODEL.gguf.expert-histogram` when it exists
+  (`tools/models/deepseek41flash/expert_histogram.py` builds one from oracle
+  routes).
+- **Fit after the sessions.** The runner claims the store's memory after
+  `gufo serve` has created its sessions and committed the prompt cache's
+  backing, keeping 2 GiB of headroom. Below a 1 GiB host floor the idle server
+  frees the cache's newest chunks first.
+- **Split launches.** Batches up to 16 tokens that both hit and miss launch
+  the resident experts while the misses read, then the read rows; every row
+  keeps its single-launch arithmetic, so outputs are bit-identical.
+- **Prefetch.** During a layer's reads the decoder runs the next layer's router
+  on this layer's FFN input and reads its predicted misses in the background.
+  Single tokens and verification batches predict only after a read stall;
+  prefill batches of 1,024 tokens or more predict every layer.
+
+`MODEL.gguf.expert-tails`, written by
+`tools/models/deepseek41flash/pack_expert_tails.py` on a second NVMe, splits
+every expert read across both drives (a cold miss takes 0.87 ms instead of
+1.3-1.5 ms). Results don't change; the engine falls back to the GGUF when the
+file doesn't match.
+
+`DS41_EXPERT_TRACE=PATH` writes a routing trace for Gufo's
+`tools/expert_stream/` simulators.
+
+## Engram
+
+The Engram layers read 24 rows per token from the table at hashed n-gram
+offsets, with positional reads on up to 32 threads that start with the
+evaluation and overlap the layers before them. A 2,048-token batch issues
+about 98,000 reads: under 10% of its bytes but nearly all of its read
+operations. The wait stays around 0.1 ms per batch when warm. On Linux the
+table is opened with `POSIX_FADV_RANDOM`.
+
+Unsloth's `engram/` folder also has the checkpoint's `MXFP8` table (189 GiB).
+To use it with `UD-IQ2_XXS`, link it in place of the last shard:
+
+```sh
+ln -sf ../engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file \
+  UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf
+```
+
+A table records its shard position, which must match the build's: Gufo
+refuses a split model whose shards disagree. Copy the table and run
+`tools/models/deepseek41flash/engram_split.py` to rewrite the position.
+
+## Decode
+
+Every decode goes through the speculative step (`runtime/v41_session.cpp`),
+with or without a drafter:
+
+1. **Prepare.** Look for a prompt-lookup copy (up to 15 tokens of the
+   context), otherwise choose the draft width. Greedy with DSpark drafts at
+   full width while the learned saving of a draft exceeds the drafter pass;
+   sampled requests draft at full width.
+2. **Draft** (`runtime/v41_dspark.cpp`). Three drafter stages, a draft-only
+   `Q2_S64` LM head, five sequential `Q4_M256` Markov selections reranked
+   against the target head's top 128, and a confidence head. The tokens are
+   its only host round trip.
+3. **Evaluate** (`runtime/v41_decode.cpp`). One row, several speculative rows
+   with single-token arithmetic per row, or several sessions jointly. Per
+   layer: HC mix and collapse, attention (split into 10 partials and
+   combined), compressor and indexer, BF16 router, shared
+   expert, then the expert store's prepare and the routed projections.
+4. **Finish.** Verify each row (device argmax when greedy, the request's
+   sampler otherwise) and commit the accepted prefix on the device.
+
+Drafts never change the output: the target draws every row with the
+request's sampler, and the first rejected draw becomes the next token.
+
+A decoded token reads about 10 GB (6.3 GB dense projections, 2.5 GB routed
+experts, 1.2 GB head and the rest), about 42 ms at the 240 GB/s read ceiling.
+Steady AR runs 53-58 ms per token; expert read stalls, kernel bandwidth and
+launch gaps make up the difference, in that order.
+
+## Prefill
+
+Prompts run the encoder layers (0-19) over every token in 2,048-token batches
+and the decoder layers (20-39) only over the last 140 positions, as DeepInfer
+does with its V4.1 defaults (the 128-row window plus 12 rows of backtracking).
+Layer 20 still compresses every position, so the global KV and index keys are
+complete. In `gufo serve` each segment between cache stops is one such prompt,
+so a checkpoint is only taken where its windows are complete, and a restored
+prefix continues exactly as the cold request did.
+[QUALITY.md](QUALITY.md#bounded-replay) measures the replay against the full
+evaluation.
+
+A prompt with at least 8,192 uncached tokens runs in 4,096-token batches: the
+server releases the expert cache memory the wider rows need and restores it
+when the prompt ends. One prompt at a time holds the wide rows.
+
+On a fresh 20K-token document, routed FP16 kernels take about half of the
+time, dense FP16 projections a fifth, and expert read stalls, attention and
+the HC state passes the rest. The FP16 kernels sum in weight-row order, so
+batched logits don't depend on the batch size.
+
+## TP2 pair
+
+Two hosts can hold `UD-Q2_K_XL` whole: each rank keeps its rows of every
+split tensor, routed experts included, resident. The serving options and the
+pair's lifecycle are in the [server reference](../../server.md#tp2-across-two-hosts);
+this section covers the DeepSeek side and the link it was measured on.
+
+**Link.** Two USB4 cables join the hosts; the USB4 RDMA driver
+([gufo-org/donnerkeule](https://github.com/gufo-org/donnerkeule)) exposes them as
+RoCE v2 devices (`gufo diagnose --section rdma` lists them), and the pair uses
+one device with GID index 1. The driver stripes its rails over both cables, so
+a second device adds no bandwidth ([EXPERIMENTS.md](EXPERIMENTS.md#tp2-pair)).
+The driver keeps a queue pair's receive credit only while its sends keep one
+length, so every message up to 32 KiB is sent at 32 KiB, and within one model
+call every message up to 1 MiB at the longest such length the call has sent
+(`ScopeLengths` in `src/runtime/distributed/tp_exchange_protocol.hpp`).
+The ranks pair over TCP on another network, then send their control and
+cache-notice frames over an RDMA queue pair on the same device
+(`--tp-transport rdma`, the default when the ranks find an RDMA device pair
+while they pair). Measured
+with `distributed_tp_exchange_bench`: a 10 KiB exchange takes 21 µs at p50,
+and bulk copies reach 6.8-8.0 GB/s per direction device to device. The
+driver's tuning parameters stay at their defaults (`dmabuf_poll_us` 0,
+`dmabuf_status_retry_us` 100, `dmabuf_busy_retry_us` 1000); no other value
+changed decode by more than 1%. When the communicator opens its device it
+moves the rank's process off the CPUs that take the verbs devices'
+interrupts and their SMT siblings (`platform::rdma::InterruptCpus`), so no
+Gufo thread delays the driver's completion work.
+
+**Rank roles.** Rank 0 serves HTTP, runs the scheduler and the prompt cache,
+and sends each model call to rank 1, which runs it on its own rows. Both ranks
+take every token in every call, so their exchanges pair one for one.
+
+**Split.** Each rank computes 32 of the 64 query heads; half of `o_a`'s rows
+(4,096); `o_b`, the shared and routed down projections 2,560 of 5,120; routed
+gate and up 1,152 of 2,304 per expert; shared gate and up 1,280 and 1,024; the
+head 64,768 and 64,512 of the vocabulary. The rest (embeddings, `q_a`, KV,
+router, HC mix, Engram) is replicated. After each split product the ranks
+exchange their column blocks (`GatherColumns`), so both hold the full result
+with the same arithmetic as one host. A decode layer has four exchanges (oa,
+attention output, shared and routed mid in one region, sd): 161 per token, about
+5 ms of a 38 ms token (an exchange-free build decodes 30-31 tok/s). Prefill runs 8,192-row passes (the RAM cache's grid
+checkpoints keep to their ends and halves) and overlaps each gather with the
+other half of its rows; the routed mid gather goes in parts of the
+expert-sorted rows, each part's gate/up and down running beside the other
+parts' transfers.
+
+**Memory per rank.** Each rank uploads about 93 GiB at load (43 s from a warm
+page cache) and has about 106-108 GiB of device memory in use after loading.
+With the 8,192-row passes, rank 1 keeps about 10 GiB of host memory free and
+rank 0 about 19 GiB; the Engram table stays on disk on both. Rank 1 holds
+half of each of rank 0's checkpoints, so it sends rank 0 its cache ceiling
+once its sessions exist, and rank 0's automatic prompt cache stays within it:
+on December 19, 2026 rank 0's own automatic size of 10.85 GB became rank 1's
+4.98 GB.
+
+**Drafter.** With `--speculative dspark` the ranks exchange their free memory
+at load, and the drafter (4.72 GiB resident, plus a copy of the full head for
+its rerank) loads on the rank with more, logging `tp_drafter_placement`. That
+rank drafts each block and sends it over the link; both verify the same rows.
+A sampled block is accepted on the drafting rank alone, which sends the other
+rank the outcome (32 bytes, one more transfer per sampled cycle that drafts),
+so the pair gives one host's tokens ([exactness](QUALITY.md#tp2-exactness)).
+The drafter pass, 4.9-5.8 ms per cycle, is the only work the other rank waits
+for. Verification takes the rest: 51.9 ms with one draft and 79.2 ms with
+five, against 39.5 ms for a plain step. With the drafter on rank 0 (the
+rank with more free memory on this pair), rank 0's automatic 8.05 GB became
+rank 1's 5.46-5.71 GB. When rank 1 holds the drafter it keeps about 4 GiB of
+host memory free and backs at most 3 GB of prompt cache, which rank 0 then
+takes as its limit.
+
+**Sampled DSpark speed.** December 16, 2026, drafter on rank 0, the request
+set of the [exactness](QUALITY.md#tp2-exactness) runs, tokens over decode
+time per group. "Greedy blocks" is `main` with the runner's position fix only
+(unfixed `main` fails every sampled DSpark request); exact is this branch.
+
+| Group | Greedy blocks | Exact | Accepted drafts per round |
+| --- | ---: | ---: | --- |
+| 9 sampled, 300 tokens | 39.17 / 35.58 tok/s | 39.83 / 39.11 / 40.11 tok/s | 1.76-1.86 → 2.14 |
+| 2 long sampled, 200 tokens | 30.34 / 30.87 tok/s | 30.19 / 30.00 / 30.55 tok/s | 1.11 → 1.44 |
+| 4 greedy, 300 tokens | 39.64 / 39.76 tok/s | 39.62 / 40.17 / 40.12 tok/s | 1.78-1.79 → 1.80-1.83 |
+
+Exact sampled blocks are wider (3.47 drafts per round against 2.53-2.69),
+since sampled cycles keep one host's confidence cut instead of the learned
+width policy, so more accepted drafts buy 1.7-12.7% in tok/s. One more
+greedy-blocks run was dropped: after a transient slowdown in its second
+request (12.6 tok/s), the learned policy stopped drafting for the rest of the
+run, a separate issue of that policy.
+
+**Known failure.** On December 16, 2026 the link failed mid-prefill with
+`Work Request Flushed Error (status 5)`; both ranks exited. Afterwards every
+queue pair failed with `Transport endpoint is not connected` while the ports
+still reported `ACTIVE`. Reloading the driver left the data path dead (retry
+counter exceeded); rebooting both hosts restored it. After a driver reload the
+same cable can appear under different device names on the two hosts (match
+them by node GUID), so check the pair with `distributed_tp_exchange_bench`
+before serving.
+
+## Kernels
+
+`kernels/rocm/ds41_v41.h` lists every kernel. Batches run on the model's FP16
+matrix-core kernels; the quantized matrix-vector kernels in `kernels/rocm/mmq/`,
+used for single tokens and small batches, are vendored from llama.cpp
+([VENDOR.md](../../../../src/models/deepseek41flash/kernels/rocm/mmq/VENDOR.md)).
+Kernel changes that keep their arithmetic are checked bit for bit by
+`deepseek41flash.hc_state_pass`, `deepseek41flash.mmq_typed` and
+`deepseek41flash.attention`; changes that move outputs are scored against the
+oracle ([QUALITY.md](QUALITY.md)).
+
+## Tools
+
+| Tool | Use |
+| --- | --- |
+| `tools/models/deepseek41flash/reference.py` | Oracle: the official `model.py` and `engram.py` over the GGUF weights |
+| `compare_logits.py` | Perplexity, NLL, KL and argmax agreement between logits dumps |
+| `dspark_reference.py`, `vision_reference.py` | Oracles for one DSpark draft and the vision encoder |
+| `engram_split.py` | Sets the shard position an Engram table records |
+| `pack_expert_tails.py`, `expert_histogram.py` | The two expert-store sidecars above |
+| `ds41_load_probe` | Memory plan; teacher-forced logits (`--decode IDS [--batch] --out DIR`); `--spec-check`, `--joint-check`, `--replay-check`, `--dspark-dump` |
+| `ds41_f16_bench`, `ds41_gemv_bench`, `ds41_vision_probe` | Batched (FP16) and single-token kernel benchmarks; vision encoder dumps |
+
+The oracle needs PyTorch; Gufo's development shell has it, built for an older
+ROCm, so clear the shell's ROCm variables first:
+
+```sh
+nix develop -c bash -c '
+  export LD_LIBRARY_PATH=$(echo "$LD_LIBRARY_PATH" | tr : "\n" | grep -v rocm-runtime | paste -sd:)
+  for v in $(env | grep -o "^\(HIP\|HSA\|ROCM\)[A-Z_]*"); do unset "$v"; done
+  python3 tools/models/deepseek41flash/reference.py run --model SHARD1.gguf \
+    --tokens "$(cat IDS)" --score --output DIR'
+```

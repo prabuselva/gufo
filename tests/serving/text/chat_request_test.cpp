@@ -79,7 +79,6 @@ struct Setting {
   gufo::ReasoningOptions defaults;
   // Provider sampling defaults, one temperature per thinking mode.
   bool provider = false;
-  bool require_model = true;
 };
 
 // One decode's environment and the calls it made.
@@ -227,12 +226,17 @@ std::string Describe(const ChatRequest& chat) {
     out << "  no cache_prompt\n";
   if (!chat.cache_persist)
     out << "  no cache_persist\n";
+  if (!chat.cache_capture)
+    out << "  no cache_capture\n";
   if (chat.return_progress)
     out << "  progress\n";
   for (const auto& stop : chat.stop_sequences)
     out << "  stop " << stop << '\n';
   if (chat.response_format != nullptr)
-    out << "  format " << chat.response_format_description << '\n';
+    out << "  format " << chat.response_format_description << '\n'
+        << "  format json"
+        << (chat.response_format_responses ? " responses " : " ")
+        << chat.response_format_json << '\n';
   return out.str();
 }
 
@@ -286,7 +290,7 @@ std::string Decode(ChatApi api, std::string_view body, const Setting& setting) {
   std::string result;
   try {
     const auto rejection = gufo::server::DecodeChatRequest(
-        api, body, fixture.environment, setting.require_model, &decoded);
+        api, body, fixture.environment, &decoded);
     result = rejection ? Describe(*rejection) : Describe(decoded);
   } catch (const std::exception& exception) {
     result = std::string("threw ") + exception.what();
@@ -316,11 +320,10 @@ Setting ThinkingServer() {
   return setting;
 }
 
-Setting OptionalModelServer() {
+Setting ReasoningOffServer() {
   Setting setting;
   setting.defaults.enabled = false;
   setting.provider = true;
-  setting.require_model = false;
   return setting;
 }
 
@@ -383,13 +386,21 @@ const std::vector<Case>& ChatCases() {
        "  stop a\n"
        "  stop b\n"
        "  format fd\n"
+       "  format json {\"type\":\"json_schema\",\"json_schema\":{\"name\":"
+       "\"n\",\"description\":\"fd\",\"schema\":{\"type\":\"object\"}}}\n"
        "  sampling logprobs=2 t=0.5 k=4 p=0.9 seed=3\n"
        "log: model:alias image:u1 image:u2 "
        "schema:{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\","
        "\"minimum\":1.0}}}"},
-      {"chat: optional model and defaults", ChatApi::kChat,
-       OptionalModelServer(),
+      {"chat: missing model and defaults", ChatApi::kChat, ReasoningOffServer(),
        R"({"messages":[{"role":"user","content":"hi"}]})",
+       "accepted model=m max=-\n"
+       "  user content=hi\n"
+       "  reasoning enabled=0 effort=- preserve=- budget=-\n"
+       "  sampling t=0.75\n"
+       "log: model:m"},
+      {"chat: empty model", ChatApi::kChat, ReasoningOffServer(),
+       R"({"model":"","messages":[{"role":"user","content":"hi"}]})",
        "accepted model=m max=-\n"
        "  user content=hi\n"
        "  reasoning enabled=0 effort=- preserve=- budget=-\n"
@@ -447,14 +458,6 @@ const std::vector<Case>& ChatCases() {
        "process\",\"type\":\"invalid_request_error\",\"code\":\"model_not_"
        "found\"}}\n"
        "log: model:x"},
-      {"chat: model required",
-       ChatApi::kChat,
-       {},
-       R"({"messages":[{"role":"user","content":"hi"}]})",
-       "rejected 400 Bad Request {\"error\":{\"message\":\"'model' is "
-       "required\",\"type\":\"invalid_request_error\",\"code\":\"missing_"
-       "model\"}}\n"
-       "log:"},
       {"chat: no messages",
        ChatApi::kChat,
        {},
@@ -640,6 +643,23 @@ const std::vector<Case>& ChatCases() {
        "json_schema\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "response_format\"}}\n"
        "log: model:m"},
+      {"chat: cache_capture false",
+       ChatApi::kChat,
+       {},
+       User(R"("hi")") + R"(,"cache_capture":false})",
+       "accepted model=m max=-\n"
+       "  user content=hi\n"
+       "  no cache_capture\n"
+       "  sampling\n"
+       "log: model:m"},
+      {"chat: cache_capture invalid",
+       ChatApi::kChat,
+       {},
+       User(R"("hi")") + R"(,"cache_capture":"false"})",
+       "rejected 400 Bad Request {\"error\":{\"message\":\"'cache_capture' "
+       "must be a boolean\",\"type\":\"invalid_request_error\",\"code\":"
+       "\"invalid_cache_capture\"}}\n"
+       "log: model:m"},
       {"chat: stop",
        ChatApi::kChat,
        {},
@@ -725,6 +745,8 @@ const std::vector<Case>& CompatibilityCases() {
        "  constrained\n"
        "  reasoning enabled=1 effort=3 preserve=- budget=-\n"
        "  format d\n"
+       "  format json responses {\"type\":\"json_schema\",\"name\":\"n\","
+       "\"description\":\"d\",\"schema\":{\"type\":\"object\"}}\n"
        "  sampling logprobs=3\n"
        "log: "
        "schema:{\"type\":\"object\",\"properties\":{},\"required\":[],"

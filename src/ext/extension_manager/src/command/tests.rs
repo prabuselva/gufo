@@ -1,7 +1,6 @@
 //! Command flows over the scripted host: messages, call order, cleanup on
 //! failure and the store files.
 
-use super::USAGE;
 use crate::config::Config;
 use crate::digest;
 use crate::error::Error;
@@ -40,8 +39,8 @@ fn fixture(name: &str) -> Fixture {
     std::fs::write(
         sdk.join("sdk.json"),
         format!(
-            r#"{{"build_id":"bid","cmake":"{}","generator":"Unix Makefiles","host_extensions":["base"]}}"#,
-            cmake.display()
+            r#"{{"build_id":"bid","cmake":{},"generator":"Unix Makefiles","host_extensions":["base"]}}"#,
+            quoted(&cmake)
         ),
     )
     .unwrap();
@@ -60,6 +59,7 @@ fn config() -> Config {
         module_suffix: ".so".into(),
         user_data_directory: None,
         builtin_models: Vec::new(),
+        user_cache_directory: None,
     }
 }
 
@@ -93,6 +93,13 @@ fn digest_of(tree: &Path) -> String {
     digest
 }
 
+/// `path` as a quoted JSON string, as installed.json and `list --json` write it:
+/// a Windows path escapes its backslashes.
+fn quoted(path: &Path) -> String {
+    let value = crate::fields::string(path.to_str().unwrap());
+    gufo_json::dump(&value, gufo_json::Numbers::AsParsed).unwrap()
+}
+
 fn text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
@@ -102,26 +109,41 @@ fn usage_and_argument_errors() {
     let _fixture = fixture("usage");
     let mut host = self::host();
     assert_eq!(run(&mut host, &[]), Ok(2));
-    assert_eq!(host.out_text(), USAGE);
+    assert!(host.err_text().starts_with("error: 'gufo extension' requires a subcommand"));
     for help in ["--help", "-h"] {
         let mut host = Script::default();
         assert_eq!(run(&mut host, &[help, "ignored"]), Ok(0));
-        assert_eq!(host.out_text(), USAGE);
+        assert!(host.out_text().contains("Usage: gufo extension <COMMAND>"), "{}", host.out_text());
+        assert!(host.out_text().contains("install"));
     }
     for (args, message) in [
-        (&["install"][..], "install needs a SOURCE"),
-        (&["install", "--yes"], "install needs a SOURCE"),
-        (&["install", "a", "b"], "unexpected argument b"),
-        (&["install", "--force", "a"], "unexpected argument --force"),
-        (&["install", "", "B"], "no such directory, git source or registry name: B"),
-        (&["list", "x"], "usage: gufo extension list [--json]"),
-        (&["list", "--json", "--json"], "usage: gufo extension list [--json]"),
-        (&["remove"], "usage: gufo extension remove <NAME>"),
-        (&["remove", "a", "b"], "usage: gufo extension remove <NAME>"),
-        (&["bogus"], "unknown extension command bogus"),
-        (&["install", "update"], "'update' is a command: did you mean 'gufo extension update'?"),
+        (&["install"][..], "error: the following required arguments were not provided"),
+        (&["install", "--yes"], "error: the following required arguments were not provided"),
+        (&["install", "a", "b"], "error: unexpected argument 'b' found"),
+        (&["install", "--force", "a"], "error: unexpected argument '--force' found"),
+        (&["install", "", "B"], "error: unexpected argument 'B' found"),
+        (&["list", "x"], "error: unexpected argument 'x' found"),
+        (&["remove"], "error: the following required arguments were not provided"),
+        (&["remove", "a", "b"], "error: unexpected argument 'b' found"),
+        (&["bogus"], "error: unrecognized subcommand 'bogus'"),
+    ] {
+        let mut host = self::host();
+        assert_eq!(run(&mut host, args), Ok(2), "{args:?}");
+        assert!(host.err_text().starts_with(message), "{args:?}: {}", host.err_text());
+        assert!(host.out.is_empty());
+    }
+    for (args, message) in [
+        (
+            &["install", "update"][..],
+            "'update' is a command: did you mean 'gufo extension update'?",
+        ),
         (&["update", "missing"], "extension missing is not installed"),
         (&["remove", "missing"], "extension missing is not installed"),
+        // A repeated flag is accepted, as before the clap parser.
+        (
+            &["install", "update", "--yes", "--yes"],
+            "'update' is a command: did you mean 'gufo extension update'?",
+        ),
     ] {
         let mut host = self::host();
         assert_eq!(run(&mut host, args), Ok(1), "{args:?}");
@@ -171,8 +193,8 @@ fn installs_updates_lists_and_removes_a_local_source() {
     assert!(!f.store.join(".staging").exists());
     assert!(!f.store.join("demo/source/.git").exists());
     let state = format!(
-        r#"{{"schema":1,"extensions":[{{"name":"demo","version":"0.1.0","source":{{"kind":"path","location":"{}","revision":""}},"digest":"{digest}","replace_builtin":false}}]}}"#,
-        canonical.display()
+        r#"{{"schema":1,"extensions":[{{"name":"demo","version":"0.1.0","source":{{"kind":"path","location":{},"revision":""}},"digest":"{digest}","replace_builtin":false}}]}}"#,
+        quoted(&canonical)
     ) + "\n";
     assert_eq!(text(&f.store.join("installed.json")), state);
     let configure = &host.calls[9];
@@ -182,9 +204,18 @@ fn installs_updates_lists_and_removes_a_local_source() {
             "run {} -S {} -B {} -G Unix Makefiles -C {} -DGUFO_EXTENSION_DIRS={} -DGUFO_EXTENSION_MODULES=demo",
             f.root.join("cmake").display(),
             f.sdk.display(),
-            f.store.join(".staging/build").display(),
+            f.store.join(".staging").join("build").display(),
             f.sdk.join("profile.cmake").display(),
-            f.store.join(".staging/source").display(),
+            f.store.join(".staging").join("source").display(),
+        )
+    );
+    // Let CMake honor CMAKE_BUILD_PARALLEL_LEVEL or its native default.
+    assert_eq!(
+        host.calls[10],
+        format!(
+            "run {} --build {} --target gufo_ext_module_demo",
+            f.root.join("cmake").display(),
+            f.store.join(".staging").join("build").display(),
         )
     );
 
@@ -211,9 +242,9 @@ fn installs_updates_lists_and_removes_a_local_source() {
     assert_eq!(run(&mut host, &["list", "--json"]), Ok(0));
     let json = host.out_text();
     assert!(json.starts_with(&format!(
-        r#"{{"buildId":"bid","store":"{}","registry":"{}","registryError":"","extensions":[{{"name":"core","version":"1.0.0","description":"","builtin":true,"installed":false,"status":"","newest":"","reason":""}},{{"name":"demo","version":"0.1.0","description":"","builtin":false,"installed":true,"status":"needs update","newest":"","reason":"","sourceKind":"path","source":"#,
-        f.store.display(),
-        f.registry.display()
+        r#"{{"buildId":"bid","store":{},"registry":{},"registryError":"","extensions":[{{"name":"core","version":"1.0.0","description":"","builtin":true,"installed":false,"status":"","newest":"","reason":""}},{{"name":"demo","version":"0.1.0","description":"","builtin":false,"installed":true,"status":"needs update","newest":"","reason":"","sourceKind":"path","source":"#,
+        quoted(&f.store),
+        quoted(&f.registry)
     )), "{json}");
     assert!(json.ends_with("}]}\n"));
 
@@ -221,6 +252,11 @@ fn installs_updates_lists_and_removes_a_local_source() {
     assert_eq!(run(&mut host, &["update"]), Ok(0), "{}", host.err_text());
     assert_eq!(host.out_text(), "other 0.2.0 is up to date\nUpdated demo 0.1.0 for this gufo\n");
     assert_eq!(std::fs::read(&module).unwrap(), b"module");
+    assert!(host.calls.contains(&format!(
+        "run {} --build {} --target gufo_ext_module_demo",
+        f.root.join("cmake").display(),
+        f.store.join("demo").join("build").display(),
+    )));
     assert!(!f.store.join("demo/modules/build.so.new").exists());
     assert!(!f.store.join("demo/build").exists());
     let mut host = self::host();
@@ -327,7 +363,7 @@ fn installs_git_sources_and_registry_releases() {
         host.err_text()
     );
     assert_eq!(host.out_text(), "Installed demo 0.1.0 (https://h/demo@0123abcd)\n");
-    let clone = f.store.join(".fetch/clone");
+    let clone = f.store.join(".fetch").join("clone");
     assert!(host.calls.contains(&format!(
         "run git -c core.autocrlf=false clone --quiet --config core.autocrlf=false https://h/demo {}",
         clone.display()
@@ -397,6 +433,74 @@ fn installs_git_sources_and_registry_releases() {
     );
     assert_eq!(run(&mut host, &["install", "demo@9.9.9"]), Ok(1));
     assert!(host.err_text().ends_with("Error: the extension registry has no demo release 9.9.9\n"));
+}
+
+#[test]
+fn warns_about_an_installed_release_the_registry_no_longer_lists() {
+    // Issue #1620: a ready registry install whose release the
+    // registry withdrew. It is reported, never removed or disabled.
+    let f = fixture("unlisted");
+    std::fs::create_dir_all(f.store.join("demo/source")).unwrap();
+    std::fs::create_dir_all(f.store.join("demo/modules")).unwrap();
+    std::fs::write(f.store.join("demo/source/extension.json"), br#"{"name":"demo"}"#).unwrap();
+    let module = f.store.join("demo/modules/build.so");
+    std::fs::write(&module, b"module").unwrap();
+    std::fs::write(
+        f.store.join("installed.json"),
+        br#"{"schema":1,"extensions":[{"name":"demo","version":"0.1.0","source":{"kind":"registry","location":"https://h/demo","revision":"r1"},"digest":"d","replace_builtin":false}]}"#,
+    )
+    .unwrap();
+    let warning = "Warning: demo 0.1.0 is no longer listed in the extension registry; it stays installed until 'gufo extension remove demo'\n";
+    let index = |revision: &str| {
+        format!(
+            r#"{{"schema":1,"extensions":{{"demo":{{"source":"https://h/demo","releases":[
+              {{"version":"0.1.0","revision":"{revision}","digest":"sha256:d","api_version":">= 0.3.0","platforms":["linux"]}}]}}}}}}"#
+        )
+    };
+
+    // Withdrawn: the extension is gone, then only another revision is listed.
+    for registry in [r#"{"schema":1,"extensions":{}}"#.to_owned(), index("r2")] {
+        std::fs::write(&f.registry, &registry).unwrap();
+        let mut host = self::host();
+        assert_eq!(run(&mut host, &["list"]), Ok(0));
+        assert_eq!(host.err_text(), warning, "{registry}");
+        assert!(
+            host.out_text()
+                .contains("  demo 0.1.0  [installed, ready; no longer listed in the registry]\n"),
+            "{}",
+            host.out_text()
+        );
+        let mut host = self::host();
+        assert_eq!(run(&mut host, &["list", "--json"]), Ok(0));
+        assert!(host.out_text().contains(r#""unlisted":true"#), "{}", host.out_text());
+        assert!(host.err.is_empty());
+        let mut host = self::host();
+        assert_eq!(run(&mut host, &["update"]), Ok(0), "{}", host.err_text());
+        assert_eq!(host.err_text(), warning);
+        assert!(host.out.is_empty(), "{}", host.out_text());
+        assert_eq!(std::fs::read(&module).unwrap(), b"module");
+        assert!(text(&f.store.join("installed.json")).contains(r#""revision":"r1""#));
+    }
+
+    // Still listed at its revision: up to date, no warning.
+    std::fs::write(&f.registry, index("r1")).unwrap();
+    let mut host = self::host();
+    assert_eq!(run(&mut host, &["update"]), Ok(0));
+    assert_eq!(host.out_text(), "demo 0.1.0 is up to date\n");
+    assert!(host.err.is_empty());
+    let mut host = self::host();
+    assert_eq!(run(&mut host, &["list", "--json"]), Ok(0));
+    assert!(host.out_text().contains(r#""unlisted":false"#), "{}", host.out_text());
+    let mut host = self::host();
+    assert_eq!(run(&mut host, &["list"]), Ok(0));
+    assert!(host.err.is_empty(), "{}", host.err_text());
+
+    // An unreadable registry proves nothing about withdrawal.
+    std::fs::write(&f.registry, b"{").unwrap();
+    let mut host = self::host();
+    assert_eq!(run(&mut host, &["list"]), Ok(0));
+    assert!(!host.err_text().contains("no longer listed"), "{}", host.err_text());
+    assert!(host.out_text().contains("  demo 0.1.0  [installed, ready]\n"));
 }
 
 #[test]
@@ -485,6 +589,6 @@ fn store_and_sdk_errors_name_their_paths() {
     assert_eq!(super::run(&mut host, &with_data, &[b"list"]), Ok(0));
     assert!(host.out_text().starts_with(&format!(
         "Extensions (installed in {}):\n",
-        f.root.join("data/gufo/extensions").display()
+        f.root.join("data").join("gufo").join("extensions").display()
     )));
 }

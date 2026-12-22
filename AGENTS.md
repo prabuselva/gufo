@@ -2,10 +2,13 @@
 
 ## Platform and build
 
-Production packages target Linux x86-64 AMD Strix Halo (`gfx1151`); Windows
-is a supported native build target for development. CMake owns
+Production packages target Linux x86-64 on an AMD RDNA 3.5 integrated GPU:
+`gfx1151` (Strix Halo) or `gfx1150` (Strix Point); Windows is a supported native
+build target for development. The part is chosen at configure time with
+`-DCMAKE_HIP_ARCHITECTURES`; the default is `gfx1151`, and the Nix package
+builds both. CMake owns
 compiler flags, dependencies and installation; Nix supplies the pinned toolchain.
-Linux source-build prerequisites are in [docs/install.md](docs/install.md#build-from-source).
+Linux source-build prerequisites are in [docs/install/source.md](docs/install/source.md).
 
 ```sh
 nix build                              # development package, all discovered extensions
@@ -21,6 +24,13 @@ cmake --build --preset release --parallel 4
 ```
 
 Stage only task-owned paths before Nix builds; flakes include tracked files.
+CI build time depends on compiler cache hits. Keep compile commands identical
+from run to run: revision, version, dates and per-run paths stay out of
+compile options and widely included headers. Compile HIP through
+`cmake/hip_ccache_device.py`. After changing compile options, toolchain or cache
+setup, compare the job log's `ccache --show-stats` (hits and "Uncacheable
+calls") with `main`'s before merging; see
+[docs/internal/ci.md](docs/internal/ci.md).
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
 
@@ -55,9 +65,9 @@ nix develop -c cmake --build --preset gpu-test --target <test-target>
 nix develop -c ctest --preset gpu-full -R '^<test-name>$' --output-on-failure
 ```
 
-The same CMake/CTest commands work outside Nix. `cmake --build --preset pr`
-runs the focused contract subset after configuring `cpu-test`; `nix flake check`
-runs the canonical CPU/repository gate. Full CPU checks,
+The same CMake/CTest commands work outside Nix. `ctest --preset cpu-ci` runs
+every CPU test after building `cpu-test`, as Linux and Windows CI do;
+`nix flake check` runs the canonical CPU/repository gate. Full CPU checks,
 sanitisers, GPU/operator/model checks and H3 quality tools remain available
 locally; see [docs/internal/testing.md](docs/internal/testing.md). Do not run full model sweeps,
 video generation or duplicate suites for routine edits. A missing-model skip
@@ -126,6 +136,9 @@ quality; successful optimizations become the default, without extra switches.
   Paths reachable only through the no-promise `experimental/` and `families/`
   headers (generated `include/gufo/ext/NO_PROMISE`) stay in `SURFACE` and the
   build ID but need no label or record; shared paths keep the rule.
+  A fix inside `cmake/GufoExtension.cmake` or `cmake/GufoExtensionDiscovery.cmake`
+  that changes no contract takes the `ext-api-not-affected` label instead, with
+  the reason in the PR body, and no record.
   Records are permanent and immutable. CMake derives the API revision from the
   active series in `include/gufo/ext/api-series.json` plus its revision-record
   count. The `baseline.md` record documents the initial contracts without advancing

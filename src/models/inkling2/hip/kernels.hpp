@@ -61,9 +61,15 @@ void RmsNorm(hipStream_t s, const float* x, int ldx, const float* w, float* out,
 struct MixStates {
   const float* ptr[8];
   int n;
+  /// Optional F16 copies of the states ([T][dim] _Float16), read instead of
+  /// `ptr` (dim 2304).
+  const void* h16[8] = {};
 };
+/// `out16`: write the rows as F16 there instead of `out` (dim 2304; the
+/// inverse RMS is then summed from the F16 values).
 void Mix(hipStream_t s, const MixStates& states, const float* query, int nq,
-         int dim, int t_count, float* out, float eps, float* inv_out = nullptr);
+         int dim, int t_count, float* out, float eps, float* inv_out = nullptr,
+         void* out16 = nullptr);
 
 /// tau[t] = 1 + alpha * ln(max(1, (pos0 + t + 1) / floor)).
 void LogScale(hipStream_t s, float* tau, int pos0, int t_count, float floor_,
@@ -71,16 +77,19 @@ void LogScale(hipStream_t s, float* tau, int pos0, int t_count, float floor_,
 
 /// Short causal depthwise convolution (kernel 4). state is [C][3] (oldest
 /// first). out = (x_t + sum_i w[c][i] x_{t-3+i} + dynamic) * scale; dyn is
-/// [t][C/hd*4] or null.
+/// [t][C/hd*4] or null. With `sv`, row t of x is read steered, as
+/// x_t + ss[t] * sv (also below).
 void Conv(hipStream_t s, const float* x, const float* state, const float* w,
           const float* dyn, float* out, int t_count, int channels, int hd,
-          float scale);
+          float scale, const float* sv = nullptr, const float* ss = nullptr);
 void ConvStateUpdate(hipStream_t s, const float* x, float* state, int t_count,
-                     int channels);
+                     int channels, const float* sv = nullptr,
+                     const float* ss = nullptr);
 /// Same state advance as ConvStateUpdate, reading the pre-ubatch `old_state`
 /// and writing the state after `t_count` tokens into a separate `dst_state`.
 void ConvStateCapture(hipStream_t s, const float* x, const float* old_state,
-                      float* dst_state, int t_count, int channels);
+                      float* dst_state, int t_count, int channels,
+                      const float* sv = nullptr, const float* ss = nullptr);
 
 void Add(hipStream_t s, const float* a, const float* b, float* out, int n);
 void Copy(hipStream_t s, const float* a, float* out, int n);

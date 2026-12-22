@@ -37,8 +37,9 @@ server::ImageService Service(
     ext::ImageCapabilities capabilities = {.edits = true,
                                            .transparent_background = true,
                                            .guidance = true,
-                                           .image_to_image = true},
-    server::ImageLoraOptions loras = {}) {
+                                           .image_to_image = true,
+                                           .inpainting = true},
+    server::ImageLoraOptions loras = {}, int steps_default = 0) {
   return server::ImageService(
       std::make_shared<server::CallbackImageRunner>(
           [&recorder](const ext::ImageRequest& request,
@@ -58,7 +59,7 @@ server::ImageService Service(
                             : std::nullopt}};
           },
           capabilities),
-      "Qwen-Image-2.1", {"qwen-image"}, std::move(loras));
+      "Qwen-Image-2.1", {"qwen-image"}, std::move(loras), steps_default);
 }
 
 server::HttpRequest Request(std::string method, std::string path,
@@ -96,6 +97,19 @@ void RequireError(const server::HttpResponse& response, int status,
 std::string PngBase64(int width, int height) {
   ext::ImageBuffer image{width, height, {}};
   image.rgba.assign(static_cast<std::size_t>(width) * height * 4, 128);
+  return core::EncodeBase64(server::EncodePng(image));
+}
+
+/// Black on the left, white from column `white` (default `width / 2`).
+std::string MaskBase64(int width, int height, int white = -1) {
+  if (white < 0)
+    white = width / 2;
+  ext::ImageBuffer image{width, height, {}};
+  image.rgba.assign(static_cast<std::size_t>(width) * height * 4, 255);
+  for (int y = 0; y < height; ++y)
+    for (int x = 0; x < white; ++x)
+      for (int c = 0; c < 3; ++c)
+        image.rgba[(static_cast<std::size_t>(y) * width + x) * 4 + c] = 0;
   return core::EncodeBase64(server::EncodePng(image));
 }
 
@@ -246,6 +260,17 @@ void TestImg2Img() {
   Require(info.find("denoising_strength")->as_double() == 0.5 &&
               info.find("steps")->is_null(),
           "img2img info");
+  // --steps-default is forwarded and reported below full strength.
+  Recorder tuned_recorder;
+  auto tuned = Service(tuned_recorder,
+                       {.guidance = true, .image_to_image = true}, {}, 20);
+  response = Post(tuned, "img2img",
+                  R"({"prompt":"p","init_images":[")" + init +
+                      R"("],"denoising_strength":0.5})");
+  Require(response.status == 200 && tuned_recorder.seen.back().steps == 20,
+          response.body);
+  info = json::parse(Body(response).member_str("info"));
+  Require(info.find("steps")->as_double() == 20, "default steps in info");
 
   // Omitted or negative strength is sd.cpp's and A1111's 0.75; values
   // clamp into range.
@@ -295,10 +320,40 @@ void TestImg2Img() {
       Post(service, "img2img",
            R"({"prompt":"p","init_images":["https://example.com/a.png"]})"),
       400, "base64");
+  // Inpainting: white repaints, as in A1111 and sd.cpp, unless inverted.
   RequireError(
       Post(service, "img2img",
            R"({"prompt":"p","mask":"x","init_images":[")" + init + R"("]})"),
-      400, "mask");
+      400, "mask must be a base64 image");
+  const auto mask = MaskBase64(100, 60);
+  for (const int invert : {0, 1}) {
+    response = Post(service, "img2img",
+                    R"({"prompt":"p","init_images":[")" + init +
+                        R"("],"mask":"data:image/png;base64,)" + mask +
+                        R"(","inpainting_mask_invert":)" +
+                        std::to_string(invert) + "}");
+    Require(response.status == 200, response.body);
+    const auto& masked = recorder.seen.back();
+    Require(masked.mask && masked.mask->width == 100 &&
+                masked.mask->height == 60 && masked.strength == 0.75 &&
+                masked.mask->values[0] == (invert ? 255 : 0) &&
+                masked.mask->values[99] == (invert ? 0 : 255),
+            "img2img mask");
+  }
+  RequireError(Post(service, "img2img",
+                    R"({"prompt":"p","init_images":[")" + init +
+                        R"("],"mask":")" + MaskBase64(50, 30) + R"("})"),
+               400, "start image's size");
+  RequireError(Post(service, "img2img",
+                    R"({"prompt":"p","init_images":[")" + init +
+                        R"("],"mask":")" + MaskBase64(100, 60, 100) + R"("})"),
+               400, "no pixels to repaint");
+  // Inverted, an all-white mask repaints nothing either.
+  RequireError(
+      Post(service, "img2img",
+           R"({"prompt":"p","init_images":[")" + init + R"("],"mask":")" +
+               MaskBase64(100, 60, 0) + R"(","inpainting_mask_invert":1})"),
+      400, "black with inpainting_mask_invert");
 
   Recorder plain_recorder;
   auto plain = Service(plain_recorder, {.guidance = true});
@@ -307,6 +362,10 @@ void TestImg2Img() {
            R"({"prompt":"p","denoising_strength":0.5,"init_images":[")" + init +
                R"("]})"),
       400, "image to image");
+  RequireError(Post(plain, "img2img",
+                    R"({"prompt":"p","denoising_strength":1,"init_images":[")" +
+                        init + R"("],"mask":")" + mask + R"("})"),
+               400, "does not support inpainting");
 }
 
 void TestLoras() {

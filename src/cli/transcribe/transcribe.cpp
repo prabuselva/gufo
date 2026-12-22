@@ -10,13 +10,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gufo/ext/asr.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/registry.hpp"
-#include "src/cli/arg_parser.hpp"
-#include "src/cli/provider_options.hpp"
 #include "src/formats/json/cpp/json.hpp"
+#include "src/serving/api/audio_asr_result.hpp"
 #include "src/serving/audio/audio_buffer.hpp"
 
 namespace gufo::cli {
@@ -80,18 +81,25 @@ json::Value TimingsJson(const ext::TranscriptionTimings& timings,
 // as fast as the model decodes. A piece's time is the delay it adds after
 // its audio arrives.
 int RunLiveTranscription(ext::AsrRunner& runtime,
+                         ext::LiveTranscriptionOptions options,
                          std::span<const std::byte> wav,
                          const std::string& format) {
   std::string error;
   server::AudioBuffer decoded;
-  if (!server::DecodeWav(wav, &decoded, &error)) {
+  if (!server::DecodeTranscriptionAudio(wav, {}, &decoded, &error,
+                                        runtime.MaximumAudioSeconds())) {
     std::cerr << "Error: " << error << '\n';
     return 1;
   }
   const auto rate = decoded.sample_rate;
   const auto pcm = server::ResampleMono(decoded, rate);
-  auto stream = runtime.CreateLiveTranscription(rate, &error);
+  options.rate = rate;
+  options.is_cancelled = [] { return g_cancel_requested != 0; };
+  g_cancel_requested = 0;
+  const auto previous_interrupt = std::signal(SIGINT, HandleInterrupt);
+  auto stream = runtime.CreateLiveTranscription(options, &error);
   if (!stream) {
+    (void)std::signal(SIGINT, previous_interrupt);
     std::cerr << "Error: " << error << '\n';
     return 1;
   }
@@ -101,8 +109,6 @@ int RunLiveTranscription(ext::AsrRunner& runtime,
       std::cout << piece << std::flush;
     return g_cancel_requested == 0;
   };
-  g_cancel_requested = 0;
-  const auto previous_interrupt = std::signal(SIGINT, HandleInterrupt);
   using Clock = std::chrono::steady_clock;
   const auto ms = [](Clock::time_point since) {
     return std::chrono::duration<double, std::milli>(Clock::now() - since)
@@ -146,140 +152,16 @@ int RunLiveTranscription(ext::AsrRunner& runtime,
 
 }  // namespace
 
-void PrintTranscribeHelp(std::string_view program_name) {
-  std::filesystem::path model;
-  std::filesystem::path audio;
-  std::string language;
-  std::string context;
-  std::string format = "text";
-  std::size_t maximum_tokens = 256;
-  std::size_t capacity = 1024;
-  std::size_t repeat = 1;
-  std::size_t warmup = 0;
-  std::filesystem::path mmproj;
-  bool live = false;
-  std::vector<std::string> positionals;
-  ArgParser parser(
-      std::string(program_name) + " transcribe [OPTIONS] [AUDIO]",
-      "Transcribe a recording with native HIP speech recognition.");
-  parser.AddOption("-m", "--model", "PATH",
-                   "Speech recognition model (Qwen3-ASR-1.7B directory, or "
-                   "an extension model's artifact)",
-                   "Model", &model);
-  parser.AddOption("", "--mmproj", "GGUF",
-                   "Audio projector sidecar of models that take one (default: "
-                   "the model's own lookup)",
-                   "Model", &mmproj);
-  parser.AddOption("-f", "--audio", "PATH",
-                   "Input audio: WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus",
-                   "Input", &audio);
-  parser.AddOption("-l", "--language", "NAME",
-                   "Optional language name or ISO code; auto-detect by default",
-                   "Input", &language);
-  parser.AddOption("", "--prompt", "TEXT", "Optional transcription context",
-                   "Input", &context);
-  parser.AddOption("-n", "--max-tokens", "N",
-                   "Maximum generated tokens per audio chunk (default: 256)",
-                   "Generation", &maximum_tokens);
-  parser.AddOption("-c", "--context", "N",
-                   "Prompt plus generation capacity (default: 1024)",
-                   "Generation", &capacity);
-  parser.AddOption(
-      "", "--repeat", "N",
-      "Measured transcriptions with one loaded runtime (default: 1)",
-      "Benchmark", &repeat);
-  parser.AddOption("", "--warmup", "N",
-                   "Discarded warmup transcriptions (default: 0)", "Benchmark",
-                   &warmup);
-  parser.AddFlag("", "--live",
-                 "Live transcription, for models that support it: feed the "
-                 "audio in 100 ms pieces and print text as it is decoded",
-                 "Input", &live);
-  parser.AddOption("", "--format", "NAME",
-                   "Output format: text or json (default: text)", "Output",
-                   &format);
-  parser.CollectPositionals(&positionals);
-  ext::Registry registry;
-  ext::RegisterBuiltExtensions(registry);
-  ProviderOptions provider_options(registry, "transcribe",
-                                   ext::Capability::kSpeechRecognition);
-  provider_options.Register(parser);
-  parser.PrintHelp();
-}
-
-int RunTranscribe(std::span<const char* const> args) {
-  std::filesystem::path model;
-  std::filesystem::path audio;
-  std::string language;
-  std::string context;
-  std::string format = "text";
-  std::size_t maximum_tokens = 256;
-  std::size_t capacity = 1024;
-  std::size_t repeat = 1;
-  std::size_t warmup = 0;
-  std::filesystem::path mmproj;
-  bool live = false;
-  std::vector<std::string> positionals;
-
-  ArgParser parser(
-      "gufo transcribe [OPTIONS] [AUDIO]",
-      "Transcribe a recording with native HIP speech recognition.");
-  parser.AddOption("-m", "--model", "PATH",
-                   "Speech recognition model (Qwen3-ASR-1.7B directory, or "
-                   "an extension model's artifact)",
-                   "Model", &model);
-  parser.AddOption("", "--mmproj", "GGUF",
-                   "Audio projector sidecar of models that take one (default: "
-                   "the model's own lookup)",
-                   "Model", &mmproj);
-  parser.AddOption("-f", "--audio", "PATH",
-                   "Input audio: WAV, FLAC, MP3, Ogg Vorbis or Ogg Opus",
-                   "Input", &audio);
-  parser.AddOption("-l", "--language", "NAME",
-                   "Optional language name or ISO code; auto-detect by default",
-                   "Input", &language);
-  parser.AddOption("", "--prompt", "TEXT", "Optional transcription context",
-                   "Input", &context);
-  parser.AddOption("-n", "--max-tokens", "N",
-                   "Maximum generated tokens per audio chunk (default: 256)",
-                   "Generation", &maximum_tokens);
-  parser.AddOption("-c", "--context", "N",
-                   "Prompt plus generation capacity (default: 1024)",
-                   "Generation", &capacity);
-  parser.AddOption(
-      "", "--repeat", "N",
-      "Measured transcriptions with one loaded runtime (default: 1)",
-      "Benchmark", &repeat);
-  parser.AddOption("", "--warmup", "N",
-                   "Discarded warmup transcriptions (default: 0)", "Benchmark",
-                   &warmup);
-  parser.AddFlag("", "--live",
-                 "Live transcription, for models that support it: feed the "
-                 "audio in 100 ms pieces and print text as it is decoded",
-                 "Input", &live);
-  parser.AddOption("", "--format", "NAME",
-                   "Output format: text or json (default: text)", "Output",
-                   &format);
-  parser.CollectPositionals(&positionals);
-  ext::Registry registry;
-  ext::RegisterBuiltExtensions(registry);
-  ProviderOptions declared_options(registry, "transcribe",
-                                   ext::Capability::kSpeechRecognition);
-  declared_options.Register(parser);
-
+int RunTranscribe(const ext::Registry& registry, TranscribeRequest arguments) {
+  auto& [model, mmproj, audio, language, context, format, maximum_tokens,
+         capacity, repeat, warmup, live, positionals, provider_tokens] =
+      arguments;
   std::string error;
-  if (!parser.Parse(args, &error)) {
-    std::cerr << "Error: " << error << '\n';
-    PrintTranscribeHelp("gufo");
-    return 2;
-  }
-  if (parser.IsHelpRequested()) {
-    PrintTranscribeHelp("gufo");
-    return 0;
-  }
   ext::ParsedOptions provider_options;
   try {
-    provider_options = declared_options.Parse();
+    const std::vector<std::string_view> tokens(provider_tokens.begin(),
+                                               provider_tokens.end());
+    provider_options = ext::ParseOptions(registry, "transcribe", tokens);
   } catch (const std::invalid_argument& parse_error) {
     std::cerr << "Error: " << parse_error.what() << '\n';
     return 2;
@@ -294,9 +176,11 @@ int RunTranscribe(std::span<const char* const> args) {
     std::cerr << "Error: supply exactly one audio path\n";
     return 2;
   }
-  if (audio.empty() || maximum_tokens == 0U || capacity < 32U ||
-      maximum_tokens >= capacity || repeat == 0U || repeat > 100U ||
-      warmup > 100U || (format != "text" && format != "json")) {
+  if (audio.empty() || capacity < 32U ||
+      (maximum_tokens &&
+       (*maximum_tokens == 0U || *maximum_tokens >= capacity)) ||
+      repeat == 0U || repeat > 100U || warmup > 100U ||
+      (format != "text" && format != "json")) {
     std::cerr << "Error: invalid audio, token capacity, or output format\n";
     return 2;
   }
@@ -334,12 +218,21 @@ int RunTranscribe(std::span<const char* const> args) {
     std::cerr << "Error loading ASR model: " << error << '\n';
     return 1;
   }
+  // As over HTTP, the provider fits its own default to its capacity.
+  const std::size_t new_tokens =
+      maximum_tokens.value_or(runtime->DefaultNewTokens());
   if (live) {
     if (!runtime->SupportsLiveTranscription()) {
       std::cerr << "Error: --live is not supported by this model\n";
       return 2;
     }
-    return RunLiveTranscription(*runtime, wav, format);
+    return RunLiveTranscription(
+        *runtime,
+        {.language = language.empty() ? std::nullopt
+                                      : std::optional<std::string>(language),
+         .context = context,
+         .max_new_tokens = new_tokens},
+        wav, format);
   }
   const double load_ms =
       std::chrono::duration<double, std::milli>(load_end - load_begin).count();
@@ -351,7 +244,7 @@ int RunTranscribe(std::span<const char* const> args) {
       .context = context,
       .language = language.empty() ? std::nullopt
                                    : std::optional<std::string>(language),
-      .max_new_tokens = maximum_tokens,
+      .max_new_tokens = new_tokens,
   };
   ext::TranscriptionResult result;
   bool transcribed = true;
@@ -372,7 +265,7 @@ int RunTranscribe(std::span<const char* const> args) {
       expected_text = result.text;
     } else if (result.text != expected_text) {
       transcribed = false;
-      error = "repeated Qwen3-ASR transcription changed its transcript";
+      error = "repeated ASR transcription changed its transcript";
       break;
     }
     run_timings.push_back(result.timings);
@@ -388,8 +281,8 @@ int RunTranscribe(std::span<const char* const> args) {
     return 0;
   }
   json::Value report = json::Value::object();
-  report["schema"] = "gufo.qwen3-asr.transcription.v1";
-  report["backend"] = "native-hip";
+  report["schema"] = "gufo.transcription.v1";
+  report["backend"] = runtime->BackendName();
   report["language"] = result.language;
   report["text"] = result.text;
   report["audio_samples"] = result.audio_samples;
@@ -397,7 +290,8 @@ int RunTranscribe(std::span<const char* const> args) {
   report["mel_frames"] = result.mel_frames;
   report["audio_tokens"] = result.audio_tokens;
   report["prompt_tokens"] = result.prompt_tokens;
-  report["generated_tokens"] = result.generated_ids.size();
+  report["generated_tokens"] =
+      result.generated_token_count.value_or(result.generated_ids.size());
   report["chunks"] = result.chunks;
   report["timings"] = TimingsJson(result.timings, load_ms);
   json::Value runs = json::Value::array();
@@ -413,6 +307,10 @@ int RunTranscribe(std::span<const char* const> args) {
   benchmark["mean_total_ms"] =
       total_ms / static_cast<double>(run_timings.size());
   report["benchmark"] = std::move(benchmark);
+  if (!server::AppendTranscriptionTimestamps(result, &report, &error)) {
+    std::cerr << "Error serializing transcription: " << error << '\n';
+    return 1;
+  }
   std::cout << report.dump() << '\n';
   return 0;
 }

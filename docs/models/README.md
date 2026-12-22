@@ -1,31 +1,158 @@
 # Models
 
 These are the official models: the ones Gufo releases build in and the
-maintainers test on AMD Strix Halo. Each page lists the files to download, how
-to run the model and what speed to expect.
+maintainers test. Each page lists the files to download, how to run the model
+and what speed to expect.
+
+## Choose a model
+
+Pick a model by three things: the machine, the model's class and how much
+memory it leaves for others.
+
+![Gufo runs on five AMD machines with 32 to 192 GiB of memory; its models fall into classes, each class has slots of at most two models, and the class decides what one machine can run at once.](../figures/model-classes.svg)
+
+*Figure 1. The machine sets the memory; the class sets what fits in it.*
+
+**Machines.** Gufo runs on AMD Ryzen AI machines with 32 to 192 GiB of
+memory: Strix Halo (up to 128 GiB) and Gorgon Halo (up to 192 GiB, both
+`gfx1151`), Strix Point and Gorgon Point (`gfx1150`). Krackan Point
+(`gfx1152`) is work in progress. Kernels are tuned on Strix Halo; Qwen3-Reranker 0.6B and
+Loom packages need a `gfx1151` machine. [Install](../install/README.md) lists
+what each machine needs.
+
+**Modality.** What a model takes in and gives back: text (which includes
+images as input), speech and audio, images, video and 3D, or retrieval.
+
+**Class.** A model's size and architecture, which decide its speed and how
+much memory it leaves. A **dense** model reads every weight for every token; a
+**mixture of experts** (MoE) reads only a few billion parameters per token, so
+it decodes faster than a dense model of the same size.
+
+Each class has **slots** of at most two models: one slot for a text class, one
+per task for companion and studio models. A slot with one model has room for a
+second that does the job differently.
+
+| Class | Slot | Models | Beside it on a 128 GiB machine |
+| --- | --- | --- | --- |
+| Frontier | Text | DeepSeek V4.1 Flash | Nothing: it fills the machine |
+| Large MoE | Text | Qwen3.8 Flash-Next, NemoChonk Nano 95B-A7B | Companions |
+| Medium dense | Text | Qwen3.8 27B | A second medium or small model, and companions |
+| Medium MoE | Text | Inkling 2 Mini, Qwen4 35B-A3B (full) | A second medium or small model, and companions |
+| Small | Text | Work in progress, dense or MoE; see [extensions](../extensions.md) | Several more instances |
+| Companion | Embedding | EmbeddingGemma 2 | Any class but Frontier |
+| Companion | Reranking | Qwen3-Reranker 0.6B | Any class but Frontier |
+| Companion | Speech to text | Qwen3-ASR 1.7B | Any class but Frontier |
+| Companion | Text to speech | Qwen3-TTS 1.7B | Any class but Frontier |
+| Companion | Decision | Work in progress; see [extensions](../extensions.md) | Any class but Frontier |
+| Studio | Image | Qwen-Image-2.1 and its Turbo variant | Usually runs on its own |
+| Studio | Video | MiniMax H3 | Usually runs on its own |
+| Studio | Music | YuE2 3B | Usually runs on its own |
+| Studio | 3D | Work in progress | Usually runs on its own |
+
+A **companion** is a model of a few GiB that adds search, voice or decisions to
+a text model; a **decision** model answers typed questions about text and media
+with calibrated values. A **studio** model generates images, video, music or 3D objects in
+long jobs.
+
+**Ways to run.** The class says which of these one machine can do:
+
+- **Solo:** one model fills the machine, such as a frontier model.
+- **With companions:** a text model plus speech recognition and synthesis for
+  a voice assistant, or embedding and reranking for search.
+- **Pair:** two medium models, such as a coding model and a fast helper.
+- **Fleet:** several instances of a small model (work in progress).
+- **Cluster:** one model across [two machines](../two-machines/README.md), for
+  DeepSeek V4.1 Flash and Qwen3.8 Flash-Next.
+
+Each model runs in its own `gufo serve` process; [the server](../server/README.md)
+explains how to put several behind one URL.
+
+## Memory
+
+As of December 2026, peak memory measured on Strix Halo, with the weights
+each model page recommends. A machine needs this much free memory per model.
+
+| Model | Class | Peak memory | Measured with |
+| --- | --- | ---: | --- |
+| DeepSeek V4.1 Flash | Frontier | 123 GiB | `UD-IQ2_XXS`, experts streamed, 256K context |
+| Qwen3.8 Flash-Next | Large MoE | 91-96 GiB | Q4, 128K context |
+| Qwen3.8 27B | Medium dense | 35-38 GiB | Q4, 256K context; Q8 53-63 GiB |
+| Qwen4 35B-A3B | Medium MoE | 35-39 GiB | Q4, 128K context; Q8 51-56 GiB |
+| Inkling 2 Mini | Medium MoE | 32-34 GiB | Q4, 128K context |
+| EmbeddingGemma 2 | Companion | 1.1 GiB | One text request |
+| Qwen3-Reranker 0.6B | Companion | 1.6 GiB | Three documents |
+| Qwen3-ASR 1.7B | Companion | 5.1 GiB | 1,024-token context, one clip |
+| Qwen3-TTS 1.7B | Companion | 6.5 GiB | 4,096-token context, one request |
+| Qwen-Image-2.1-Turbo | Studio | 32 GiB | One 1024x1024 image |
+| MiniMax H3 | Studio | about 40 GiB | Estimate: one transformer pass at 1344x768 |
+| YuE2 3B | Studio | about 10 GiB | Estimate: 7.3 GiB of files plus decoding copies |
+
+Ranges span the benchmark workloads, from a short prompt to a 16K-token prefix.
+On Gorgon Halo, DeepSeek V4.1 Flash `UD-Q2_K_XL` peaks at 156 GiB. The
+[benchmarks](../benchmarks.md) give each model's speed.
+
+## All models
 
 <!-- BEGIN GENERATED MODEL TABLE -->
-| Model | Weights / supported inputs | Guide |
-| --- | --- | --- |
-| DeepSeek V4 Flash | Flash 0731 mixed IQ2/Q2/Q8 GGUF; text | [Usage and modes](deepseek-v4-flash.md) |
-| EmbeddingGemma 2 | BF16 safetensors; text/image to embeddings | [Usage](embeddinggemma-2.md) |
-| Inkling 2 Mini | Unsloth UD-Q4_K_XL GGUF; text/images | [Usage](inkling-2-mini.md) |
-| Loom packages | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
-| MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3.md) |
-| Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1.md) |
-| Qwen3-ASR 1.7B | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
-| Qwen3-Reranker 0.6B | BF16 safetensors; query and text documents to relevance scores | [Usage](qwen3-reranker-0.6b.md) |
-| Qwen3-TTS 12Hz 1.7B | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts.md) |
-| Qwen3.8 27B | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b.md) |
-| Qwen3.8 Flash-Next | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next.md) |
+| Model | Class | Weights / supported inputs | Guide |
+| --- | --- | --- | --- |
+| DeepSeek V4.1 Flash | Frontier | Flash 1214 UD-IQ2_XXS or UD-Q2_K_XL GGUF, streamed experts; text and images | [Usage](deepseek-v4.1-flash.md) |
+| NemoChonk Nano 95B-A7B | Large MoE | Sharded UD-Q4_K_XL GGUF + MTP Q8_0 sidecar + BF16 mmproj; text/images | [Usage](nemochonk-nano.md) |
+| Qwen3.8 Flash-Next | Large MoE | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next.md) |
+| Qwen3.8 27B | Medium dense | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b.md) |
+| Inkling 2 Mini | Medium MoE | Unsloth UD-Q4_K_XL GGUF; text/images | [Usage](inkling-2-mini.md) |
+| Qwen4 35B-A3B | Medium MoE | Sharded Q4/Q8 GGUF; text/images | [Usage](qwen4-35b-a3b.md) |
+| EmbeddingGemma 2 | Companion | BF16 safetensors; text/image to embeddings | [Usage](embeddinggemma-2.md) |
+| Qwen3-ASR 1.7B | Companion | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
+| Qwen3-Reranker 0.6B | Companion | BF16 safetensors; query and text documents to relevance scores | [Usage](qwen3-reranker-0.6b.md) |
+| Qwen3-TTS 12Hz 1.7B | Companion | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts.md) |
+| MiniMax H3 FL2VA | Studio | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3.md) |
+| Qwen-Image-2.1 | Studio | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1.md) |
+| YuE2 3B | Studio | BF16 safetensors and an FP32 Oobleck decoder; style and lyrics to a 48 kHz stereo song with an ABC score | [Usage](yue2.md) |
+| Loom packages | Other | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
 <!-- END GENERATED MODEL TABLE -->
 | Flint Preview 40B-A2B | Q8_0 GGUF; text | [Usage and status](flint/README.md) |
 | GLM 5.3 Flash (`glm5-next`) | UD IQ1_M GGUF (staging, not yet loadable); text/vision | [Plan and design](glm-5.3-flash/README.md) |
 
 Install a model's weights with `gufo model install <id>`, as each page shows;
-see [model files](../install.md#model-files).
-Every speed on these pages was measured on Strix Halo with 128 GB of memory,
-on the date given next to it.
+see [model files](#model-files).
+Every speed on these pages was measured on Strix Halo with 128 GiB of memory,
+unless the page names another machine, on the date given next to it.
 
 Community extensions add other models and variants; see
 [extensions](../extensions.md).
+
+## Model files
+
+Extensions can pin weights by Hugging Face revision, file size and SHA-256.
+`gufo model` downloads those weights and checks each file:
+
+```sh
+gufo model list                   # every model and the extension that offers it
+gufo model install qwen3-asr      # download it
+gufo model install loom-fun/<name>   # an extension resolves the repository
+gufo transcribe --model qwen3-asr --audio speech.wav
+gufo model update                 # move to the files extensions pin now
+gufo model remove qwen3-asr
+gufo model clean                  # list what no installed model needs
+```
+
+`gufo model list --registry` adds the models of [registry](../extensions.md)
+extensions you have not installed, read with Git from each reviewed commit
+without building it. A model without a size pins no download; pass its weights'
+path to `--model`. `--json` reports `extensionStatus` and `downloadable`.
+
+Pass an installed model's ID to `--model`; a path still works for weights you
+download yourself. `install` also fetches a model's default companions, such as
+an image projector or a draft model, and prints their paths. `--component ROLE`
+adds an optional one.
+
+Downloads run over 16 parallel connections (`--connections`), resume after an
+interruption and reuse files already in the Hugging Face cache. Models live in
+`$GUFO_MODELS_DIR`, else `$XDG_DATA_HOME/gufo/models`; models that share a file
+store it once.
+
+A Hugging Face token is optional. Set `HF_TOKEN`, or run `hf auth login`, for
+gated models and higher rate limits; Gufo sends it only to Hugging Face, never
+to the download servers it redirects to. `HF_ENDPOINT` selects a mirror; see
+[proxies and certificates](../cli/models.md#proxies-and-certificates).

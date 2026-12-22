@@ -24,6 +24,9 @@ struct ChatDecodeEnvironment {
   /// Chat: the name a request without "model" selects when one is optional.
   std::string model_id;
   bool accepts_images{false};
+  /// Encoded bytes all images of the request may read.
+  std::size_t image_budget_bytes{core::kMaxEncodedImageBytes};
+  std::size_t lora_count{};
   /// Chat merges these after parsing; Responses and Messages start from them.
   ReasoningOptions reasoning_defaults;
   TextGenerationBackend::SamplingDefaults sampling_defaults;
@@ -66,8 +69,10 @@ struct DecodedChatRequest {
 /// rethrown.
 std::optional<HttpResponse> DecodeChatRequest(
     ChatApi api, std::string_view body,
-    const ChatDecodeEnvironment& environment, bool require_model,
-    DecodedChatRequest* output);
+    const ChatDecodeEnvironment& environment, DecodedChatRequest* output);
+
+std::optional<HttpResponse> DecodeLora(std::string_view body, std::size_t count,
+                                       std::vector<ext::TextLoraScale>* output);
 
 /// The Responses controls of `body` applied to `chat`, which keeps its value
 /// on a rejection (ParseOpenAiResponseControls).

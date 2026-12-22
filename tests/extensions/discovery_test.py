@@ -677,6 +677,53 @@ void aext_register(gufo::ext::Registry&) {}
             out.write(f"target_include_directories(gufo_bext INTERFACE {(self.source / 'src/families/test/base').as_posix()})\n")
         self.configure(directories, error="violates include allowlist")
 
+    def vendoring(self, name, value="7"):
+        """External `name` vendoring the CMake project vlib and linking it."""
+        directory = self.external(name)
+        vlib = directory / "third_party/vlib"
+        vlib.mkdir(parents=True)
+        # The project's own target names and an option, as ggml's.
+        (vlib / "CMakeLists.txt").write_text(
+            "add_library(vlib STATIC vlib.cpp)\nadd_library(vlib::vlib ALIAS vlib)\n"
+            "target_compile_definitions(vlib PRIVATE VLIB_VALUE=${VLIB_VALUE})\n")
+        (vlib / "vlib.cpp").write_text("int vlib_value() { return VLIB_VALUE; }\n")
+        (directory / "src/external.cpp").write_text(f"""#include "gufo/ext/registry.hpp"
+int vlib_value();
+void {name}_provider_register(gufo::ext::Registry&) {{ (void)vlib_value(); }}
+void {name}_register(gufo::ext::Registry&) {{}}
+""")
+        (directory / "extension.cmake").write_text(
+            f"set(VLIB_VALUE {value})\n"
+            "gufo_extension_vendor(NAME vlib SOURCE_DIR third_party/vlib)\n"
+            f"gufo_extension_target(NAME gufo_{name} SOURCES src/external.cpp "
+            "LINK_LIBRARIES gufo_ext_runtime vlib::vlib)\n")
+        return directory
+
+    def test_external_vendored_project(self):
+        # Extensions vendoring identical copies of one project share it in
+        # one configure. A different copy fails, naming what differs, and so
+        # does a link to the copy from an extension that doesn't vendor it.
+        aext, bext = self.vendoring("aext"), self.vendoring("bext")
+        output = self.configure(f"-DGUFO_EXTENSION_DIRS={aext.as_posix()};{bext.as_posix()}")
+        self.assertNotIn("CMP0218", output)
+        built = [e["name"] for e in self.run_fixture()["builtExtensions"]]
+        self.assertIn("aext", built)
+        self.assertIn("bext", built)
+        cext = self.vendoring("cext", value="8")
+        self.configure(f"-DGUFO_EXTENSION_DIRS={aext.as_posix()};{cext.as_posix()}",
+                       error="extensions aext and cext vendor different copies of vlib "
+                             "(they differ in variable VLIB_VALUE)")
+        dext = self.vendoring("dext")
+        with (dext / "third_party/vlib/vlib.cpp").open("a") as out:
+            out.write("// patched\n")
+        self.configure(f"-DGUFO_EXTENSION_DIRS={aext.as_posix()};{dext.as_posix()}",
+                       error="extensions aext and dext vendor different copies of vlib (they differ in sources)")
+        eext = self.external("eext")
+        (eext / "extension.cmake").write_text(
+            "gufo_extension_target(NAME gufo_eext SOURCES src/external.cpp LINK_LIBRARIES gufo_ext_runtime vlib)\n")
+        self.configure(f"-DGUFO_EXTENSION_DIRS={aext.as_posix()};{eext.as_posix()}",
+                       error="extension target gufo_eext links vlib, which aext vendored as vlib")
+
     def test_external_extension_allowlist_violation(self):
         external_dir = Path(self.temporary.name) / "bad_ext"
         external_dir.mkdir(parents=True, exist_ok=True)
@@ -815,7 +862,9 @@ gufo_build_discovered_extensions()"""))
                           '#include <gufo/ext/json.hpp>\n'
                           '#include <gufo/ext/platform/fs.hpp>\n' + source.read_text())
         with (external / "extension.cmake").open("a") as out:
-            out.write('\ntarget_compile_options(gufo_template_model PRIVATE "$<$<CONFIG:Debug>:-Wall>")\n'
+            out.write('\ntarget_compile_options(gufo_template_model PRIVATE "$<$<CONFIG:Debug>:-Wall>" '
+                      # Several options in one expression, as Gufo's own size flags use.
+                      '"$<$<COMPILE_LANGUAGE:CXX>:-DTEMPLATE_A=1;-DTEMPLATE_B=1>")\n'
                       'target_include_directories(gufo_template_model PRIVATE '
                       '"$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}/src>" '
                       '"$<INSTALL_INTERFACE:${PROJECT_SOURCE_DIR}/src>")\n')
@@ -851,6 +900,8 @@ gufo_build_discovered_extensions()"""))
             (f'target_compile_options({target} PRIVATE -I "${{PROJECT_SOURCE_DIR}}/src")', "violates include allowlist"),
             (f'target_compile_options({target} PRIVATE "/external:I${{PROJECT_SOURCE_DIR}}/src")', "violates include allowlist"),
             (f'target_compile_options({target} PRIVATE "/clang:-I${{PROJECT_SOURCE_DIR}}/src")', "violates include allowlist"),
+            (f'target_compile_options({target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-I${{PROJECT_SOURCE_DIR}}/src>")', "violates include allowlist"),
+            (f'target_compile_options({target} PRIVATE "$<$<CONFIG:Debug>:-Wall;-Wextra")', "unvalidated generator expression"),
             (r'set(CMAKE_CXX_FLAGS "-I\"${PROJECT_SOURCE_DIR}/src\"")', "violates include allowlist"),
             (r'set(CMAKE_CXX_FLAGS_RELEASE "-isystem \"${PROJECT_SOURCE_DIR}/src\"")', "violates include allowlist"),
             ('set(CMAKE_HIP_FLAGS_CUSTOM "-I${PROJECT_SOURCE_DIR}/src")', "violates include allowlist"),
@@ -891,4 +942,9 @@ gufo_build_discovered_extensions()"""))
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # CTest runs one case per test; a case that only skips reports 77, which
+    # CTest shows as skipped rather than passed.
+    result = unittest.main(exit=False).result
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    raise SystemExit(77 if result.testsRun and len(result.skipped) == result.testsRun else 0)

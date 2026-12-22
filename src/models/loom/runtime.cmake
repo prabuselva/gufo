@@ -13,12 +13,12 @@
 
 include_guard(GLOBAL)
 
-# hrx-system v0.2.0 (hrx-loom 0.2.0). Keep in step with
+# hrx-system v0.3.0 (hrx-loom 0.3.0). Keep in step with
 # LOOM_TEXT_EMBED_HRX_LOOM in embed/loom_text_embed.h and
 # .devops/nix/hrx/loom-runtime.nix.
-set(GUFO_LOOM_HRX_VERSION 0.2.0)
-set(GUFO_LOOM_HRX_REVISION 0cd370f2baaa0cfef47cc23007f1a109906f8a52)
-set(GUFO_LOOM_HRX_SHA256 2bdf75bc99d530054dc7457ec68df0269f7fd23675115faa361702981cc51fa9)
+set(GUFO_LOOM_HRX_VERSION 0.3.0)
+set(GUFO_LOOM_HRX_REVISION e2c41a720363911c04606ce0f4417e2d55630352)
+set(GUFO_LOOM_HRX_SHA256 3b02486d07d32d03901f41915605a21840211db4e93b040dfa55283d68d27fd8)
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.h" _gufo_loom_sdk
   REGEX "^#define LOOM_TEXT_EMBED_HRX_LOOM ")
 if(NOT _gufo_loom_sdk STREQUAL "#define LOOM_TEXT_EMBED_HRX_LOOM \"${GUFO_LOOM_HRX_VERSION}\"")
@@ -68,7 +68,13 @@ else()
     -DLIBHRX_BUILD=OFF
     -DIREE_HAL_DRIVER_AMD_XDNA=OFF
     -DLOOM_TARGET_ALL_AMD_GPU=ON
+    # Packages may ship C++ program sources (input format 'cxx').
+    -DLOOM_IMPORT_CXX=ON
     -DIREE_CMAKE_TRY_FILE=${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.cmake)
+  if(WIN32)
+    list(APPEND _gufo_loom_args
+      -DCMAKE_PROJECT_INCLUDE=${CMAKE_CURRENT_LIST_DIR}/embed/loom_msvc_stl.cmake)
+  endif()
   if(CMAKE_C_COMPILER_LAUNCHER)
     list(APPEND _gufo_loom_args
       -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
@@ -77,7 +83,7 @@ else()
   ExternalProject_Add(gufo_loom_runtime
     URL https://github.com/ROCm/hrx-system/archive/${GUFO_LOOM_HRX_REVISION}.tar.gz
     URL_HASH SHA256=${GUFO_LOOM_HRX_SHA256}
-    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    DOWNLOAD_EXTRACT_TIMESTAMP OFF
     PREFIX "${_gufo_loom_root}"
     SOURCE_DIR "${_gufo_loom_root}/s"
     BINARY_DIR "${_gufo_loom_root}/b"
@@ -88,12 +94,21 @@ else()
     INSTALL_COMMAND ""
     USES_TERMINAL_CONFIGURE ON
     USES_TERMINAL_BUILD ON)
+  # Another hrx-system revision starts from an empty build tree: outputs of
+  # the previous one would otherwise pass as up to date, or stay behind.
+  ExternalProject_Add_Step(gufo_loom_runtime fresh-build-tree
+    COMMAND ${CMAKE_COMMAND} -E rm -rf <BINARY_DIR>
+    COMMAND ${CMAKE_COMMAND} -E make_directory <BINARY_DIR>
+    COMMENT "Emptying the build tree of 'gufo_loom_runtime'"
+    DEPENDEES download
+    DEPENDERS configure)
   # The embedding library's sources are this extension's: rebuild on change.
   ExternalProject_Add_StepDependencies(gufo_loom_runtime build
     ${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.c
     ${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.h)
   ExternalProject_Add_StepDependencies(gufo_loom_runtime configure
-    ${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.cmake)
+    ${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.cmake
+    ${CMAKE_CURRENT_LIST_DIR}/embed/loom_msvc_stl.cmake)
   message(STATUS "loom: building the Loom runtime from hrx-system ${GUFO_LOOM_HRX_REVISION}")
 endif()
 
@@ -104,6 +119,19 @@ if(WIN32)
     VERBATIM)
 endif()
 install(FILES "${GUFO_LOOM_LIBRARY}" DESTINATION ${_gufo_loom_destination})
+if(NOT WIN32)
+  # The Release library has no debug info but a full symbol table (about
+  # 4 MB) that nothing loading it needs: the C API is in .dynsym. The
+  # installed copy drops it, also when the install is not run with --strip;
+  # the build tree's copy, which development builds load, keeps it.
+  if(NOT CMAKE_STRIP)
+    message(FATAL_ERROR "loom: no strip tool (CMAKE_STRIP) for the installed Loom runtime")
+  endif()
+  install(CODE "
+    set(_gufo_loom_installed \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_gufo_loom_destination}/${_gufo_loom_name}\")
+    execute_process(COMMAND \"${CMAKE_STRIP}\" --strip-all \"\${_gufo_loom_installed}\"
+      COMMAND_ERROR_IS_FATAL ANY)")
+endif()
 if(GUFO_LOOM_PC_FOUND)
   set(_gufo_loom_license "${GUFO_LOOM_PC_PREFIX}/share/licenses/loom-runtime/LICENSE")
 else()

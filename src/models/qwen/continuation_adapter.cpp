@@ -361,6 +361,10 @@ bool ContinuationAdapter::HasDecodeFrontier(const cache::Slot& slot) const {
   return state.frontier.token &&
          (state.logits_valid || !state.frontier.logits.empty());
 }
+cache::Rows ContinuationAdapter::CommittedPosition(
+    const cache::Slot& slot) const {
+  return As(slot).position;
+}
 void ContinuationAdapter::BeginPrefill(cache::Slot& slot) {
   auto& state = As(slot);
   state.Stable();
@@ -1048,7 +1052,7 @@ bool ContinuationAdapter::Validate(
   executor.h_last_hidden_.clear();
   executor.last_verification_rows_ = 0;
   executor.last_hidden_offset_ = 0;
-  executor.graph_executor_.Reset();
+  executor.ResetGraphs();
   state.position = metadata.position;
   state.logits_valid = metadata.logits_valid;
   state.verification = false;

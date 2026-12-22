@@ -1,3 +1,4 @@
+#include <gufo/cache_manifest.h>
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
@@ -20,6 +21,7 @@ using namespace gufo::cache;
 namespace fs = std::filesystem;
 namespace {
 std::atomic<int> fail_sync{-1}, fail_write{-1};
+bool fail_manifest_encode = false;
 // Whether a thread other than the test's wrote a file.
 const auto main_thread = std::this_thread::get_id();
 std::atomic<bool> helper_wrote{};
@@ -469,6 +471,7 @@ void RecoveryAndUnknowns() {
   assert(pin);
   store.ReclaimOrphans();
   store.WaitForReclamation();
+  store.CheckClaimsForTesting();
   CheckPublished(store, dir.path);
   assert(fs::exists(chunks / "notes") &&
          fs::is_directory(chunks / DiskFileName(Id(200))));
@@ -495,12 +498,114 @@ void LedgerFailures() {
           assert(Managed(dir.path) == 0);
         }
         local.ClearFaults();
+        // A publication that failed partway through claim registration must
+        // leave no row behind: the cross-check reads the table against the
+        // entries the store kept.
+        store.CheckClaimsForTesting();
       }
       assert(local.Snapshot().ram_bytes == 0);
       if (completed)
         break;
     }
     assert(completed);
+  }
+}
+void StreamedManifestAdmissionAndRetry() {
+  Fixture f;
+  const auto encoded = EncodeManifest(f.manifest);
+  std::size_t total = encoded.size();
+  std::size_t reads = 0;
+  bool fail_after_read = false;
+  std::vector<DiskWriteSource> sources;
+  for (const auto& buffer : f.buffers) {
+    total += buffer.bytes.size();
+    sources.push_back({buffer.private_file, buffer.file, buffer.bytes.size(),
+                       [&, bytes = buffer.bytes](std::uint64_t offset,
+                                                 std::span<std::uint8_t> dest) {
+                         ++reads;
+                         std::ranges::copy(bytes.subspan(offset, dest.size()),
+                                           dest.begin());
+                         fail_manifest_encode = fail_after_read;
+                       },
+                       1});
+  }
+  std::array<std::uint8_t, 4> staging{};
+  for (auto mode : {DiskTokenStorage::kManifest, DiskTokenStorage::kSeparate}) {
+    Directory dir;
+    ResourceLedger local{{1ULL << 32, 1ULL << 32, 0, 0}};
+    {
+      DiskStore store(local, dir.path, total - 1, mode);
+      reads = 0;
+      bool refused = false;
+      try {
+        (void)store.PublishStream(Id(100), f.manifest, sources, staging);
+      } catch (const DiskCapacityExhausted&) {
+        refused = true;
+      }
+      assert(refused && reads == 0 && Managed(dir.path) == 0);
+    }
+    std::size_t owned = 0;
+    {
+      DiskStore store(local, dir.path, total, mode);
+      // The first attempt grows the entry index. Its capacity stays charged
+      // until close, but a second failure must retain no additional storage.
+      std::size_t after_failure{};
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        reads = 0;
+        fail_after_read = true;
+        bool failed = false;
+        try {
+          (void)store.PublishStream(Id(100), f.manifest, sources, staging);
+        } catch (const std::bad_alloc&) {
+          failed = true;
+        }
+        fail_manifest_encode = false;
+        fail_after_read = false;
+        assert(failed && reads > 0 && store.Entries().empty());
+        assert(store.OwnedManifestBytes() == 0);
+        assert(store.Stats().managed_bytes == 0 && Managed(dir.path) == 0);
+        const auto snapshot = local.Snapshot();
+        assert(std::ranges::all_of(snapshot.reserved_bytes,
+                                   [](auto bytes) { return bytes == 0; }));
+        if (attempt)
+          assert(snapshot.ram_bytes == after_failure);
+        after_failure = snapshot.ram_bytes;
+        store.CheckClaimsForTesting();
+      }
+      // A failure after rename can leave the entire budget in orphans.
+      // If the next job's sweep fails, it must consume none of its inputs.
+      store.SetCrashHook([](DiskPublicationStep step) {
+        if (step == DiskPublicationStep::kManifestRenamed)
+          throw std::runtime_error("injected manifest barrier failure");
+      });
+      auto publish = [&] {
+        (void)store.PublishStream(Id(100), f.manifest, sources, staging);
+      };
+      Reject(publish);
+      store.SetCrashHook({});
+      assert(store.Entries().empty() && Managed(dir.path) == total);
+      reads = 0;
+      fail_sync = 0;
+      Reject(publish);
+      fail_sync = -1;
+      assert(reads == 0 && store.Entries().empty());
+      publish();
+      assert(reads > 0);
+      assert(store.Stats().managed_bytes == total &&
+             Managed(dir.path) == total);
+      assert(store.Entries().size() == 1 &&
+             store.Entries()[0].TokenCount() == f.manifest.tokens.size());
+      owned = store.OwnedManifestBytes();
+      store.CheckClaimsForTesting();
+      CheckPublished(store, dir.path);
+    }
+    assert(local.Snapshot().ram_bytes == 0);
+    DiskStore reopened(local, dir.path, total, mode);
+    assert(reopened.Entries().size() == 1 &&
+           reopened.OwnedManifestBytes() == owned);
+    assert(reopened.Entries()[0].TokenCount() == f.manifest.tokens.size());
+    reopened.CheckClaimsForTesting();
+    CheckPublished(reopened, dir.path);
   }
 }
 void WriterEviction() {
@@ -808,6 +913,15 @@ void Failures() {
   CheckPublished(store, dir.path);
 }
 }  // namespace
+extern "C" GufoCacheStatus __real_gufo_cache_manifest_encode(
+    const GufoCacheManifest*, GufoCacheBufferFn, void*);
+extern "C" GufoCacheStatus __wrap_gufo_cache_manifest_encode(
+    const GufoCacheManifest* manifest, GufoCacheBufferFn buffer,
+    void* context) {
+  if (fail_manifest_encode)
+    return GUFO_CACHE_NO_MEMORY;
+  return __real_gufo_cache_manifest_encode(manifest, buffer, context);
+}
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd) {
   auto count = fail_sync.load();
@@ -904,5 +1018,6 @@ int main() {
   RejectedStartupBarrier();
   RecoveryAndUnknowns();
   LedgerFailures();
+  StreamedManifestAdmissionAndRetry();
   IoOrderingAndShortWrites();
 }

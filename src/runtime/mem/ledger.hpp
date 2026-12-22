@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -81,6 +83,11 @@ public:
   /// the cache borrow outstanding state.
   void EnableLending() noexcept {
     lending_.store(true, std::memory_order_relaxed);
+  }
+  /// Tests only: clears the lending capability so tests can restore process
+  /// state.
+  void DisableLending() noexcept {
+    lending_.store(false, std::memory_order_relaxed);
   }
   [[nodiscard]] bool LendingEnabled() const noexcept {
     return lending_.load(std::memory_order_relaxed);
@@ -175,6 +182,16 @@ private:
   std::atomic<bool> lending_{false};
 };
 
+/// Borrowable state a host can back from `available` memory above `floor`.
+[[nodiscard]] inline std::size_t BorrowableAboveFreeFloor(
+    std::size_t borrowable, std::uint64_t available,
+    std::uint64_t floor) noexcept {
+  if (borrowable == 0 || available <= floor)
+    return 0;
+  return static_cast<std::size_t>(
+      std::min<std::uint64_t>(borrowable, available - floor));
+}
+
 /// `available` less the state the host has promised but not committed.
 [[nodiscard]] inline std::uint64_t LessOutstanding(
     std::uint64_t available) noexcept {
@@ -205,10 +222,44 @@ private:
 [[nodiscard]] std::optional<std::uint64_t> ParseBuddyinfoPageBlocks(
     std::string_view buddyinfo);
 
+/// Default host RAM the cache leaves to the OS and other processes.
+inline constexpr std::uint64_t kDefaultHostReserveBytes = std::uint64_t{4}
+                                                          << 30;
+namespace detail {
+// The reserve changes at startup. Keep its presence and all 64 value bits
+// together so readers also see a coherent setting during reconfiguration.
+struct HostReserve {
+  std::mutex mutex;
+  std::optional<std::uint64_t> bytes;
+};
+inline HostReserve& ConfiguredHostReserve() noexcept {
+  static HostReserve reserve;
+  return reserve;
+}
+}  // namespace detail
+[[nodiscard]] inline bool HostReserveConfigured() noexcept {
+  auto& reserve = detail::ConfiguredHostReserve();
+  const std::lock_guard lock(reserve.mutex);
+  return reserve.bytes.has_value();
+}
+[[nodiscard]] inline std::uint64_t HostReserveBytes() noexcept {
+  auto& reserve = detail::ConfiguredHostReserve();
+  const std::lock_guard lock(reserve.mutex);
+  return reserve.bytes.value_or(kDefaultHostReserveBytes);
+}
+/// Sets the process reserve before a model loads. Nullopt restores the default.
+inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
+  auto& reserve = detail::ConfiguredHostReserve();
+  const std::lock_guard lock(reserve.mutex);
+  reserve.bytes = bytes;
+}
+
 /// Free pages state memory leaves while serving: the background floor plus
-/// 4 GiB. Disk-tier writes fill free pages with page cache (7-8 GB in a
-/// round of four agents), and with 7-9 GB free the kernel's page migration
-/// evicted the GPU queues for about 1 s per round (11-15 GB free: none).
+/// the larger of 4 GiB and HostReserveBytes(). A smaller reserve keeps the
+/// 4 GiB: the floor guards free pages against compaction, not the reserve.
+/// Disk-tier writes fill free pages with page cache (7-8 GB in a round of four
+/// agents), and with 7-9 GB free the kernel's page migration evicted the GPU
+/// queues for about 1 s per round (11-15 GB free: none).
 [[nodiscard]] std::uint64_t HostFreeFloorBytes();
 
 /// Whether `bytes` of 2 MiB pages can be made from free blocks as they are:
@@ -223,13 +274,53 @@ private:
 /// platform's physical-available figure. Not reduced by outstanding state.
 [[nodiscard]] std::uint64_t HostAvailableBytes();
 
+/// Borrowable state that host memory above HostFreeFloorBytes() can back
+/// with state pages at load, and the floor measured with it. Zero without
+/// lending or below the floor.
+struct UsableBorrow {
+  std::size_t bytes{};
+  std::uint64_t host_free_floor_bytes{};
+};
+[[nodiscard]] UsableBorrow UsableBorrowForHost(std::size_t borrowable);
+
+/// Tests only. While one is alive on a thread, HostAvailableBytes() and
+/// HostFreeFloorBytes() on that thread return these figures instead of
+/// reading the host; other threads are unaffected.
+class HostBudgetTesting {
+public:
+  HostBudgetTesting(std::uint64_t available_bytes,
+                    std::uint64_t free_floor_bytes) noexcept;
+  ~HostBudgetTesting();
+  HostBudgetTesting(const HostBudgetTesting&) = delete;
+  HostBudgetTesting& operator=(const HostBudgetTesting&) = delete;
+  std::uint64_t available_bytes;
+  std::uint64_t free_floor_bytes;
+
+private:
+  const HostBudgetTesting* previous_;
+};
+
+/// The counter `name` from /proc/vmstat text, e.g. "workingset_refault_file".
+[[nodiscard]] std::optional<std::uint64_t> ParseVmstatCounter(
+    std::string_view vmstat, std::string_view name);
+
+/// Bytes of file pages the kernel read back soon after evicting them
+/// (workingset_refault_file times the page size), cumulative since boot.
+/// Reclaim that evicts page cache still in use shows up here within a
+/// second or two; cache no one reads again never does. Empty without
+/// /proc/vmstat.
+[[nodiscard]] std::optional<std::uint64_t> HostRefaultedFileBytes();
+
 /// Free host memory below which no 2 MiB page is created in the background.
 /// Creating order-9 pages with a few GiB free forces direct compaction, and
 /// every compaction pass that touches GPU-visible pages evicts all of the
 /// process's GPU queues: prefill ran 10-100x slower for seconds at a time
 /// with 3.3 GB free on a 125 GB host. One sixteenth of RAM, 4-8 GiB.
-[[nodiscard]] std::uint64_t BackgroundFloorBytes(
-    std::uint64_t total_bytes) noexcept;
+[[nodiscard]] inline std::uint64_t BackgroundFloorBytes(
+    std::uint64_t total_bytes) noexcept {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+  return std::clamp<std::uint64_t>(total_bytes / 16, 4 * kGiB, 8 * kGiB);
+}
 
 /// BackgroundFloorBytes() of this host's physical memory.
 [[nodiscard]] std::uint64_t HostFloorBytes();
@@ -241,8 +332,12 @@ private:
 /// out first, and borrowed pages are pages graphs and scratch allocations
 /// cannot get (measured: 100 GiB heap on 128 GiB, Flash-Next graph
 /// instantiation out of memory with 18 MB of heap left).
-[[nodiscard]] bool HeapCoversHost(std::uint64_t heap_total_bytes,
-                                  std::uint64_t host_total_bytes) noexcept;
+[[nodiscard]] inline bool HeapCoversHost(
+    std::uint64_t heap_total_bytes, std::uint64_t host_total_bytes) noexcept {
+  return host_total_bytes != 0 &&
+         heap_total_bytes + BackgroundFloorBytes(host_total_bytes) >=
+             host_total_bytes;
+}
 
 }  // namespace gufo::mem
 

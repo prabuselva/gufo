@@ -53,18 +53,20 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "BUILD_TESTING": "OFF",
-        "ENGINE_ENABLE_HIP": "ON"
+        "ENGINE_ENABLE_HIP": "ON",
+        "GUFO_DEVICE_DEBUG_INFO": "OFF"
       }
     },
     {
       "name": "release",
       "displayName": "Release",
-      "description": "Production gfx1151 build; same optimization as the Nix package",
+      "description": "Production RDNA 3.5 build; same optimization as the Nix package",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "BUILD_TESTING": "OFF",
-        "ENGINE_ENABLE_HIP": "ON"
+        "ENGINE_ENABLE_HIP": "ON",
+        "GUFO_DEVICE_DEBUG_INFO": "OFF"
       }
     },
     {
@@ -92,7 +94,7 @@
     },
     {
       "name": "gpu-test",
-      "displayName": "gfx1151 GPU Tests",
+      "displayName": "RDNA 3.5 GPU Tests",
       "description": "Optimized correctness build with debug symbols and active test assertions",
       "inherits": "base",
       "cacheVariables": {
@@ -131,15 +133,8 @@
     },
     {
       "name": "gpu-test",
-      "displayName": "gfx1151 GPU Tests",
+      "displayName": "RDNA 3.5 GPU Tests",
       "configurePreset": "gpu-test"
-    },
-    {
-      "name": "pr",
-      "configurePreset": "cpu-test",
-      "targets": [
-        "check-pr"
-      ]
     }
   ],
   "testPresets": [
@@ -165,8 +160,39 @@
       }
     },
     {
+      "name": "cpu-ci-base",
+      "hidden": true,
+      "description": "Every registered CPU test except the H3 qualification tools and the model-backed serving benchmark",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "exclude": {
+          "label": "h3-qualification",
+          "name": "^serving_bench_test$"
+        }
+      },
+      "execution": {
+        "jobs": 4,
+        "timeout": 180,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "cpu-ci",
+      "displayName": "All CPU Tests",
+      "inherits": "cpu-ci-base",
+      "configurePreset": "cpu-test"
+    },
+    {
+      "name": "windows-cpu-ci",
+      "displayName": "All Windows CPU Tests",
+      "inherits": "cpu-ci-base",
+      "configurePreset": "windows-cpu-test"
+    },
+    {
       "name": "gpu-full",
-      "displayName": "All gfx1151 GPU Tests",
+      "displayName": "All RDNA 3.5 GPU Tests",
       "configurePreset": "gpu-test",
       "output": {
         "outputOnFailure": true
@@ -174,7 +200,7 @@
     },
     {
       "name": "gpu-fast",
-      "displayName": "Fast gfx1151 GPU Tests",
+      "displayName": "Fast RDNA 3.5 GPU Tests",
       "configurePreset": "gpu-test",
       "output": {
         "outputOnFailure": true
@@ -182,19 +208,6 @@
       "filter": {
         "exclude": {
           "label": "slow|external-model"
-        }
-      }
-    },
-    {
-      "name": "deepseek-gpu",
-      "displayName": "DeepSeek V4 Flash Checks",
-      "configurePreset": "gpu-test",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "ds4"
         }
       }
     },

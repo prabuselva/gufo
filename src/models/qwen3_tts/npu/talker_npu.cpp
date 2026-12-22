@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +19,8 @@
 #include "gufo/ext/families/qwen/npu/qwen3_decoder.hpp"
 #include "src/models/qwen3_tts/loader.hpp"
 #include "src/models/qwen3_tts/npu/npu_common.hpp"
+#include "src/models/qwen3_tts/npu/predictor_cpu.hpp"
+#include "src/models/qwen3_tts/prefix_cache.hpp"
 #include "src/models/qwen3_tts/prompt.hpp"
 #include "src/models/qwen3_tts/sampling.hpp"
 #include "src/models/qwen3_tts/tensor.hpp"
@@ -258,10 +261,43 @@ struct Stack {
 }  // namespace
 
 struct TalkerNpuRuntime::Impl {
+  static constexpr std::size_t kMaxCachedReferenceCodecs = 8;
+  // Embeddings take 8 KiB a reference frame on 1.7B; cap the sum so a few
+  // long references cannot pin unbounded host memory.
+  static constexpr std::size_t kMaxCachedReferenceCodecBytes = 64UL << 20U;
+  static constexpr std::size_t kMaxKvSnapshots = 4;
+  static constexpr std::size_t kMaxSnapshotTokens = 256;
+  static constexpr std::size_t kSnapshotShareThreshold = 12;
+  static constexpr std::size_t kMinSuffixRows = 4;
+
+  struct ReferenceCodecCacheEntry {
+    std::size_t frames{0};
+    std::vector<std::uint32_t> codes;
+    std::vector<float> embeddings;
+  };
+
+  struct KvPrefixSnapshot {
+    std::vector<float> prompt_embeddings;
+    std::size_t tokens{0};
+    std::vector<std::uint16_t> key_bf16;
+    std::vector<std::uint16_t> value_bf16;
+  };
+
   LoadResult model;
   Engine engine;
   std::size_t maximum_tokens{};
   std::size_t talker_tokens{};
+  std::vector<float> cached_prompt_embeddings;
+  std::size_t cached_cpu_kv_tokens{};
+  std::size_t cached_exact_tokens{};
+  std::vector<float> cached_exact_logits;
+  std::vector<float> cached_exact_last_hidden;
+  std::vector<float> cached_exact_projected0;
+  std::vector<std::unique_ptr<KvPrefixSnapshot>> kv_snapshots;
+  std::vector<float> special_embeddings_cache;
+  std::vector<float> codec_pad_embedding_cache;
+  std::vector<float> reference_bos_embedding_cache;
+  std::vector<ReferenceCodecCacheEntry> reference_codec_cache;
   Stack talker, predictor;
   // [codec_head; small_to_mtp_projection] on the talker output.
   CpuQ8 head;
@@ -286,8 +322,11 @@ struct TalkerNpuRuntime::Impl {
   // The talker's decode steps on the fused NPU program (one dispatch per
   // token) when its shape fits; CPU products otherwise.
   gufo::npu::Qwen3Decoder fused;
-  // The code predictor on the same program (no context switch per frame);
-  // empty when the design or the model shape does not fit (CPU fallback).
+  // The code predictor on four CPU threads, four times as fast as on the
+  // NPU; empty without AVX-512 VNNI.
+  std::unique_ptr<CpuPredictor> cpu_predictor;
+  // Otherwise on the same program (no context switch per frame); empty when
+  // the design or the model shape does not fit (slower CPU fallback).
   gufo::npu::Qwen3Decoder fused_predictor;
   bool skip_talker_decode{};
 
@@ -396,6 +435,57 @@ struct TalkerNpuRuntime::Impl {
     fused.SetRopeTheta(tc.rope_theta);
   }
 
+  // The code predictor's layers and heads in cpu_predictor, when it fits.
+  template<typename Config>
+  void LoadCpuPredictor(const Config& pc, std::size_t code_groups) {
+    using Cpu = CpuPredictor;
+    if (!Cpu::Supported() || pc.hidden_size != std::uint32_t(Cpu::kHidden) ||
+        pc.intermediate_size != std::uint32_t(Cpu::kInner) ||
+        pc.num_attention_heads != std::uint32_t(Cpu::kHeads) ||
+        pc.num_key_value_heads != std::uint32_t(Cpu::kKvHeads) ||
+        pc.head_dim != std::uint32_t(Cpu::kHeadDim) ||
+        pc.vocab_size % 16 != 0 || code_groups < 2 ||
+        code_groups > std::size_t(Cpu::kCapacity))
+      return;
+    auto bf = [&](const std::string& n) {
+      return reinterpret_cast<const std::uint16_t*>(Find(n).data);
+    };
+    std::unique_ptr<Cpu> out;
+    try {
+      out = std::make_unique<Cpu>(
+          int(pc.num_hidden_layers), int(code_groups) - 1, int(pc.vocab_size),
+          pc.rms_norm_eps, pc.rope_theta, Cpu::kThreads);
+    } catch (const std::exception& e) {
+      // Usually a thread that could not start; the NPU predictor takes over.
+      std::fprintf(stderr,
+                   "qwen3-tts npu: CPU code predictor unavailable (%s); "
+                   "decoding it on the NPU\n",
+                   e.what());
+      return;
+    }
+    for (std::uint32_t l = 0; l < pc.num_hidden_layers; ++l) {
+      const std::string p =
+          "talker.code_predictor.model.layers." + std::to_string(l) + ".";
+      const std::vector<float> n1 = Vector(p + "input_layernorm.weight"),
+                               n2 = Vector(p +
+                                           "post_attention_layernorm.weight"),
+                               qn = Vector(p + "self_attn.q_norm.weight"),
+                               kn = Vector(p + "self_attn.k_norm.weight");
+      out->SetLayer(
+          int(l),
+          {bf(p + "self_attn.q_proj.weight"), bf(p + "self_attn.k_proj.weight"),
+           bf(p + "self_attn.v_proj.weight"), bf(p + "self_attn.o_proj.weight"),
+           bf(p + "mlp.gate_proj.weight"), bf(p + "mlp.up_proj.weight"),
+           bf(p + "mlp.down_proj.weight"), n1.data(), n2.data(), qn.data(),
+           kn.data()});
+    }
+    for (std::size_t h = 0; h + 1 < code_groups; ++h)
+      out->SetHead(int(h), bf("talker.code_predictor.lm_head." +
+                              std::to_string(h) + ".weight"));
+    out->SetFinalNorm(Vector("talker.code_predictor.model.norm.weight").data());
+    cpu_predictor = std::move(out);
+  }
+
   // The code predictor's 5 layers and 15 heads on the talker's program.
   template<typename Config>
   void LoadFusedPredictor(const Config& pc, std::size_t code_groups) {
@@ -494,9 +584,11 @@ struct TalkerNpuRuntime::Impl {
     skip_talker_decode = bool(fused);
     LoadStack(&talker, "talker.model.layers.", tc.num_hidden_layers, true);
     skip_talker_decode = false;
+    LoadCpuPredictor(pc, tc.num_code_groups);
     if (fused) {
       LoadFused(tc);
-      LoadFusedPredictor(pc, tc.num_code_groups);
+      if (!cpu_predictor)
+        LoadFusedPredictor(pc, tc.num_code_groups);
     }
     predictor.hidden = pc.hidden_size;
     predictor.inner = pc.intermediate_size;
@@ -507,7 +599,7 @@ struct TalkerNpuRuntime::Impl {
     predictor.eps = pc.rms_norm_eps;
     predictor.theta = pc.rope_theta;
     predictor.final_norm = Vector("talker.code_predictor.model.norm.weight");
-    if (!fused_predictor)
+    if (!cpu_predictor && !fused_predictor)
       LoadStack(&predictor, "talker.code_predictor.model.layers.",
                 pc.num_hidden_layers, false);
     head = MakeCpuQ8(
@@ -521,7 +613,7 @@ struct TalkerNpuRuntime::Impl {
                          Parts({"talker.text_projection.linear_fc2.weight"}));
     text_fc1_bias = Vector("talker.text_projection.linear_fc1.bias");
     text_fc2_bias = Vector("talker.text_projection.linear_fc2.bias");
-    if (!fused_predictor)
+    if (!cpu_predictor && !fused_predictor)
       for (std::uint32_t g = 0; g + 1 < tc.num_code_groups; ++g)
         predictor_heads.push_back(
             MakeCpuQ8(Parts({"talker.code_predictor.lm_head." +
@@ -635,16 +727,138 @@ struct TalkerNpuRuntime::Impl {
     return out;
   }
 
+  void EnsureStaticPromptEmbeddings() {
+    if (!special_embeddings_cache.empty())
+      return;
+    const auto& config = model.config;
+    const auto& tc = config.talker;
+    const std::array<std::uint32_t, 3> special_ids{config.tts_bos_token_id,
+                                                   config.tts_eos_token_id,
+                                                   config.tts_pad_token_id};
+    // Fill all three or none: the guard above tests only the first.
+    std::vector<float> special = ProjectText(special_ids);
+    const std::array<std::uint32_t, 1> codec_pad{tc.codec_pad_id};
+    std::vector<float> pad = LookupCodec(codec_pad);
+    const std::array<std::uint32_t, 1> reference_bos{tc.codec_bos_id};
+    std::vector<float> bos = LookupCodec(reference_bos);
+    codec_pad_embedding_cache = std::move(pad);
+    reference_bos_embedding_cache = std::move(bos);
+    special_embeddings_cache = std::move(special);
+  }
+
+  const std::vector<float>& GetOrBuildReferenceCodecEmbeddings(
+      std::span<const std::uint32_t> codes, std::size_t frames) {
+    if (ReferenceCodecCacheEntry* hit =
+            MruFind(reference_codec_cache, [&](const auto& entry) {
+              return entry.frames == frames &&
+                     std::ranges::equal(entry.codes, codes);
+            })) {
+      return hit->embeddings;
+    }
+    const auto& config = model.config;
+    const auto& tc = config.talker;
+    for (std::size_t f = 0; f < frames; ++f) {
+      const auto frame_codes =
+          codes.subspan(f * tc.num_code_groups, tc.num_code_groups);
+      for (std::size_t g = 0; g < frame_codes.size(); ++g) {
+        const std::uint32_t vocabulary =
+            g == 0 ? tc.vocab_size : config.code_predictor.vocab_size;
+        if (frame_codes[g] >= vocabulary)
+          throw std::out_of_range(
+              "Qwen3-TTS reference codec token is out of range");
+      }
+    }
+    ReferenceCodecCacheEntry entry;
+    entry.frames = frames;
+    entry.codes.assign(codes.begin(), codes.end());
+    entry.embeddings = ReferenceCodecEmbeddings(codes, frames);
+    return MruInsert(reference_codec_cache, std::move(entry),
+                     kMaxCachedReferenceCodecs, kMaxCachedReferenceCodecBytes,
+                     [](const ReferenceCodecCacheEntry& cached) {
+                       return (cached.codes.size() * sizeof(std::uint32_t)) +
+                              (cached.embeddings.size() * sizeof(float));
+                     })
+        .embeddings;
+  }
+
+  void RestoreKvSnapshot(const KvPrefixSnapshot& snap,
+                         std::size_t copy_tokens) {
+    const std::size_t heads = talker.layers.size() * talker.kv_heads;
+    UnpackKvPrefixBf16(snap.key_bf16.data(), talker.key_cache.data(), heads,
+                       talker.capacity, snap.tokens, copy_tokens,
+                       talker.head_dim);
+    UnpackKvPrefixBf16(snap.value_bf16.data(), talker.value_cache.data(), heads,
+                       talker.capacity, snap.tokens, copy_tokens,
+                       talker.head_dim);
+    if (fused)
+      HandOff(0, copy_tokens);
+  }
+
+  void SaveKvSnapshot(std::span<const float> prompt_embeddings,
+                      std::size_t valid_cpu_tokens) {
+    const std::size_t snap_tokens =
+        std::min(valid_cpu_tokens, kMaxSnapshotTokens);
+    if (snap_tokens == 0)
+      return;
+    const std::size_t layers = talker.layers.size(), kvh = talker.kv_heads,
+                      cap = talker.capacity, hd = talker.head_dim;
+    auto slot = kv_snapshots.end();
+    std::size_t best_shared = kSnapshotShareThreshold - 1;
+    for (auto it = kv_snapshots.begin(); it != kv_snapshots.end(); ++it) {
+      const std::size_t shared = CommonPrefixRows(
+          prompt_embeddings, snap_tokens, (*it)->prompt_embeddings,
+          (*it)->tokens, talker.hidden);
+      if (shared > best_shared) {
+        best_shared = shared;
+        slot = it;
+      }
+    }
+    if (slot != kv_snapshots.end() &&
+        ((best_shared == snap_tokens && (*slot)->tokens == snap_tokens) ||
+         (best_shared >= kSnapshotShareThreshold &&
+          (*slot)->tokens >= best_shared &&
+          best_shared < std::min(snap_tokens, (*slot)->tokens)))) {
+      if (slot != kv_snapshots.begin())
+        std::rotate(kv_snapshots.begin(), slot, slot + 1);
+      return;
+    }
+    std::unique_ptr<KvPrefixSnapshot> target;
+    if (slot != kv_snapshots.end()) {
+      target = std::move(*slot);
+      kv_snapshots.erase(slot);
+    } else if (kv_snapshots.size() >= kMaxKvSnapshots) {
+      target = std::move(kv_snapshots.back());
+      kv_snapshots.pop_back();
+    } else {
+      target = std::make_unique<KvPrefixSnapshot>();
+    }
+    target->prompt_embeddings.assign(
+        prompt_embeddings.begin(),
+        prompt_embeddings.begin() +
+            static_cast<std::ptrdiff_t>(snap_tokens * talker.hidden));
+    target->tokens = snap_tokens;
+    const std::size_t total_elems = layers * kvh * snap_tokens * hd;
+    target->key_bf16.resize(total_elems);
+    target->value_bf16.resize(total_elems);
+    PackKvPrefixBf16(talker.key_cache.data(), target->key_bf16.data(),
+                     layers * kvh, cap, snap_tokens, hd);
+    PackKvPrefixBf16(talker.value_cache.data(), target->value_bf16.data(),
+                     layers * kvh, cap, snap_tokens, hd);
+    kv_snapshots.insert(kv_snapshots.begin(), std::move(target));
+  }
+
   // Runs the talker over `rows` input embeddings; returns the codec logits
   // and the final hidden state of the last row.
-  void TalkerStep(std::vector<float> x, std::size_t rows,
-                  std::vector<float>* logits, std::vector<float>* last_hidden,
-                  std::vector<float>* projected_hidden) {
+  std::size_t TalkerStep(std::vector<float> x, std::size_t rows,
+                         std::vector<float>* logits,
+                         std::vector<float>* last_hidden,
+                         std::vector<float>* projected_hidden) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t h = talker.hidden;
     const std::size_t vocab = model.config.talker.vocab_size,
                       ph = predictor.hidden;
     std::vector<float> out(vocab + ph);
+    std::size_t cpu_kv_end = talker_tokens;
     if (fused) {
       // Prefill all but the last row on BfpGemm (when there are enough rows
       // for it), then each remaining row on the fused program.
@@ -653,6 +867,7 @@ struct TalkerNpuRuntime::Impl {
         talker.Forward(engine, x.data(), rows - 1, talker_tokens);
         HandOff(talker_tokens, rows - 1);
         talker_tokens += rows - 1;
+        cpu_kv_end = talker_tokens;
         done = rows - 1;
       }
       for (std::size_t r = done; r < rows; ++r) {
@@ -672,6 +887,7 @@ struct TalkerNpuRuntime::Impl {
     } else {
       talker.Forward(engine, x.data(), rows, talker_tokens);
       talker_tokens += rows;
+      cpu_kv_end = talker_tokens;
       last_hidden->assign(talker.norm.end() - std::ptrdiff_t(h),
                           talker.norm.end());
       Gemv(head, last_hidden->data(), 1, out.data());
@@ -685,6 +901,7 @@ struct TalkerNpuRuntime::Impl {
     talker_ms += std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - t0)
                      .count();
+    return cpu_kv_end;
   }
 
   // Expands one first code into the frame's 16 codes.
@@ -699,6 +916,34 @@ struct TalkerNpuRuntime::Impl {
     std::copy_n(projected.data() + std::size_t(first_code) * ph, ph,
                 x.begin() + std::ptrdiff_t(ph));
     std::vector<float> logits(codes);
+    if (cpu_predictor) {
+      // The projected talker hidden and the first code's embedding together,
+      // then one code at a time; head g gives code g + 1.
+      const std::size_t steps = model.config.talker.num_code_groups - 1;
+      cpu_predictor->Frame([&] {
+        const float* row = x.data();
+        for (std::size_t g = 0; g < steps; ++g) {
+          cpu_predictor->Run(row, g == 0 ? 2 : 1, g == 0 ? 0 : int(g) + 1,
+                             int(g), logits.data());
+          candidate_scratch.clear();
+          for (std::uint32_t t = 0; t < codes; ++t)
+            candidate_scratch.push_back({t, Bf16(logits[t])});
+          const std::uint32_t code =
+              sampling_rng != nullptr
+                  ? SampleCodec(candidate_scratch, predictor_top_k,
+                                predictor_top_p, predictor_temperature,
+                                sampling_rng)
+                  : SampleCodec(candidate_scratch, 0, 1.0F, 1.0F, nullptr);
+          frame.push_back(code);
+          if (g + 1 < steps)
+            row = projected.data() + ((g + 1) * codes + code) * ph;
+        }
+      });
+      predictor_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+      return frame;
+    }
     if (fused_predictor) {
       // One dispatch per position on the NPU: the projected talker hidden at
       // 0, then each code's projected embedding; head g gives code g + 1.
@@ -850,10 +1095,8 @@ bool TalkerNpuRuntime::BuildConditionedPrompt(
       codec_ids.push_back(*speaker_token);
     codec_ids.push_back(talker.codec_pad_id);
     codec_ids.push_back(talker.codec_bos_id);
-    const std::array<std::uint32_t, 3> special_ids{config.tts_bos_token_id,
-                                                   config.tts_eos_token_id,
-                                                   config.tts_pad_token_id};
-    const std::vector<float> special = impl_->ProjectText(special_ids);
+    impl_->EnsureStaticPromptEmbeddings();
+    const std::vector<float>& special = impl_->special_embeddings_cache;
     const std::size_t hidden = talker.hidden_size;
     const std::span<const float> tts_bos(special.data(), hidden);
     const std::span<const float> tts_eos(special.data() + hidden, hidden);
@@ -865,9 +1108,8 @@ bool TalkerNpuRuntime::BuildConditionedPrompt(
     const std::vector<float> codec = impl_->LookupCodec(codec_ids);
     const auto text_ids = input_ids.subspan(3, input_ids.size() - 8);
     const std::vector<float> text = impl_->ProjectText(text_ids);
-    const std::array<std::uint32_t, 1> codec_pad{talker.codec_pad_id};
-    const std::vector<float> codec_pad_embedding =
-        impl_->LookupCodec(codec_pad);
+    const std::vector<float>& codec_pad_embedding =
+        impl_->codec_pad_embedding_cache;
     const NonIclPromptInput prompt_input{
         .hidden_size = hidden,
         .instruction = instruction,
@@ -934,10 +1176,8 @@ bool TalkerNpuRuntime::BuildVoiceClonePrompt(
       codec_ids = {talker.codec_think_id, talker.codec_think_bos_id,
                    language_id->second, talker.codec_think_eos_id};
     }
-    const std::array<std::uint32_t, 3> special_ids{config.tts_bos_token_id,
-                                                   config.tts_eos_token_id,
-                                                   config.tts_pad_token_id};
-    const std::vector<float> special = impl_->ProjectText(special_ids);
+    impl_->EnsureStaticPromptEmbeddings();
+    const std::vector<float>& special = impl_->special_embeddings_cache;
     const std::size_t hidden = talker.hidden_size;
     const std::span<const float> tts_bos(special.data(), hidden);
     const std::span<const float> tts_eos(special.data() + hidden, hidden);
@@ -955,9 +1195,8 @@ bool TalkerNpuRuntime::BuildVoiceClonePrompt(
         input.input_ids.subspan(3, input.input_ids.size() - 8);
     if (!input.icl_mode) {
       const std::vector<float> text = impl_->ProjectText(target_ids);
-      const std::array<std::uint32_t, 1> codec_pad{talker.codec_pad_id};
-      const std::vector<float> codec_pad_embedding =
-          impl_->LookupCodec(codec_pad);
+      const std::vector<float>& codec_pad_embedding =
+          impl_->codec_pad_embedding_cache;
       const NonIclPromptInput prompt_input{
           .hidden_size = hidden,
           .instruction = {},
@@ -979,21 +1218,10 @@ bool TalkerNpuRuntime::BuildVoiceClonePrompt(
       combined_ids.insert(combined_ids.end(), target_ids.begin(),
                           target_ids.end());
       const std::vector<float> combined_text = impl_->ProjectText(combined_ids);
-      const std::array<std::uint32_t, 1> reference_bos{talker.codec_bos_id};
-      std::vector<float> reference_codec = impl_->LookupCodec(reference_bos);
-      for (std::size_t f = 0; f < input.reference_frames; ++f) {
-        const auto codes = input.reference_codes.subspan(
-            f * talker.num_code_groups, talker.num_code_groups);
-        for (std::size_t g = 0; g < codes.size(); ++g) {
-          const std::uint32_t vocabulary =
-              g == 0 ? talker.vocab_size : config.code_predictor.vocab_size;
-          if (codes[g] >= vocabulary)
-            throw std::out_of_range(
-                "Qwen3-TTS reference codec token is out of range");
-        }
-      }
-      const std::vector<float> frames = impl_->ReferenceCodecEmbeddings(
-          input.reference_codes, input.reference_frames);
+      std::vector<float> reference_codec = impl_->reference_bos_embedding_cache;
+      const std::vector<float>& frames =
+          impl_->GetOrBuildReferenceCodecEmbeddings(input.reference_codes,
+                                                    input.reference_frames);
       reference_codec.insert(reference_codec.end(), frames.begin(),
                              frames.end());
       const IclPromptInput prompt_input{
@@ -1072,10 +1300,71 @@ bool TalkerNpuRuntime::Generate(
     };
     if (cancelled())
       return false;
-    m.talker_tokens = 0;
     std::vector<float> logits, last_hidden, projected0;
-    m.TalkerStep(prompt.embeddings, prompt.tokens, &logits, &last_hidden,
-                 &projected0);
+    const std::size_t exact_match =
+        m.cached_exact_tokens == prompt.tokens
+            ? CommonPrefixRows(prompt.embeddings, prompt.tokens,
+                               m.cached_prompt_embeddings,
+                               m.cached_exact_tokens, config.hidden_size)
+            : 0;
+    if (exact_match == prompt.tokens) {
+      m.talker_tokens = prompt.tokens;
+      logits = m.cached_exact_logits;
+      last_hidden = m.cached_exact_last_hidden;
+      projected0 = m.cached_exact_projected0;
+    } else {
+      const std::size_t in_place = CommonPrefixRows(
+          prompt.embeddings, prompt.tokens, m.cached_prompt_embeddings,
+          m.cached_cpu_kv_tokens, config.hidden_size);
+      std::size_t best_snap_match = 0;
+      auto best_snap = m.kv_snapshots.end();
+      for (auto it = m.kv_snapshots.begin(); it != m.kv_snapshots.end(); ++it) {
+        const std::size_t matched = CommonPrefixRows(
+            prompt.embeddings, prompt.tokens, (*it)->prompt_embeddings,
+            (*it)->tokens, config.hidden_size);
+        if (matched > best_snap_match) {
+          best_snap_match = matched;
+          best_snap = it;
+        }
+      }
+      // A cold prefill runs rows [0, n-1) through BfpGemm (or Q8 GEMV for
+      // two rows or fewer) and the last row on the fused program; with three
+      // rows or fewer left everything runs on the fused program. Leave at
+      // least kMinSuffixRows rows after the reused prefix so the suffix takes
+      // the same engines as the cold run and the result stays bit-identical.
+      const std::size_t reusable = prompt.tokens > Impl::kMinSuffixRows
+                                       ? prompt.tokens - Impl::kMinSuffixRows
+                                       : 0;
+      const std::size_t prefix_tokens =
+          std::min(std::max(in_place, best_snap_match), reusable);
+      // The restore overwrites the CPU KV the in-place state describes.
+      m.cached_cpu_kv_tokens = 0;
+      m.cached_exact_tokens = 0;
+      if (best_snap != m.kv_snapshots.end() && best_snap_match > in_place &&
+          prefix_tokens > 0) {
+        m.RestoreKvSnapshot(**best_snap, prefix_tokens);
+      }
+      m.talker_tokens = prefix_tokens;
+      std::vector<float> suffix(
+          prompt.embeddings.begin() +
+              static_cast<std::ptrdiff_t>(prefix_tokens * config.hidden_size),
+          prompt.embeddings.end());
+      const std::size_t cpu_kv_end =
+          m.TalkerStep(std::move(suffix), prompt.tokens - prefix_tokens,
+                       &logits, &last_hidden, &projected0);
+      m.cached_prompt_embeddings = prompt.embeddings;
+      m.cached_cpu_kv_tokens = cpu_kv_end;
+      m.cached_exact_tokens = prompt.tokens;
+      m.cached_exact_logits = logits;
+      m.cached_exact_last_hidden = last_hidden;
+      m.cached_exact_projected0 = projected0;
+      // The snapshot is an optimization: a failed store leaves the request
+      // uncached instead of failing it.
+      try {
+        m.SaveKvSnapshot(prompt.embeddings, cpu_kv_end);
+      } catch (const std::exception&) {
+      }
+    }
     const double prefill_ms = m.talker_ms;
     output->code_groups = config.num_code_groups;
     output->codes.reserve(maximum_new_tokens * config.num_code_groups);

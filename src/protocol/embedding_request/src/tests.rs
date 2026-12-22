@@ -51,7 +51,7 @@ fn rejection(body: &str) -> (&'static str, String) {
 fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
-    for group in bytes.chunks_exact(3) {
+    for group in bytes.as_chunks::<3>().0 {
         let bits = u32::from(group[0]) << 16 | u32::from(group[1]) << 8 | u32::from(group[2]);
         for shift in [18, 12, 6, 0] {
             out.push(char::from(DIGITS[(bits >> shift) as usize & 63]));
@@ -71,9 +71,16 @@ fn header_limits_match_the_decoder() {
         ("VIDEOS", MAX_VIDEOS),
         ("IMAGE_SOFT_TOKENS", MAX_IMAGE_SOFT_TOKENS),
     ] {
-        let define = format!("#define GUFO_EMBEDDING_MAX_{name} {limit}\n");
-        assert!(header.contains(&define), "{define}");
+        // Whole lines, whatever line endings the checkout has.
+        let define = format!("#define GUFO_EMBEDDING_MAX_{name} {limit}");
+        assert!(header.lines().any(|line| line.trim_end() == define), "{define}");
     }
+}
+
+#[test]
+fn an_empty_model_selects_the_loaded_model() {
+    assert!(run(r#"{"model":"","input":"a"}"#, "").0.is_ok());
+    assert_eq!(rejection(r#"{"model":"x","input":"a"}"#).0, "model_not_found");
 }
 
 #[test]

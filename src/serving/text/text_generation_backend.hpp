@@ -23,6 +23,7 @@
 #include "src/runtime/sampling/text_sampling_defaults.hpp"
 #include "src/serving/text/component_cache_metrics.hpp"
 #include "src/serving/text/logprobs.hpp"
+#include "src/serving/text/text_lora.hpp"
 
 namespace gufo::server {
 
@@ -161,6 +162,15 @@ public:
     std::size_t processed_prompt_tokens{0};
     std::size_t generated_tokens{0};
     std::size_t remaining_tokens{0};
+    /// Timed prefill and decode work of the current request so far, as
+    /// counted by the session's `/metrics` series.
+    double prefill_ms{0.0};
+    double decode_ms{0.0};
+    /// Speculative verification rounds and proposed and accepted draft
+    /// tokens of the current request so far, as its log line reports them.
+    std::size_t draft_rounds{0};
+    std::size_t draft_tokens{0};
+    std::size_t draft_accepted_tokens{0};
   };
 
   enum class FinishReason : std::uint8_t {
@@ -309,6 +319,13 @@ public:
         return std::nullopt;
       return std::string(ext::BuiltinToolDialectId(*format));
     }
+    /// The model writes Qwen tool values without framing newlines (its
+    /// runner's ToolGrammarSyntax spells `<parameter=K>V</parameter>`), so
+    /// the response parsers keep every byte of a value.
+    [[nodiscard]] virtual bool QwenVerbatimValues() const { return false; }
+    /// The model's grammar ends reasoning at the compact Qwen call header
+    /// (QwenCompactCallHeader in text_model_runner.hpp).
+    [[nodiscard]] virtual bool QwenCompactCallHeader() const { return false; }
     /// Reasoning delimiters the response parsers use for this admitted
     /// request. Backends without this metadata retain `<think>`/`</think>`.
     [[nodiscard]] virtual ReasoningMarkup ReasoningDelimiters() const {
@@ -377,6 +394,13 @@ public:
   [[nodiscard]] virtual ChatTemplateCaps chat_template_caps() const {
     return {};
   }
+  struct RequestCapabilities {
+    bool images{};
+    std::size_t lora_count{};
+  };
+  [[nodiscard]] virtual RequestCapabilities request_capabilities() const {
+    return {};
+  }
   /// The served model file and build revision, as llama-server's /props
   /// reports them. Empty when unknown.
   [[nodiscard]] virtual std::string model_path() const { return {}; }
@@ -401,8 +425,8 @@ public:
                           const TokenCallback& on_token = {},
                           std::string_view client_id = "anonymous",
                           const std::vector<std::string>& stop_sequences = {},
-                          bool cache_prompt = true,
-                          bool cache_persist = true) = 0;
+                          bool cache_prompt = true, bool cache_persist = true,
+                          bool cache_capture = true) = 0;
 
   virtual Result chat(const ChatRequest& request, std::size_t max_tokens,
                       const sampling::SamplingConfig& sampling,
@@ -436,6 +460,12 @@ public:
       const sampling::SamplingConfig& sampling,
       const CancellationCheck& is_cancelled = {}, bool stream_output = false);
 
+  virtual std::vector<LoraListing> lora_adapters() const { return {}; }
+  virtual void replace_lora(std::span<const ext::TextLoraScale> entries) {
+    if (!entries.empty())
+      throw std::invalid_argument("lora entry 0: no registered adapters");
+  }
+
   /// Raw prompt generation with admission reserved before SSE headers.
   virtual std::shared_ptr<GenerationRequest> start_complete(
       std::string_view prompt, std::size_t max_tokens,
@@ -444,7 +474,8 @@ public:
       bool ignore_eos = false, std::string_view client_id = "anonymous",
       const std::vector<std::string>& stop_sequences = {},
       bool return_progress = false, bool cache_prompt = true,
-      bool cache_persist = true);
+      bool cache_persist = true, bool cache_capture = true,
+      std::span<const ext::TextLoraScale> lora = {});
 
   std::shared_ptr<GenerationRequest> start_chat(
       const ChatRequest& request, std::size_t max_tokens, float temperature,
@@ -486,7 +517,10 @@ TextGenerationBackend::start_complete(
     const sampling::SamplingConfig& sampling,
     const CancellationCheck& is_cancelled, bool stream_output, bool ignore_eos,
     std::string_view client_id, const std::vector<std::string>& stop_sequences,
-    bool return_progress, bool cache_prompt, bool cache_persist) {
+    bool return_progress, bool cache_prompt, bool cache_persist,
+    bool cache_capture, std::span<const ext::TextLoraScale> lora) {
+  if (!lora.empty())
+    throw std::invalid_argument("lora entry 0: no registered adapters");
   (void)stream_output;
   (void)return_progress;
   if (ignore_eos)
@@ -499,7 +533,8 @@ TextGenerationBackend::start_complete(
                               CancellationCheck cancellation,
                               std::string client_id,
                               std::vector<std::string> stop_sequences,
-                              bool cache_prompt, bool cache_persist)
+                              bool cache_prompt, bool cache_persist,
+                              bool cache_capture)
         : backend_(backend),
           prompt_(std::move(prompt)),
           max_tokens_(max_tokens),
@@ -508,7 +543,8 @@ TextGenerationBackend::start_complete(
           client_id_(std::move(client_id)),
           stop_sequences_(std::move(stop_sequences)),
           cache_prompt_(cache_prompt),
-          cache_persist_(cache_persist) {}
+          cache_persist_(cache_persist),
+          cache_capture_(cache_capture) {}
 
     Result Wait(const TokenCallback& on_token, const ProgressCallback&,
                 const StartCallback&) override {
@@ -520,7 +556,8 @@ TextGenerationBackend::start_complete(
             return cancelled_.load(std::memory_order_acquire) ||
                    (cancellation_ && cancellation_());
           },
-          on_token, client_id_, stop_sequences_, cache_prompt_, cache_persist_);
+          on_token, client_id_, stop_sequences_, cache_prompt_, cache_persist_,
+          cache_capture_);
     }
     void Cancel() noexcept override {
       cancelled_.store(true, std::memory_order_release);
@@ -536,12 +573,14 @@ TextGenerationBackend::start_complete(
     std::vector<std::string> stop_sequences_;
     bool cache_prompt_;
     bool cache_persist_;
+    bool cache_capture_;
     std::atomic<bool> waited_{false};
     std::atomic<bool> cancelled_{false};
   };
   return std::make_shared<DeferredGenerationRequest>(
       *this, std::string(prompt), max_tokens, sampling, is_cancelled,
-      std::string(client_id), stop_sequences, cache_prompt, cache_persist);
+      std::string(client_id), stop_sequences, cache_prompt, cache_persist,
+      cache_capture);
 }
 
 inline std::shared_ptr<TextGenerationBackend::GenerationRequest>
@@ -550,6 +589,8 @@ TextGenerationBackend::start_chat(const ChatRequest& request,
                                   const sampling::SamplingConfig& sampling,
                                   const CancellationCheck& is_cancelled,
                                   bool stream_output) {
+  if (!request.lora.empty())
+    throw std::invalid_argument("lora entry 0: no registered adapters");
   (void)stream_output;
   class DeferredGenerationRequest final : public GenerationRequest {
   public:

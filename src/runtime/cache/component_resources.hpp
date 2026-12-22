@@ -88,6 +88,19 @@ struct ComponentCacheResources {
   // it can be refused (host or device-heap reserves), so serving logs it
   // beside the budget.
   std::function<std::size_t()> committed_backing_bytes;
+  // Optional: the part of the committed backing given back to the host under
+  // memory pressure and not committed again yet; it holds no payload.
+  std::function<std::size_t()> surrendered_backing_bytes;
+  // Optional: the payload capacity the backing can grow to, below the budget
+  // by the share kept for index and metadata.
+  std::function<std::size_t()> backing_capacity_bytes;
+  // Optional: the reserve that stopped the backing from growing now
+  // ("host_reserve", "host_free_floor", "own_share", "device_heap_reserve"),
+  // or null. A capture refused below the budget names it.
+  std::function<const char*()> backing_limit;
+  // Optional: the reserve that stopped load-time backing growth, kept after
+  // StartServing clears the live limit. A deferred backing warning names it.
+  std::function<const char*()> backing_load_limit;
   // Optional host bytes the slots pinned and charged to the ledger as they
   // allocated. Serving charges them on top of the cache's budget, and adds
   // them back to the runner's claim, which measures the host after them.

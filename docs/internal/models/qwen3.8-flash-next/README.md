@@ -34,8 +34,14 @@ head.
 
 The existing length controller and AR backoff apply to every request. The
 target always verifies with its full vocabulary, including
-exact sampled acceptance and residual correction. Sampled text can differ
-across builds when proposals change. All-greedy C>1 batches retain their shared
+exact sampled acceptance and residual correction. Sampled requests verify
+each block jointly (block verification, Sun et al., ICLR 2025,
+`VerifyMtpBlock`): the kept prefix is the longest one whose acceptance draw
+succeeds, not the prefix before the first token-wise rejection, and the
+correction is drawn from the matching weighted residual. The output keeps
+the target distribution, and the expected kept length is never shorter
+(DFlash2, 8 prompts x 4 seeds: 60.2% -> 61.8% of drafts kept, +3% decode).
+Sampled text can differ across builds when proposals change. All-greedy C>1 batches retain their shared
 planner and may use measured cycle costs. Each request keeps private caches,
 rollback and RNG; snapshots preserve the learned acceptance history.
 See [MTP qualification](QUALITY.md).
@@ -105,7 +111,7 @@ hidden rows. Seeded sampled requests and batched cycles keep the ordinary
 width, so their proposals and random draws do not depend on scheduling.
 
 The official template defaults to thinking on, `xhigh` effort and preserving
-prior reasoning. Use the [reasoning controls](../../../server.md#reasoning-controls)
+prior reasoning. Use the [reasoning controls](../../../server/text.md#reasoning)
 for explicit effort/thinking overrides. Native context is 262144. A larger
 context needs YaRN and `--enable-yarn`: `gufo serve llm` refuses to
 start with `--context` above 262144 without it, and `gufo bench` refuses a
@@ -131,6 +137,67 @@ context and selected rollback depth (about 27.5 KiB per context token with
 MTP, measured on gfx1151); admission reserves the configured capacity before
 creating sessions.
 
+## DFlash2
+
+`--speculative dflash2 --dflash-model PATH` loads incoai's
+`Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf` (`incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`
+revision `4f5a39be8f0a`; the Q4_K_M recipe's Q4_K and Q6_K matrices only).
+The drafter is the Inkling 2 Mini DFlash2 drafter's (PR #1527) at Flash-Next's
+widths: `dflash2.{hpp,cpp}` (host) and `kernels/rocm/dflash2.{hpp,hip}`
+(int8 WMMA K-quant GEMVs, per-KV-head WMMA block attention for every session
+in one launch, radix top-k, the candidate-path selector).
+
+- **Features.** The drafter was trained on the completed outputs of target
+  layers 5, 15, 25, 35 and 45, averaged over the four hyper-connection
+  streams (the GGUF's `dflash.target_layers` 6..46 name the layers whose
+  inputs they are). `Executor::Options::dflash2_layers` captures them right
+  after each such layer's attention mixer, where a decode pass's fused
+  combine has settled the residual (`CaptureDflash`, F16): all rows of a
+  decode, verification or batched pass (they replay as graphs, so their rows
+  always start at buffer row 0), and of a prompt pass the 2,048 rows ending
+  at its end and at each in-pass checkpoint.
+- **Context.** Each committed row (prompt rows, a verification's kept rows,
+  ordinary decode rows) is encoded once (`fc`, `enc.output_norm`) into a ring
+  of encoded rows and the five layers' K/V rings (2,112 rows: the 2,048-row
+  window plus a wide copy's rows). Rejected rows are never injected, so the
+  drafter has no rollback. 62 MiB of device state per session.
+- **Proposal.** One block (anchor plus seven mask rows; the target's Q8_0
+  embedding) per session; the target head's top 16 per row come from a
+  draft-only Q2_K copy of the Q8_0 head (shortlist of 64, exact Q8_0
+  rescoring). The draft vocabulary (`draft_vocab.hpp`, the MTP head's rule)
+  shortlists only the head's first 98,304 rows and adds the session's table
+  (the special tokens and the request's other tokens, `State::table`),
+  scored exactly: the head GEMV reads 82 MB instead of 208 MB (propose 3.1
+  -> 2.6 ms). A batch scores the whole head unless every session fits. The
+  layers' few-row Q4_K GEMVs (`k_gemv_q4k_mt`) load each unit's weights
+  before its products. Greedy takes the selector's argmax path. Sampled requests draw
+  each draft from the selector's softmax over its 16 candidates at the
+  request's temperature, top-p and min-p, as exact 2^24-unit masses, and the
+  target verifies them with the MTP path's block verification and residual
+  correction: the output distribution is the target's.
+- **Width.** `dflash2_policy.hpp`: the drafter's probability of each draft,
+  through a per-session acceptance calibration (priors measured on this
+  drafter with every draft verified, updated by every observed draft), gives each prefix's survival; the width
+  maximises expected tokens per cost with a fixed measured table of
+  verification costs by rows, sessions and context (this model's
+  `ModelTraits::dflash2_policy`, `src/models/qwen38_flash_next/traits.cpp`) (never timings, so seeded
+  sampled requests replay). Context costs little here: at 30K tokens a
+  session's verification pass takes about 1 ms more at any width. Batched steps add rows one at a time to the
+  session most likely to keep them, with at most 32 / sessions drafts each.
+- **Cache.** DFlash2 sessions use the autoregressive continuation components
+  plus `kDraftWindow`: the last 2,048 encoded rows (10 MiB). An in-pass
+  checkpoint's window is encoded into its checkpoint slot from the pass's
+  captured rows (and the ring's rows before the pass); a restore rebuilds the
+  K/V rings from it before the next proposal. Native session snapshots carry
+  no window: the drafter restarts there.
+- **Tests.** `qwen4exp_dflash2_ops_test` (GPU, at each drafter's widths:
+  GEMVs against a CPU decode, attention, top-k, the target features,
+  codebook rows, sampled masses, the draft vocabulary table's scores and
+  merge) and
+  `qwen4exp_dflash2_policy_test` (CPU). A numpy reference of the
+  whole drafter from the GGUF matched the GPU block (cosine 0.999, identical
+  drafts) during bring-up.
+
 ## Images
 
 Use this model's `mmproj-BF16.gguf`, discovered beside the target or selected
@@ -140,9 +207,25 @@ in prefill, decoding, verification, multi-turn reuse and disk cache identity.
 The predictor embeds shifted text IDs; visual information comes from target
 hidden states and mRoPE. Image snapshots require matching prompt attachment.
 
+## TP=2
+
+Two hosts can serve the model together
+([options and link setup](../../server.md#tp2-across-two-hosts)). Each rank
+loads every trunk layer's half: the routed experts' intermediate dimension
+(`qwen4exp_engine/distributed/tp_partition`), the GDN and attention heads with their KV cache
+and recurrent state, and the shared expert where its shape splits (otherwise
+rank 0 computes it and rank 1 contributes zeros). Each mixer and each MoE
+block ends with one exchange that sums the two partial results in place,
+queued on the GPU stream (`src/runtime/distributed/rdma_communicator`). The MTP draft
+block, the LM head, the token embeddings and the n-gram table stay whole on
+both ranks. TP=2 changes only the order of the partial sums, so the ranks'
+results are identical to each other but not bit-identical to one host.
+[Benchmarks](BENCHMARKS.md#two-hosts-over-rdma) and
+[measured follow-ups](EXPERIMENTS.md#tp2-follow-ups-december-15-2026).
+
 ## Tools and artifacts
 
-Model tests are in `tests/models/qwen38_flash_next`, focused microbenchmarks in
+Model tests are in `src/models/qwen38_flash_next/tests`, focused microbenchmarks in
 `tools/qwen-flash`. [Quality](QUALITY.md) summarizes qualification and focused checks.
 Build a microbenchmark with
 `nix develop -c tools/bench/build.sh tools/qwen-flash/projection_plans.hip`;

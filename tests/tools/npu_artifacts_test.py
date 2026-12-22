@@ -71,7 +71,7 @@ class NpuArtifactsTest(unittest.TestCase):
             (kernels / 'qwen3pre.py').write_text(
                 'from pathlib import Path\nimport sys\n'
                 'out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)\n'
-                'for suffix in (".xclbin", ".bin", "_plan.txt"):\n'
+                'for suffix in (".xclbin", ".bin.gz", ".bin.sha256", "_plan.txt"):\n'
                 '    (out / ("qwen3pre_" + sys.argv[2] + suffix)).write_text("runtime")\n')
             (root / 'CMakeLists.txt').write_text(
                 'cmake_minimum_required(VERSION 3.25)\nproject(test NONE)\n'
@@ -85,7 +85,7 @@ class NpuArtifactsTest(unittest.TestCase):
                                 f'-DGUFO_IRON_PYTHON={sys.executable}'], check=True, capture_output=True)
                 command = ['cmake', '--build', str(build), '--target', 'npu_design_qwen3pre']
                 subprocess.run(command, check=True, capture_output=True)
-                unchanged = build / 'npu/qwen3pre/qwen3pre_256.bin'
+                unchanged = build / 'npu/qwen3pre/qwen3pre_256.bin.gz'
                 before = unchanged.stat().st_mtime_ns
                 missing = build / 'npu/qwen3pre/qwen3pre_512_plan.txt'
                 missing.unlink()
@@ -105,7 +105,7 @@ class NpuArtifactsTest(unittest.TestCase):
                 'from pathlib import Path\nimport os, sys\n'
                 'assert os.path.samefile(os.environ["CXX"], sys.executable)\n'
                 'out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)\n'
-                'for suffix in (".xclbin", "_dispatch.so", "_layout.txt"):\n'
+                'for suffix in (".xclbin", "_dispatch.dll", "_layout.txt"):\n'
                 '    (out / (sys.argv[2] + suffix)).write_text("runtime")\n')
             (root / 'CMakeLists.txt').write_text(
                 'cmake_minimum_required(VERSION 3.25)\nproject(test NONE)\n'
@@ -120,7 +120,7 @@ class NpuArtifactsTest(unittest.TestCase):
                                 f'-DGUFO_IRON_PYTHON={sys.executable}'], check=True, capture_output=True)
                 command = ['cmake', '--build', str(build), '--target', 'npu_design_qwen3dec']
                 subprocess.run(command, check=True, capture_output=True)
-                unchanged = build / 'npu/qwen3dec/qwen3dec_dispatch.so'
+                unchanged = build / 'npu/qwen3dec/qwen3dec_dispatch.dll'
                 before = unchanged.stat().st_mtime_ns
                 missing = build / 'npu/qwen3dec/qwen3dec_p_layout.txt'
                 missing.unlink()
@@ -153,7 +153,11 @@ class NpuArtifactsTest(unittest.TestCase):
                 configure('-DCMAKE_SYSTEM_NAME=Linux', f'-DGUFO_IRON_PYTHON={sys.executable}')
             names = read_manifest(build / 'npu-artifacts.txt')
             self.assertIn('qwen3dec/qwen3dec_p_layout.txt', names)
-            self.assertEqual(len(names), 21)
+            # qwen3pre ships each stream compressed, with its recorded hash.
+            self.assertIn('qwen3pre/qwen3pre_256.bin.gz', names)
+            self.assertIn('qwen3pre/qwen3pre_256.bin.sha256', names)
+            self.assertNotIn('qwen3pre/qwen3pre_256.bin', names)
+            self.assertEqual(len(names), 24)
             for name in names:
                 path = designs / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,14 +171,28 @@ class NpuArtifactsTest(unittest.TestCase):
             check_artifacts(installed, names)
             self.assertEqual(read_manifest(installed / 'npu-artifacts.txt'), names)
             self.assertFalse((installed / 'qwen3dec/debug.mlir').exists())
+            # Windows names the dispatch libraries for what they are: DLLs.
+            build = root / 'windows-manifest'
+            with patch.dict(os.environ, {'PEANO_INSTALL_DIR': str(root), 'PYTHONPATH': str(root)}):
+                # A Linux runner has no clang-cl or cl to find; nothing compiles here.
+                configure('-DCMAKE_SYSTEM_NAME=Windows', f'-DGUFO_NPU_HOST_CXX={sys.executable}',
+                          f'-DGUFO_IRON_PYTHON={sys.executable}')
+            windows_names = read_manifest(build / 'npu-artifacts.txt')
+            self.assertEqual(sorted(windows_names), sorted(
+                name.replace('_dispatch.so', '_dispatch.dll') for name in names))
+            designs = root / 'windows-designs'
+            for name in windows_names:
+                path = designs / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'runtime')
             build = root / 'windows-build'
             configure('-DCMAKE_SYSTEM_NAME=Windows', f'-DGUFO_NPU_PREBUILT_DESIGNS={designs}')
             prefix = root / 'windows-installed'
             subprocess.run(['cmake', '--install', str(build), '--prefix', str(prefix)],
                            check=True, capture_output=True)
-            check_artifacts(prefix / 'bin/npu', names)
-            self.assertEqual(read_manifest(prefix / 'bin/npu/npu-artifacts.txt'), names)
-            (designs / names[-1]).unlink()
+            check_artifacts(prefix / 'bin/npu', windows_names)
+            self.assertEqual(read_manifest(prefix / 'bin/npu/npu-artifacts.txt'), windows_names)
+            (designs / windows_names[-1]).unlink()
             configure(f'-DGUFO_NPU_PREBUILT_DESIGNS={designs}', success=False)
 
 

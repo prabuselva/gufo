@@ -64,7 +64,8 @@ Non-goals:
 
 - A stable API. The header is experimental and may change with its users.
 - Shared MoE kernels. Each extension adapts its own kernels to the tables.
-- Streaming for core models. None is planned (#1286).
+- Streaming for other core models. DeepSeek V4.1 Flash, now in-tree, is the
+  store's only user; no other core model plans to stream (#1286).
 - Lending cache memory to Gufo's page pool (see [Decisions](#decisions-1286)).
 
 ## Glossary
@@ -159,15 +160,22 @@ free slot of its class, or of a larger one once its class cannot grow.
 
 **Residence.** The cache is mapped from 2 MiB device pages (`hipMemCreate`)
 where the device supports virtual memory management and its heap covers host
-memory (`mem::HeapCoversHost`), and from managed memory elsewhere. On a
-unified-memory device both are host RAM; the difference is that the kernel
-may swap managed pages, turning later hits into page faults and making a
-release under pressure read swapped pages back. Device pages are not
-swapped, and they are what lending through `mem::PageLender` needs. Each
-class's slots lie back to back in one reserved address range, mapped in
-128 MiB chunks as the class grows, so slots may cross pages and no chunk
-leaves a part page unused. The cache grows only while both the host and the
-device heap stay above the floor.
+memory (`mem::HeapCoversHost`), and from managed memory elsewhere, except
+where device memory is not host memory (Windows) and an integrated GPU's
+dedicated memory exceeds the host's available memory: a BIOS carve-out such
+as 96 GiB of Variable Graphics Memory on a 128 GiB Strix Halo, which leaves
+Windows about 17 GiB free. There managed memory is that host RAM, so the
+cache is `hipMalloc` chunks in the dedicated memory instead, and grows only
+into its free part: HIP's heap adds part of host RAM to the carve-out (12 GiB
+there) and fills the carve-out first (gufo-org/gufo#2136). On a
+unified-memory device both device pages and managed memory are host RAM;
+the difference is that the kernel may swap managed pages, turning later hits
+into page faults and making a release under pressure read swapped pages
+back. Device pages are not swapped, and they are what lending through
+`mem::PageLender` needs. Each class's slots lie back to back in one reserved
+address range, mapped in 128 MiB chunks as the class grows, so slots may
+cross pages and no chunk leaves a part page unused. The cache grows only
+while both the host and the device heap stay above the floor.
 
 Releasing and regrowing reuses addresses. Until a barrier has flushed its
 translations, the device keeps reaching the page an address had before it
@@ -207,6 +215,7 @@ defaults are the values measured on DeepSeek V4.1 Flash.
 | `clock_rows` | 16 | Most tokens one `Prepare` advances its layer's clock by |
 | `seed_uses` | 0.5 | Starting uses of ranked experts, relative to their weight |
 | `recent_rows` | 16 | Rows whose experts a large batch admits once the cache is full |
+| `narrow_rows` | 2,048 | Rows of a default prompt pass: the admission threshold counts at most these, and such passes feed the narrow read-wait counters |
 | `sweep_tokens` | 1,024 | Smallest batch that adopts a prefill-scale prefetch |
 | `demand_stage_rows` | 64 | Experts the demand stage holds |
 | `prefetch_stage_rows` | 96 | Experts the prefetch stage holds, in two halves |
@@ -243,10 +252,11 @@ struct TextRunnerExpertCacheClaim {
 
 Once the sessions and the prompt cache's backing exist, serving gives the
 prompt cache its budget (`--cache-ram-bytes`, or the share times the
-sessions), then grants the store what it holds plus `HostAvailableBytes()`,
-less the headroom and the prompt-cache budget its backing has not committed
-yet. It calls `Store::Fit(grant)` and logs both budgets
-(`expert_cache_grant`).
+sessions), then grants the store what it holds plus `Store::AvailableBytes()`
+(`HostAvailableBytes()`, or the free dedicated memory where the cache lives
+there), less the headroom and, where both take host memory, the prompt-cache
+budget its backing has not committed yet. It calls `Store::Fit(grant)` and
+logs both budgets (`expert_cache_grant`).
 
 - **A fixed share per session, not a ratio.** What the prompt cache needs
   follows the workload (sessions, context, prefix reuse), not the machine's
@@ -399,8 +409,8 @@ the cache size.
 The header is experimental and carries no compatibility promise; extensions
 declare the API version they need and raise it as the store changes. The
 option names (`--stream-experts`, `--expert-cache-bytes`) belong to the
-extensions. The store is tested on Linux on Strix Halo (`gfx1151`); the
-Windows read path builds through the platform layer but is not run.
+extensions. The store is tested on Linux on Strix Halo (`gfx1151`), and on
+Windows there with a 96 GiB carve-out holding the cache.
 
 One pull request carries two change records: the store (with its HIP test,
 the caller-stream contract and `tools/expert_stream/`), and the serving claim
@@ -420,14 +430,15 @@ pressure.
   would commit its pages at `Fit`. Release to other processes stays
   idle-only. Not part of this change.
 - **Option names** stay in the extensions.
-- **Core models.** None is planned to stream, so prefetch keeps its
+- **Core models.** Only DeepSeek V4.1 Flash streams, so prefetch keeps its
   one-layer window.
 
 ## Open questions
 
 - **Who writes the tails file.** The format belongs to Gufo, but its only
-  writer is the DeepSeek extension's packer, which reads that model's GGUF
-  shards. A model-neutral writer in `tools/expert_stream/` needs only the
+  writer is DeepSeek V4.1 Flash's packer
+  (`tools/models/deepseek41flash/pack_expert_tails.py`), which reads that
+  model's GGUF shards. A model-neutral writer in `tools/expert_stream/` needs only the
   layout (each piece's file, offset and size); should Gufo ship one?
 - **Refitting at runtime.** `Fit` runs once at startup. Should a change to the
   prompt-cache budget at runtime refit the expert cache?

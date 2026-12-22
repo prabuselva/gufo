@@ -19,7 +19,13 @@ struct TranscriptionTimings {
   double feature_extraction_ms{0.0};
   double audio_encoder_ms{0.0};
   double text_decoder_ms{0.0};
+  /// Wall time of the call, including `queue_ms`.
   double total_ms{0.0};
+  /// Total time the request spent blocked behind other requests, summed over
+  /// every wait in the runner, including waits between its own chunks.
+  /// Negative when the runner does not report it. Set on failure and
+  /// cancellation too where the runner measured it.
+  double queue_ms{-1.0};
 };
 
 struct TranscriptionRequest {
@@ -33,6 +39,44 @@ struct TranscriptionRequest {
   /// Cumulative UTF-8 transcript, called during generation. Returning false
   /// cancels the operation; the view is valid only during the callback.
   std::function<bool(std::string_view)> on_text;
+};
+
+/// Origin of reported timestamps, not an accuracy guarantee.
+enum class TranscriptionTimestampSource {
+  kNative,
+  kForcedAlignment,
+  kChunkBounds
+};
+
+/// Seconds from the beginning of the supplied audio. Overlap is permitted.
+struct TranscriptionSegment {
+  double start{0.0};
+  double end{0.0};
+  std::string text;
+  /// Anonymous label stable for this transcription; absent when unknown.
+  std::optional<std::string> speaker;
+};
+
+struct TranscriptionWord {
+  double start{0.0};
+  double end{0.0};
+  std::string text;
+  std::optional<std::string> speaker;
+};
+
+/// Provider evidence from executed work, not merely a requested backend.
+struct TranscriptionDeviceProof {
+  std::string backend;
+  std::string device_type;
+  std::string device_name;
+  bool execution_verified{false};
+  bool cpu_fallback{true};
+};
+
+struct TranscriptionInferenceProvenance {
+  std::string source;
+  TranscriptionDeviceProof audio_encoder;
+  TranscriptionDeviceProof text_decoder;
 };
 
 struct TranscriptionResult {
@@ -50,6 +94,35 @@ struct TranscriptionResult {
   /// Set by a failed Transcribe when the request's audio could not be
   /// decoded: the caller's input, not the model, is at fault.
   bool invalid_audio{false};
+  /// Optional timed results; empty keeps text-only providers unchanged.
+  /// Bounds must be finite, 0 <= start <= end <= audio_samples/sample_rate.
+  /// The host clamps a bound at most one second outside the audio; any other
+  /// invalid row drops every time, never the text, and marks the result
+  /// incomplete. Provider order and overlapping speakers are preserved. No
+  /// chunk-local speaker renumbering or generated word timing is performed by
+  /// the host.
+  std::vector<TranscriptionSegment> segments;
+  std::vector<TranscriptionWord> words;
+  /// Required when the corresponding vector is non-empty.
+  std::optional<TranscriptionTimestampSource> segment_timestamp_source;
+  std::optional<TranscriptionTimestampSource> word_timestamp_source;
+  /// The decoder or alignment did not finish the requested transcription.
+  bool incomplete{false};
+  /// Provider-reported alignment status; absent when no alignment was run.
+  std::optional<std::string> alignment_status;
+  std::size_t unaligned_words{0};
+  std::optional<std::string> timestamp_failure_reason;
+  /// Absent when the provider cannot verify actual component execution.
+  std::optional<TranscriptionInferenceProvenance> inference_provenance;
+  /// Exact generated-token usage when the provider does not expose token IDs.
+  /// Absent: generated_ids.size() is the available usage count.
+  std::optional<std::size_t> generated_token_count;
+  /// Reports a non-empty `decoded` as `raw_model_text` in JSON results. Off by
+  /// default: decoder output can hold internal markup clients should not see.
+  bool report_raw_model_text{false};
+  /// Set on failure when the provider rejects a request field such as the
+  /// prompt or language. Use invalid_audio for audio decoding failures.
+  bool invalid_request{false};
 };
 
 using CancellationCheck = std::function<bool()>;
@@ -66,6 +139,21 @@ public:
   /// Flushes the audio and ends the transcript.
   virtual bool Finish(const Text& on_text, std::string* error) = 0;
   virtual const std::string& text() const = 0;
+};
+
+/// How a live transcription stream is opened.
+struct LiveTranscriptionOptions {
+  /// Sample rate of the pushed audio, in Hz.
+  std::uint32_t rate{16000};
+  /// As TranscriptionRequest::language; empty lets the model detect it.
+  std::optional<std::string> language{};
+  /// As TranscriptionRequest::context.
+  std::string context{};
+  /// Maximum generated tokens per live audio piece; zero uses the runner's
+  /// default budget.
+  std::size_t max_new_tokens{0};
+  /// Optional cancellation predicate polled while a live pass waits or decodes.
+  CancellationCheck is_cancelled{};
 };
 
 /// One spoken conversation with a model that hears and speaks. User audio
@@ -161,6 +249,31 @@ public:
   /// Public model ID when the service names none; empty keeps the core
   /// default.
   [[nodiscard]] virtual std::string ModelId() const { return {}; }
+  /// Generation budget, in TranscriptionRequest::max_new_tokens units, of a
+  /// request that names none: an OpenAI client that sends no `max_tokens`, a
+  /// realtime turn or `gufo transcribe` without `--max-tokens`. A provider
+  /// that splits audio into chunks (Qwen3-ASR) applies it to each chunk;
+  /// one that decodes the whole input at once applies it to the request.
+  /// Positive and at most MaximumNewTokens(). Existing providers keep 256.
+  [[nodiscard]] virtual std::size_t DefaultNewTokens() const { return 256; }
+  /// Largest `max_tokens` an HTTP request may ask for, in the same units;
+  /// at least DefaultNewTokens(). Existing providers retain the 512-token
+  /// guard. The CLI takes any `--max-tokens` that fits its `--context`.
+  [[nodiscard]] virtual std::size_t MaximumNewTokens() const { return 512; }
+  /// Maximum input duration in whole seconds; must be positive.
+  /// Existing providers retain the 30-minute input guard.
+  [[nodiscard]] virtual std::uint64_t MaximumAudioSeconds() const {
+    return 1800;
+  }
+  /// Sample rate, 8000 to 192000 Hz, of the audio serve passes to Transcribe:
+  /// uploads to POST /v1/audio/transcriptions and committed realtime buffers
+  /// are resampled once, straight to it. At 16000 the request carries
+  /// `pcm16k`; any other rate arrives as mono IEEE float32 WAV in `wav`, with
+  /// no 16 kHz step in between. `gufo transcribe` passes the audio file in
+  /// `wav` at its own rate; live streams declare theirs.
+  [[nodiscard]] virtual std::uint32_t InputSampleRate() const { return 16000; }
+  /// Execution backend reported by the provider, not a dispatch qualification.
+  [[nodiscard]] virtual std::string BackendName() const { return "native-hip"; }
   /// Live transcription of a stream at rate Hz; null with an error when the
   /// model has none.
   [[nodiscard]] virtual std::unique_ptr<LiveTranscription>
@@ -169,6 +282,14 @@ public:
     if (error != nullptr)
       *error = "live transcription is not supported by this model";
     return nullptr;
+  }
+  /// Live transcription with a language and context. The default ignores
+  /// both and opens CreateLiveTranscription(options.rate); override it to
+  /// honour them.
+  [[nodiscard]] virtual std::unique_ptr<LiveTranscription>
+  CreateLiveTranscription(const LiveTranscriptionOptions& options,
+                          std::string* error) {
+    return CreateLiveTranscription(options.rate, error);
   }
   [[nodiscard]] virtual bool SupportsLiveTranscription() const { return false; }
   /// A spoken conversation whose user audio arrives at rate Hz.

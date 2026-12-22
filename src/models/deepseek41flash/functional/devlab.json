@@ -1,0 +1,114 @@
+{
+  "assets": {
+    "deepseek41": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "patterns": [
+        "UD-IQ2_XXS/*.gguf",
+        "mmproj-BF16.gguf"
+      ],
+      "required": [
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+        "mmproj-BF16.gguf"
+      ]
+    },
+    "deepseek41-dspark": {
+      "repo": "Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF",
+      "revision": "8b218357ba980f6f20a235683ab4084b402a58a3",
+      "patterns": [
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+      ],
+      "required": [
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+      ]
+    }
+  },
+  "models": {
+    "deepseek41": {
+      "title": "DeepSeek V4.1 Flash",
+      "category": "llm",
+      "asset": "deepseek41",
+      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+      "projector": "mmproj-BF16.gguf",
+      "draft_asset": "deepseek41-dspark",
+      "draft": "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
+      "draft_option": "--dspark-model",
+      "mode": "dspark",
+      "sampling": "deepseek41",
+      "own_paths_on_pr": true,
+      "suites": [
+        "logprobs",
+        "discovery",
+        "messages-image-counts",
+        "responses",
+        "stops",
+        "conversation",
+        "image-inputs",
+        "tool-images",
+        "structured",
+        "tool-streaming",
+        "reasoning-separator",
+        "reasoning-budget",
+        "tools",
+        "tool-native-schemas",
+        "sampling-defaults",
+        "batch",
+        "long-context",
+        "state-edges",
+        "prefill-scheduling",
+        "cache-edits",
+        "cache-depth",
+        "cache-bridge",
+        "system-injection",
+        "cache"
+      ],
+      "settings": {
+        "cache-pressure": {
+          "cache_ram_bytes": 251658240
+        }
+      },
+      "max_jobs": 2,
+      "store": "deepseek41",
+      "ctest": [
+        {
+          "labels": [
+            "deepseek41flash-gpu"
+          ],
+          "rules": [
+            "private-deepseek41"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "deepseek41flash-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
+    }
+  },
+  "rules": [
+    {
+      "id": "private-deepseek41",
+      "priority": 20,
+      "paths": [
+        "src/models/deepseek41flash/**",
+        "tools/models/deepseek41flash/**"
+      ],
+      "owners": [
+        "deepseek41"
+      ]
+    }
+  ]
+}

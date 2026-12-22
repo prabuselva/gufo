@@ -19,7 +19,7 @@ gufo_extension_target(
     modules/ssm.cpp
     modules/unembed.cpp
     generator.cpp
-    mtp_reference.cpp
+    mtp_weights.cpp
     dflash_weights.cpp
     probe.cpp
     continuation_identity.cpp
@@ -49,6 +49,7 @@ gufo_extension_target(
     hip/decode.cpp
     hip/decode_step.cpp
     hip/executor.cpp
+    hip/lora.cpp
     hip/model_loader.cpp
     hip/prefill.cpp
     hip/prefill_chunk.cpp
@@ -108,7 +109,7 @@ set(GUFO_QWEN_LIBRARIES
 
 if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
   add_executable(qwen27b_continuation_probe EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tests/models/qwen27b/continuation_probe.cpp)
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/tests/qwen27b/continuation_probe.cpp)
   target_link_libraries(qwen27b_continuation_probe PRIVATE ${GUFO_QWEN_LIBRARIES})
   add_executable(qwen27b_verify_sweep EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/qwen27b/verify_sweep/sweep.hip)

@@ -8,7 +8,10 @@
 #include <string>
 #include <string_view>
 
+#include "src/cli/diagnose/diagnose.h"
+#include "src/cli/extension_diagnostics.hpp"
 #include "src/platform/os/os_info.hpp"
+#include "src/runtime/diagnostics/system_inventory.hpp"
 
 namespace {
 
@@ -25,6 +28,12 @@ void Write(const std::filesystem::path& path, std::string_view content) {
 }
 
 }  // namespace
+
+// diagnose.cpp's `gufo diagnose` output lists the extensions; this test only
+// runs its checks (CollectDiagnostics), so it does not link the extensions.
+std::string gufo::cli::ExtensionDiagnostics(bool) {
+  return {};
+}
 
 int main() {
   const auto root =
@@ -77,6 +86,55 @@ int main() {
     card_gtt |= gpu.card_name == "card1" && gpu.gtt &&
                 gpu.gtt->total_bytes == 67147419648ull;
   Expect(card_gtt, "the DRM card carries its GTT counters");
+  Expect(gtt->vram_total_bytes == 0, "a card without VRAM counters reports 0");
+  // The 96 GiB BIOS reserve of #2105.
+  Write(card / "mem_info_vram_total", "103079215104\n");
+  Expect(sysfs.QueryGtt()->vram_total_bytes == 103079215104ull,
+         "QueryGtt reads the VRAM size beside GTT");
+
+  // gufo diagnose on #2105's machine: 30 GiB of RAM left beside the reserve,
+  // and the amdgpu default GTT of half of it.
+  const auto gtt_check = [&] {
+    const auto report = gufo::cli::CollectDiagnostics(sysfs, "gpu");
+    for (const auto& check : report.Checks())
+      if (check.name == "gtt")
+        return check;
+    return gufo::diagnostics::DiagnosticCheck{};
+  };
+  Write(root / "proc" / "meminfo",
+        "MemTotal:       31457280 kB\nMemAvailable:   30408704 kB\n");
+  Write(card / "mem_info_gtt_total", "16106127360\n");
+  auto check = gtt_check();
+  Expect(check.name == "gtt" &&
+             check.status == gufo::diagnostics::DiagnosticStatus::kWarn,
+         "a 96 GiB reserve warns");
+  Expect(check.message.find("BIOS reserves 96.0 GiB") != std::string::npos &&
+             check.message.find("30.0 GiB of RAM") != std::string::npos &&
+             check.message.find("gttsize=") == std::string::npos,
+         "it names the reserve, not a gttsize from the reduced RAM: " +
+             check.message);
+  Expect(check.details["vramBytes"] == "103079215104", "vramBytes detail");
+  // At the 512 MiB minimum the GTT advice comes back.
+  Write(card / "mem_info_vram_total", "536870912\n");
+  check = gtt_check();
+  Expect(check.status == gufo::diagnostics::DiagnosticStatus::kWarn &&
+             check.message.find("amdgpu.gttsize=26624 ") != std::string::npos,
+         "the minimum reserve gets the GTT advice: " + check.message);
+  // A discrete card's VRAM is not a reserve: its GTT advice is unchanged.
+  const auto simpledrm = sys / "class" / "drm" / "card0";
+  std::filesystem::remove_all(simpledrm);
+  Write(card / "uevent",
+        "DRIVER=amdgpu\nPCI_ID=1002:744c\nPCI_SLOT_NAME=0000:c5:00.0\n");
+  Write(card / "mem_info_vram_total", "25753026560\n");
+  check = gtt_check();
+  Expect(check.name == "gtt" &&
+             check.message.find("BIOS") == std::string::npos &&
+             check.message.find("amdgpu.gttsize=26624 ") != std::string::npos,
+         "a discrete GPU keeps the GTT advice: " + check.message);
+  Write(simpledrm / "device" / "uevent", "DRIVER=simpledrm\n");
+  Write(card / "uevent",
+        "DRIVER=amdgpu\nPCI_ID=1002:1586\nPCI_SLOT_NAME=0000:c5:00.0\n");
+  Write(card / "mem_info_gtt_total", "67147419648\n");
   Write(card / "mem_info_gtt_used", "not-a-number\n");
   Expect(!sysfs.QueryGtt(), "unparsable GTT counters report no GTT");
 
@@ -90,6 +148,94 @@ int main() {
   static_assert(!gufo::diagnostics::GttBelowRecommended(
       123977 * kMiB - 1000 * kMiB, ram));
   static_assert(gufo::diagnostics::RecommendedGttBytes(1ull << 30) == 0);
+  static_assert(!gufo::diagnostics::CarveOutAboveMinimum(0));
+  static_assert(!gufo::diagnostics::CarveOutAboveMinimum(512 * kMiB));
+  static_assert(!gufo::diagnostics::CarveOutAboveMinimum(1536 * kMiB));
+  static_assert(gufo::diagnostics::CarveOutAboveMinimum(2048 * kMiB));
+  static_assert(gufo::diagnostics::CarveOutAboveMinimum(96ull << 30));
+
+  // A laptop that also carries a discrete AMD GPU (an eGPU dock, or a Strix
+  // Point gaming laptop): the discrete card is enumerated first, so the
+  // lowest-numbered card is not the iGPU Gufo runs on. SelectRdna35Device must
+  // follow the PCI device id, otherwise the inventory reports the discrete
+  // card's id, compute units and GTT for an RDNA 3.5 machine.
+  {
+    const auto multi = root / "multi";
+    const auto drm = multi / "sys" / "class" / "drm";
+    const auto nodes =
+        multi / "sys" / "class" / "kfd" / "kfd" / "topology" / "nodes";
+    // location_id = bus << 8 | device << 3 | function, so 03:00.0 -> 768 and
+    // c4:00.0 -> 50176.
+    Write(nodes / "0" / "properties",
+          "cpu_cores_count 0\nsimd_count 128\nsimd_per_cu 2\n"
+          "location_id 768\ndomain 0\n");
+    Write(nodes / "1" / "properties",
+          "cpu_cores_count 0\nsimd_count 32\nsimd_per_cu 2\n"
+          "location_id 50176\ndomain 0\n");
+    // card0: Radeon 7600M XT (RDNA 3, gfx1102), not a supported part.
+    Write(drm / "card0" / "device" / "uevent",
+          "DRIVER=amdgpu\nPCI_ID=1002:7480\n"
+          "PCI_SLOT_NAME=0000:03:00.0\n");
+    Write(drm / "card0" / "device" / "mem_info_gtt_total", "1\n");
+    // card1: the Strix Point iGPU. amdgpu reports the ids in upper case, so
+    // this also pins the normalisation: an un-normalised "150E" matches none
+    // of the RDNA 3.5 device ids and the card would be treated as foreign.
+    Write(drm / "card1" / "device" / "uevent",
+          "DRIVER=amdgpu\nPCI_ID=1002:150E\n"
+          "PCI_SLOT_NAME=0000:c4:00.0\n");
+    Write(drm / "card1" / "device" / "mem_info_gtt_total", "51539607552\n");
+    Write(drm / "card1" / "device" / "mem_info_gtt_used", "25833472\n");
+
+    const gufo::diagnostics::LinuxSysfs both(multi / "sys", multi / "proc");
+    const auto cards = both.QueryDrmGpuDevices();
+    Expect(cards.size() == 2, "both DRM cards are enumerated");
+    const auto* rdna = gufo::diagnostics::SelectRdna35Device(cards);
+    Expect(rdna != nullptr && rdna->card_name == "card1",
+           "the RDNA 3.5 card is selected over the discrete GPU listed first");
+    Expect(rdna != nullptr && rdna->pci_id == "1002:150e",
+           "the PCI id is normalised to lower case as HIP reports it");
+    Expect(rdna != nullptr && rdna->compute_units == 16,
+           "the selected card carries the Strix Point compute units");
+    Expect(rdna != nullptr && rdna->gtt &&
+               rdna->gtt->total_bytes == 51539607552ull,
+           "the selected card carries the Strix Point GTT counters");
+  }
+
+  // An LXC container (#2030): /proc/meminfo is LXCFS's view of the 92 GiB
+  // memory.max, the NUMA node file still counts the host's 188 GiB, and the
+  // limit sits on the container's cgroup above a service that says "max".
+  {
+    const auto lxc = root / "lxc";
+    constexpr std::uint64_t kGiB = 1ull << 30;
+    Write(lxc / "proc" / "meminfo",
+          "MemTotal:       96468992 kB\nMemFree:        90000000 kB\n"
+          "MemAvailable:   93032328 kB\n");
+    Write(lxc / "sys" / "devices" / "system" / "node" / "node0" / "meminfo",
+          "Node 0 MemTotal:       197132288 kB\n"
+          "Node 0 MemFree:         20000000 kB\n");
+    Write(lxc / "proc" / "self" / "cgroup", "0::/system.slice/gufo.service\n");
+    const auto cgroup = lxc / "sys" / "fs" / "cgroup";
+    Write(cgroup / "memory.max", std::to_string(92 * kGiB) + "\n");
+    Write(cgroup / "system.slice" / "gufo.service" / "memory.max", "max\n");
+    const gufo::diagnostics::LinuxSysfs container(lxc / "sys", lxc / "proc");
+    Expect(container.QueryNodeMemTotal() == 197132288ull * 1024,
+           "the node files report the host's memory");
+    Expect(container.QueryCgroupMemoryLimit() == 92 * kGiB,
+           "the limit of a limited ancestor is found");
+    const auto inventory = gufo::diagnostics::CollectSystemInventory(container);
+    Expect(inventory.memory.total_bytes == 197132288ull * 1024 &&
+               inventory.memory.cgroup_limit_bytes == 92 * kGiB,
+           "the inventory reports host memory and the limit separately");
+    Expect(inventory.ToHuman().find("Memory Limit        : 92 GiB (cgroup)") !=
+               std::string::npos,
+           "the human report names the limit");
+    Write(cgroup / "memory.max", "max\n");
+    Expect(!container.QueryCgroupMemoryLimit(),
+           "unlimited cgroups report no limit");
+    Expect(!gufo::diagnostics::LinuxSysfs(lxc / "none", lxc / "none")
+                .QueryNodeMemTotal(),
+           "without node files there is no node total");
+  }
 
   std::filesystem::remove_all(root);
   std::cout << "linux_sysfs_test: all checks passed\n";

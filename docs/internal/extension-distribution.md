@@ -85,12 +85,12 @@ inference needs:
 - **Files:** read-only models, binary and extension store. Only `/tmp` and a
   [`--cache-disk`](../cache.md#disk) directory need to be writable.
 - **Privileges:** no capabilities and no new privileges; an unlimited
-  `memlock` limit, as in [install](../install.md#container).
+  `memlock` limit, as in [install](../install/container.md).
 
 Install or build the extension in a separate step, with network access but no
 devices or models, and pin an exact commit. Gufo has no authentication, so
 remote clients need a reverse proxy with TLS and access control; see
-[exposure](../server.md#exposure).
+[exposure](../server/README.md#exposure).
 
 > **Warning:** This limits what an extension can reach; it isn't a sandbox. The
 > process still drives the GPU, reads every mounted model and sees every
@@ -140,7 +140,7 @@ lists no `host_extensions` and says why, so `install` refuses before building.
 
 ## Linux source and CMake recipe
 
-From a Gufo checkout with the [build dependencies](../install.md#build-from-source)
+From a Gufo checkout with the [build dependencies](../install/source.md)
 or inside `nix develop`:
 
 ```sh
@@ -198,10 +198,12 @@ The check matches each selected extension's `packages.windows` against
 `vcpkg.json`; for extra ports, pass a combined manifest with `--manifest` and
 configure with `-DVCPKG_MANIFEST_DIR`. The reusable Windows workflow accepts
 `extension-repo` and `extension-ref` (pin a full commit); a release-tag build
-stays lock-selected. Before zipping a runtime, run
-`python tools/windows/check_bundle.py C:/dist/gufo-runtime` (with
-`pefile==2024.8.26`) to check imports and the video runtime manifest, then
-extract the final ZIP into a fresh directory and repeat the checks there.
+stays lock-selected. Stage the runtime's DLLs with
+`python tools/windows/stage_bundle.py` (the import closure plus the declared
+self-opened and vendor-opened libraries, as `windows-build.yml` does). Before
+zipping it, run `python tools/windows/check_bundle.py C:/dist/gufo-runtime` to
+check imports and the runtime library manifests, then extract the final ZIP
+into a fresh directory and repeat the checks there.
 Windows support claims need native Windows execution evidence.
 
 ## Install audit

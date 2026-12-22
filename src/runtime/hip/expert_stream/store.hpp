@@ -80,7 +80,9 @@ struct Policy {
   /* Uses decay with this half-life, in tokens of the layer's clock; a
    * Prepare counts at most use_cap uses per expert and advances the clock by
    * at most clock_rows tokens. The victim is the slot with the largest
-   * age / 2^class, class = floor(log2(uses)) up to max_class. */
+   * age / 2^class, class = floor(log2(uses)) up to max_class. While a pass
+   * prepares layer l, the experts of later layers count as used one clock
+   * step of the pass later: they are the pass's next work. */
   double use_half_life = 2048.0;
   uint32_t use_cap = 4;
   double max_class = 7.0;
@@ -89,8 +91,15 @@ struct Policy {
   double seed_uses = 0.5;
   /* Once full, a batch larger than recent_rows tokens admits only the
    * experts its last recent_rows tokens route and those it routes at least
-   * max(4, tokens / 32) times. */
+   * max(4, min(tokens, narrow_rows) / 32) times: a wide prefill pass admits
+   * what the narrow passes it replaces would have. Batches up to recent_rows
+   * tokens (decode) evict within their size class; larger ones may take
+   * larger classes' slots. */
   uint32_t recent_rows = 16;
+  /* Rows of a default (narrow) prompt pass. Batches of more than
+   * recent_rows and at most narrow_rows tokens feed the narrow prompt
+   * counters of Stats. */
+  uint32_t narrow_rows = 2048;
   /* Batches of at least sweep_tokens adopt a prefill-scale prefetch. */
   uint32_t sweep_tokens = 1024;
   uint32_t demand_stage_rows = 64;    // expert rows the demand stage holds
@@ -112,6 +121,19 @@ struct Stats {
   uint64_t cache_bytes = 0;
   uint64_t prefetch_bytes = 0;          // staged by background prefetch jobs
   uint64_t prefetch_dropped_bytes = 0;  // prefetched bytes no prepare consumed
+  /* Narrow prompt passes (Policy::narrow_rows): their tokens, the expert
+   * bytes their layers read (on demand or adopted from a prefetch) and the
+   * time they waited for demand reads. */
+  uint64_t narrow_tokens = 0;
+  uint64_t narrow_bytes_read = 0;
+  uint64_t narrow_read_wait_ns = 0;
+  /* Cache pages mapped and the time it took (device page creation, mapping
+   * and any remap barrier): what this host charges for new GPU pages. */
+  uint64_t map_bytes = 0;
+  uint64_t map_ns = 0;
+  /* The seed's reads: what the drive delivers for a bulk expert read. */
+  uint64_t seed_read_bytes = 0;
+  uint64_t seed_read_ns = 0;
 };
 
 /* What Prepare stages for the layer, for work overlapped with the reads. The
@@ -183,8 +205,22 @@ public:
   /* Free memory below which the cache stops growing
    * (Policy::live_floor_bytes). */
   uint64_t FloorBytes() const;
+  /* Whether the cache lives in device memory the host does not share: an
+   * integrated GPU's dedicated memory where it exceeds the host's available
+   * memory (Windows with a BIOS carve-out). Host memory pressure then does
+   * not concern it. */
+  bool InDeviceMemory() const;
+  /* Memory the cache may grow into now, as a grant counts it: the free
+   * dedicated memory when InDeviceMemory, else the host memory available
+   * (gufo::ext::HostAvailableBytes). */
+  uint64_t AvailableBytes() const;
 
-  /* Routes are device [n_tokens][top_k]; -1 marks a dropped row. On success
+  /* Routes are device [n_tokens][route_width] (0 means top_k): the first
+   * top_k of each row are its experts, -1 marking a dropped slot; any more
+   * are the router's next ranks, best first, -1 for none. Those only restart
+   * their experts' eviction age (with the use count decayed to now), in
+   * passes of at most Policy::recent_rows tokens; they are never read. False
+   * when route_width is below top_k or a rank is out of range. On success
    * tables[0..pieces) hold the layer's device tables, valid until the next
    * call. Calls are serialized.
    *
@@ -201,7 +237,8 @@ public:
                const void** tables,
                bool (*overlap)(void*, const Overlap*) = nullptr,
                void* overlap_context = nullptr,
-               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr);
+               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr,
+               uint32_t route_width = 0);
 
   /* Queue a background read of the given uncached experts of `layer` into
    * the stage set the layer's next Prepare consumes, without displacing

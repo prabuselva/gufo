@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
@@ -24,13 +25,15 @@ namespace gufo::sampling {
 // verification.
 class JsonConstraint {
 public:
-  // Grammars built into core. kQwen and kDeepSeek are the descriptors that
-  // Syntax() returns; a provider whose call syntax is none of these describes
-  // it with ToolSyntax instead of adding an entry here. kGemma4 compiles the
-  // schema directly in the Gemma 4 call spelling (staging). Ling 3.0 Flash
-  // writes its native `<arg_key>` calls without a grammar; the HTTP layer
-  // recognizes the frames in the output instead. The reference project
-  // constrains this dialect with neither form.
+  // Grammars built into core. kQwen is the descriptor that Syntax() returns;
+  // a provider whose call syntax is none of these describes it with ToolSyntax
+  // instead of adding an entry here. Fork retention: core upstream narrowed
+  // this to {kJson, kQwen}, but Gufo keeps kDeepSeek for its DeepSeek built-in
+  // descriptor, and adds kGemma4, which compiles the schema directly in the
+  // Gemma 4 call spelling (staging). Ling 3.0 Flash writes its native
+  // `<arg_key>` calls without a grammar; the HTTP layer recognizes the frames
+  // in the output instead, and the reference project constrains this dialect
+  // with neither form.
   enum class ToolFormat { kJson, kQwen, kDeepSeek, kGemma4, kLing3 };
   // How JSON-shaped native arguments spell JSON values. The defaults are JSON;
   // schema semantics (types, bounds, finite values, required and closed
@@ -51,6 +54,10 @@ public:
     bool whitespace{true};
     // Object members in sorted key order instead of schema order.
     bool sorted_keys{false};
+    // The root object of a closed schema (a tool's parameters) with its
+    // members in any order, each at most once, instead of schema order:
+    // for models that write arguments in their own order.
+    bool any_order_root{false};
     // The root object as keyword arguments, `k='v', n=3`, without braces.
     // Root strings, booleans and null may also use Python's spelling; nested
     // values stay JSON. Property names must be identifiers.
@@ -67,12 +74,36 @@ public:
   // and string="false") raw and JSON values are both admitted where the
   // schema allows them. A key ends at the first byte of raw_value_open, which
   // typed_value_open must share.
+  //
+  // With value_close_prefix and value_close_suffix (both nonempty, and
+  // value_close empty), each value's closer repeats its key instead, as in
+  // MiniMax-M3.1's `<city>Recife</city>`:
+  //   value_close_prefix KEY value_close_suffix
+  // A declared key's raw TEXT ends at its own closer, and a closer naming
+  // another key is refused. An undeclared key (additional properties) cannot
+  // be matched: its raw TEXT ends at the first value_close_prefix, and its
+  // closer admits any key that ends at the first byte of value_close_suffix.
+  //
+  // With xml_item (needing equal openers and per-key closers), a typed value
+  // is spelled as MiniMax-M3.1's to_xml writes it and llama.cpp's MiniMax-M3
+  // grammar admits it (common/parsers/minimax-m3.cpp at 1579b025): a schema
+  // that may be a string is raw TEXT; an object declaring properties is its
+  // members, `parameter_open KEY raw_value_open VALUE Close(KEY)`, required
+  // ones in schema order and then optional ones in any order; an array is any
+  // number of `parameter_open xml_item raw_value_open VALUE Close(xml_item)`;
+  // a union is one of its alternatives; any other value is JSON. Elements are
+  // separated by llama.cpp's SPACE_RULE, which may also end a container.
   struct TaggedArguments {
     std::string parameter_open;
     std::string raw_value_open;
     std::string typed_value_open;
     std::string value_close;
     std::string parameter_separator;
+    std::string value_close_prefix;
+    std::string value_close_suffix;
+    std::string xml_item;
+    // The closer of `key`'s value: value_close, or the per-key closer.
+    [[nodiscard]] std::string Close(std::string_view key) const;
     auto operator<=>(const TaggedArguments&) const = default;
   };
   // A native call written as
@@ -109,7 +140,7 @@ public:
     ValueSyntax values;
     std::optional<TaggedArguments> tagged;
     // A complete call header (`open` + `name_prefix`) written inside the
-    // reasoning phase ends it, as for the Qwen and DeepSeek grammars.
+    // reasoning phase ends it, as for the Qwen grammar.
     bool reasoning_header{false};
     auto operator<=>(const ToolSyntax&) const = default;
   };
@@ -196,9 +227,28 @@ public:
   static std::shared_ptr<const JsonConstraint> WithoutTools(
       const ToolSyntax& syntax, std::string_view end = {});
 
+  struct WhitespaceStyle {
+    std::string after_open;
+    std::string after_colon;
+    std::string after_comma;
+    std::string before_close;
+    bool has_open{false};
+    bool has_colon{false};
+    bool has_comma{false};
+    bool has_close{false};
+  };
+
   [[nodiscard]] State Start() const;
   [[nodiscard]] State Advance(const State& state, unsigned char byte) const;
   [[nodiscard]] bool Complete(const State& state) const;
+  /// Deterministic literal bytes required next from `state`, stopping before
+  /// any grammar choice, completion, or reasoning span. When `style` is set,
+  /// optional JSON whitespace (`SPACE_RULE`) before a single forced byte is
+  /// bridged using the observed formatting style.
+  [[nodiscard]] std::string ForcedPrefix(const State& state,
+                                         std::size_t max_bytes = 128,
+                                         const WhitespaceStyle* style = nullptr,
+                                         char previous_byte = '\0') const;
   [[nodiscard]] const std::string& prompt() const { return prompt_; }
 
 private:
@@ -253,6 +303,16 @@ public:
   [[nodiscard]] bool Allows(const JsonConstraint& grammar,
                             const JsonConstraint::State& state,
                             std::uint32_t token) const;
+  /// Greedily tokenizes `bytes` through the vocabulary trie (longest allowed
+  /// match per step), returning up to `max_tokens` valid continuations from
+  /// `state`.
+  [[nodiscard]] std::vector<std::uint32_t> TokenizeForcedPrefix(
+      const JsonConstraint& grammar, const JsonConstraint::State& state,
+      std::string_view bytes, std::size_t max_tokens) const;
+  [[nodiscard]] std::string_view PieceText(std::uint32_t token) const noexcept {
+    return token < pieces_.size() ? std::string_view(pieces_[token].text)
+                                  : std::string_view{};
+  }
   [[nodiscard]] std::size_t size() const { return pieces_.size(); }
 
 private:

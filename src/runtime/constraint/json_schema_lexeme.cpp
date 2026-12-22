@@ -15,6 +15,7 @@
 #include "src/formats/json/cpp/json_number_limits.hpp"
 #include "src/runtime/constraint/json_schema_call.hpp"
 #include "src/runtime/constraint/json_schema_regex.hpp"
+#include "src/runtime/constraint/json_schema_regex_cache.hpp"
 
 namespace gufo::sampling {
 namespace {
@@ -110,12 +111,13 @@ class StringLexeme final : public JsonSchemaLexeme {
   using State = std::array<std::uint32_t, Fields>;
 
 public:
-  explicit StringLexeme(const json::Value& schema) {
+  explicit StringLexeme(const json::Value& schema,
+                        JsonSchemaRegexCache* cache) {
     // Lengths, pattern and format, checked by the Rust compiler. Formats
     // follow JSON Schema's RFC-backed string formats. The grammar validates
     // decoded strings, so an escaped character has exactly the same meaning
     // as its UTF-8 spelling.
-    const detail::JsonSchemaKeywords<4> keywords(
+    const detail::JsonSchemaKeywords<4, false> keywords(
         schema, {"minLength", "maxLength", "pattern", "format"});
     detail::JsonSchemaCall call;
     call.Check(gufo_json_schema_string(keywords.data(), &minimum_, &maximum_,
@@ -127,9 +129,15 @@ public:
       static const auto unconstrained =
           JsonSchemaRegex::Compile({}, UINT32_MAX);
       regex_ = unconstrained;
+    } else if (cache && cache->regex && cache->maximum == maximum_ &&
+               cache->patterns == patterns) {
+      regex_ = cache->regex;
     } else {
       regex_ = JsonSchemaRegex::Compile(patterns, maximum_);
+      if (cache)
+        *cache = {regex_, std::move(call.outputs), maximum_};
     }
+    maximum_suffix_ = regex_->MaximumSuffix();
     if (!regex_->CanFinish(regex_->Start(), minimum_, maximum_))
       throw JsonSchemaEmpty(
           "JSON Schema: string predicates and lengths have no matching value");
@@ -169,7 +177,7 @@ private:
     // A token can complete at most one Unicode character per byte. If even
     // its longest accepting suffix fits, the upper bound cannot affect its
     // mask. Only canonicalize the cache key; the request keeps its true count.
-    const auto window = token_bytes + regex_->MaximumSuffix();
+    const auto window = token_bytes + maximum_suffix_;
     if (scalar_only_ && state[Count] < minimum_ &&
         minimum_ - state[Count] > token_bytes) {
       // No vocabulary token can reach the minimum or close this string yet.
@@ -357,7 +365,11 @@ private:
     const auto count = state[Count] + 1;
     if (!scalar_only_) {
       const auto next = regex_->Advance(state[Dfa], cp);
-      if (!regex_->CanFinish(next, RemainingMinimum(count), maximum_ - count))
+      // Every live transition can finish within maximum_suffix_ codepoints.
+      const auto remaining = maximum_ - count;
+      if (next == JsonSchemaRegex::kDead ||
+          ((count < minimum_ || remaining < maximum_suffix_) &&
+           !regex_->CanFinish(next, RemainingMinimum(count), remaining)))
         return false;
       state[Dfa] = next;
     }
@@ -409,7 +421,7 @@ private:
                    0x10000 + (std::min(last, 0xdbffU) - 0xd800 + 1) * 1024 - 1);
     return false;
   }
-  std::uint32_t minimum_{0}, maximum_{UINT32_MAX};
+  std::uint32_t minimum_{0}, maximum_{UINT32_MAX}, maximum_suffix_{0};
   bool scalar_only_{false};
   std::shared_ptr<const JsonSchemaRegex> regex_;
 };
@@ -420,8 +432,9 @@ private:
 // literal data. The enclosing grammar supplies the parameter delimiter.
 class RawStringLexeme final : public JsonSchemaLexeme {
 public:
-  RawStringLexeme(const json::Value& schema, std::string delimiter)
-      : string_(schema),
+  RawStringLexeme(const json::Value& schema, std::string delimiter,
+                  JsonSchemaRegexCache* cache)
+      : string_(schema, cache),
         delimiter_(std::move(delimiter)),
         failure_(delimiter_.size()),
         can_close_(delimiter_.size(), true) {
@@ -436,9 +449,10 @@ public:
                           std::size_t token_bytes) const override {
     if (encoded.empty())
       return;
-    auto state = StringLexeme::Load(std::string_view(encoded).substr(1));
+    auto state =
+        StringLexeme::Load(std::string_view(encoded).substr(MatchBytes()));
     string_.Canonicalize(state, token_bytes);
-    StringLexeme::Store(encoded.data() + 1, state);
+    StringLexeme::Store(encoded.data() + MatchBytes(), state);
   }
   Match Check(std::string_view bytes) const override {
     std::string state;
@@ -453,14 +467,14 @@ public:
   Match Advance(std::string& encoded, unsigned char byte) const override {
     if (delimiter_.empty())
       return {};
-    const auto matched = AdvanceDelimiter(
-        encoded.empty() ? 0 : static_cast<unsigned char>(encoded.front()),
-        byte);
+    const auto matched =
+        AdvanceDelimiter(encoded.empty() ? 0 : LoadMatched(encoded), byte);
     if (matched == delimiter_.size())
       return {};
     auto state = encoded.empty()
                      ? string_.Start()
-                     : StringLexeme::Load(std::string_view(encoded).substr(1));
+                     : StringLexeme::Load(
+                           std::string_view(encoded).substr(MatchBytes()));
     Match result;
     if (byte == '"' || byte == '\\') {
       result = string_.AdvanceState(state, '\\');
@@ -479,15 +493,33 @@ public:
     }
     if (!result.prefix)
       return {};
-    encoded.resize(1 + sizeof(state));
-    encoded.front() = static_cast<char>(matched);
-    StringLexeme::Store(encoded.data() + 1, state);
+    encoded.resize(MatchBytes() + sizeof(state));
+    StoreMatched(encoded.data(), matched);
+    StringLexeme::Store(encoded.data() + MatchBytes(), state);
     // The first delimiter must begin after the value, not inside a trailing
     // prefix. A value ending in a partial closer must not admit two closers.
     return {true, can_close_[matched] && string_.CanClose(state)};
   }
 
 private:
+  // Keep the compact representation for the usual short grammar tags.
+  std::size_t MatchBytes() const {
+    return delimiter_.size() <= 256 ? 1 : sizeof(std::size_t);
+  }
+  std::size_t LoadMatched(std::string_view encoded) const {
+    if (MatchBytes() == 1)
+      return static_cast<unsigned char>(encoded.front());
+    std::size_t matched;
+    std::memcpy(&matched, encoded.data(), sizeof(matched));
+    return matched;
+  }
+  void StoreMatched(char* encoded, std::size_t matched) const {
+    if (MatchBytes() == 1)
+      *encoded = static_cast<char>(matched);
+    else
+      std::memcpy(encoded, &matched, sizeof(matched));
+  }
+
   std::size_t AdvanceDelimiter(std::size_t matched, unsigned char byte) const {
     while (matched && static_cast<unsigned char>(delimiter_[matched]) != byte)
       matched = failure_[matched - 1];
@@ -577,6 +609,10 @@ public:
         state.inline_quote = 0;
       state.closing_fence = state.nonblank = 0;
     } else if (byte != ' ' && byte != '\t' && byte != '\r') {
+      // A closing run glued to markup (```<tool_call>) ends the block, as
+      // generation parsing's QuoteTracker reads it.
+      if (byte == '<' && state.fence && state.closing_fence)
+        state.fence = state.fence_char = 0;
       state.closing_fence = 0;
     }
     const auto advance = [&](std::uint32_t prefix, std::string_view marker,
@@ -635,11 +671,21 @@ private:
 
 std::shared_ptr<const JsonSchemaLexeme> JsonSchemaLexeme::String(
     const json::Value& schema) {
-  return std::make_shared<StringLexeme>(schema);
+  return std::make_shared<StringLexeme>(schema, nullptr);
 }
 std::shared_ptr<const JsonSchemaLexeme> JsonSchemaLexeme::RawString(
     const json::Value& schema, std::string delimiter) {
-  return std::make_shared<RawStringLexeme>(schema, std::move(delimiter));
+  return std::make_shared<RawStringLexeme>(schema, std::move(delimiter),
+                                           nullptr);
+}
+
+std::shared_ptr<const JsonSchemaLexeme> JsonSchemaRegexCache::String(
+    const json::Value& schema) {
+  return std::make_shared<StringLexeme>(schema, this);
+}
+std::shared_ptr<const JsonSchemaLexeme> JsonSchemaRegexCache::RawString(
+    const json::Value& schema, std::string delimiter) {
+  return std::make_shared<RawStringLexeme>(schema, std::move(delimiter), this);
 }
 std::shared_ptr<const JsonSchemaLexeme> JsonSchemaLexeme::Whitespace() {
   static const auto whitespace = std::make_shared<WhitespaceLexeme>();

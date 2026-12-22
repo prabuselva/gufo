@@ -1,9 +1,11 @@
 #include "src/runtime/mem/ledger.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <system_error>
 
 #include "src/platform/os/os_info.hpp"
 
@@ -42,6 +44,8 @@ std::optional<std::uint64_t> ReadMeminfo(std::string_view wanted) {
   text << file.rdbuf();
   return ParseMeminfo(text.str(), wanted);
 }
+
+thread_local const HostBudgetTesting* host_budget_testing{};
 
 }  // namespace
 
@@ -85,16 +89,21 @@ std::optional<std::uint64_t> ParseBuddyinfoPageBlocks(
 }
 
 std::uint64_t HostFreeFloorBytes() {
-  static const std::uint64_t floor =
-      HostFloorBytes() + (std::uint64_t{4} << 30);
-  return floor;
+  if (host_budget_testing)
+    return host_budget_testing->free_floor_bytes;
+  static const std::uint64_t background = HostFloorBytes();
+  const auto reserve = std::max(kDefaultHostReserveBytes, HostReserveBytes());
+  return reserve +
+         std::min(background,
+                  std::numeric_limits<std::uint64_t>::max() - reserve);
 }
 
 bool CanCreatePagesWithoutReclaim(std::uint64_t bytes) {
   const std::uint64_t floor = HostFreeFloorBytes();
   // Blocks to spare beyond the request: 512 MiB.
   constexpr std::uint64_t kMargin = std::uint64_t{256} * kPageBytes;
-  if (HostFreeBytes() < floor + bytes)
+  const auto free = HostFreeBytes();
+  if (free < floor || free - floor < bytes)
     return false;
   std::ifstream file("/proc/buddyinfo");
   if (!file)
@@ -102,30 +111,73 @@ bool CanCreatePagesWithoutReclaim(std::uint64_t bytes) {
   std::ostringstream text;
   text << file.rdbuf();
   const auto blocks = ParseBuddyinfoPageBlocks(text.str());
-  return !blocks || *blocks >= bytes + kMargin;
+  return !blocks || (*blocks >= kMargin && *blocks - kMargin >= bytes);
+}
+
+std::optional<std::uint64_t> ParseVmstatCounter(std::string_view vmstat,
+                                                std::string_view name) {
+  while (!vmstat.empty()) {
+    const auto end = vmstat.find('\n');
+    const auto line = vmstat.substr(0, end);
+    vmstat = end == std::string_view::npos ? std::string_view{}
+                                           : vmstat.substr(end + 1);
+    if (line.size() <= name.size() || !line.starts_with(name) ||
+        line[name.size()] != ' ')
+      continue;
+    std::uint64_t value = 0;
+    const auto digits = line.substr(name.size() + 1);
+    const auto [ptr, ec] =
+        std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    if (ec != std::errc{} || ptr == digits.data())
+      return std::nullopt;
+    return value;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t> HostRefaultedFileBytes() {
+  std::ifstream file("/proc/vmstat");
+  if (!file)
+    return std::nullopt;
+  std::ostringstream text;
+  text << file.rdbuf();
+  const auto pages = ParseVmstatCounter(text.str(), "workingset_refault_file");
+  if (!pages)
+    return std::nullopt;
+  return *pages * platform::PageSizeBytes();
 }
 
 std::uint64_t HostAvailableBytes() {
+  if (host_budget_testing)
+    return host_budget_testing->available_bytes;
   if (const auto available = ReadMeminfo("MemAvailable:"))
     return *available;
   return platform::AvailableMemoryBytes();
 }
 
-std::uint64_t BackgroundFloorBytes(std::uint64_t total_bytes) noexcept {
-  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
-  return std::clamp<std::uint64_t>(total_bytes / 16, 4 * kGiB, 8 * kGiB);
+UsableBorrow UsableBorrowForHost(std::size_t borrowable) {
+  const auto floor = HostFreeFloorBytes();
+  return {borrowable ? BorrowableAboveFreeFloor(borrowable,
+                                                HostAvailableBytes(), floor)
+                     : 0,
+          floor};
+}
+
+HostBudgetTesting::HostBudgetTesting(std::uint64_t available,
+                                     std::uint64_t free_floor) noexcept
+    : available_bytes(available),
+      free_floor_bytes(free_floor),
+      previous_(host_budget_testing) {
+  host_budget_testing = this;
+}
+
+HostBudgetTesting::~HostBudgetTesting() {
+  host_budget_testing = previous_;
 }
 
 std::uint64_t HostFloorBytes() {
   const auto memory = platform::QueryHostMemory();
   return BackgroundFloorBytes(memory ? memory->total_bytes : 0);
-}
-
-bool HeapCoversHost(std::uint64_t heap_total_bytes,
-                    std::uint64_t host_total_bytes) noexcept {
-  return host_total_bytes != 0 &&
-         heap_total_bytes + BackgroundFloorBytes(host_total_bytes) >=
-             host_total_bytes;
 }
 
 }  // namespace gufo::mem

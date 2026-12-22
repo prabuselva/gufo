@@ -32,9 +32,11 @@ typedef struct GufoHttpRequestView {
   GufoHttpSliceView body;
   const GufoHttpHeaderView* headers;
   size_t headers_len;
-  GufoHttpSliceView peer_addr;
+  /* The socket peer, or for a loopback peer the client a local proxy named
+     in X-Forwarded-For. */
+  GufoHttpSliceView client_addr;
   int http11;
-  GufoHttpCancel* cancel;
+  const GufoHttpCancel* cancel; /* borrowed for the handler call */
   /* Nonzero when the transport refused the request before reading it whole:
      the HTTP status (400, 413, 431 or 500) to answer with. The body is then
      empty and the connection closes after the response. */
@@ -56,6 +58,27 @@ typedef void (*GufoHttpHandlerFn)(void* context,
    and after each request. May be NULL. */
 typedef int (*GufoHttpDeviceLostFn)(void* context);
 
+/* Largest health reply a GufoHttpLivenessFn can write. The transport sizes its
+   buffer with this and the application refuses to answer rather than truncate,
+   so the two numbers must move together: the Rust side mirrors it as
+   LIVENESS_REPLY_MAX in src/protocol/http_server/src/connection.rs. Today's
+   largest reply - the device-lost 503 with its CORS headers - needs well under
+   a third of it. */
+#define GUFO_HTTP_LIVENESS_REPLY_MAX 1024
+
+/* Writes the whole health answer - status line, the application's shared
+   response headers, Content-Length, Connection: close and body - into `buf`
+   and returns its length. Called from the transport when the connection budget
+   is spent, so no request slot exists: it reaches scheduler state only - an
+   atomic load behind a short shared_ptr snapshot lock - and never a queue, a
+   batch or a device call, which is what keeps it from taking work past the
+   budget. Returns 0 having written nothing when no answer could be produced,
+   and the transport then closes the connection unanswered. A NULL callback is
+   the ordinary refusal instead, byte-identical: it is the absence of an
+   application, not a failure to answer. */
+typedef size_t (*GufoHttpLivenessFn)(void* context, uint8_t* buf,
+                                     size_t buf_len);
+
 /* Called on the request's handler thread once a WebSocket upgrade completes,
    from within gufo_http_respond_websocket. */
 typedef void (*GufoWsHandlerFn)(void* context, GufoWsSession* session);
@@ -74,6 +97,12 @@ typedef struct GufoHttpServerConfig {
   void* handler_context;
   GufoHttpDeviceLostFn device_lost;
   void* device_lost_context;
+  /* Answers a health poll that arrives with the connection budget spent.
+     Appended last and mirrored field-for-field, in order, by the #[repr(C)]
+     GufoHttpServerConfig in src/protocol/http_server/src/lib.rs: the two
+     declarations must change together. */
+  GufoHttpLivenessFn liveness;
+  void* liveness_context;
 } GufoHttpServerConfig;
 
 /* Returns 1 if host is a valid numeric IPv4 or IPv6 literal (with optional
@@ -102,6 +131,9 @@ void gufo_http_server_free(GufoHttpServer* server);
 
 /* Returns 1 if the client has disconnected or the request was cancelled. */
 int gufo_http_cancel_is_cancelled(const GufoHttpCancel* cancel);
+/* Keep a cancellation flag beyond the handler call. Null is a no-op. */
+const GufoHttpCancel* gufo_http_cancel_retain(const GufoHttpCancel* cancel);
+void gufo_http_cancel_release(const GufoHttpCancel* cancel);
 
 /* Sends a buffered response. Returns 1 if delivered, 0 if disconnected. */
 int gufo_http_respond_buffered(GufoHttpResponder* responder, int status,
