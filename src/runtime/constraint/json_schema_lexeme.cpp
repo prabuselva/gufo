@@ -565,16 +565,6 @@ public:
     Scan state{};
     if (!encoded.empty())
       std::memcpy(&state, encoded.data(), sizeof(state));
-    if (end_ == ReasoningEnd::kTool) {
-      // A required call must start at the very first token. A thought that
-      // precedes it is framed by the explicit channel end, owned by kExplicit.
-      if (byte != static_cast<std::uint8_t>(tool_prefix_[state.tool_prefix]))
-        return {false, false};
-      const auto done = ++state.tool_prefix == tool_prefix_.size();
-      if (!done)
-        encoded.assign(reinterpret_cast<const char*>(&state), sizeof(state));
-      return {!done, done};
-    }
     const bool line_start = !state.nonblank;
     if (byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n')
       state.nonblank = 1;
