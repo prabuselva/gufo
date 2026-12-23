@@ -98,6 +98,10 @@ void AttachImages(const ext::TextPromptOptions& options,
   }
 }
 
+#if defined(ENGINE_ENABLE_HIP)
+// Building a vision prompt needs the GPU `qwen::vision::Encoder` tower, so
+// this helper exists only in HIP builds (qwen36_a3b's CLI runner, the sole
+// caller, is itself HIP-only). A CPU build rejects image input earlier.
 std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
     const ext::TextPromptOptions& opt,
     const tokenization::QwenTokenizer& tokenizer,
@@ -114,6 +118,7 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
           tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
           encoder->identity(), kDefaultContext));
 }
+#endif  // defined(ENGINE_ENABLE_HIP)
 
 #if !defined(ENGINE_ENABLE_HIP)
 int RejectOnCpu(std::string_view name,
