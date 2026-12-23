@@ -4,7 +4,7 @@
   "target": "gufo_qwen_image_21",
   "kind": "static",
   "purpose": "Qwen-Image-21 image understanding runtime: weights, tokenizer and vision input.",
-  "consumers": [],
+  "consumers": ["gufo_http"],
   "checks": [
     "qwen_image_21_lora_dump",
     "qwen_image_21_probe"

@@ -4,6 +4,6 @@
   "target": "gufo_qwen3_tts",
   "kind": "static",
   "purpose": "Qwen3-TTS CustomVoice speech model: text and speech encoders, talker and vocoder.",
-  "consumers": [],
+  "consumers": ["gufo_http"],
   "checks": []
 }

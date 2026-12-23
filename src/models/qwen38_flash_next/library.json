@@ -5,7 +5,9 @@
   "kind": "static",
   "purpose": "Qwen3.8-Flash-Next's binding of the shared qwen4exp engine (src/families/qwen/qwen4exp_engine): its probes, ModelTraits and operator table.",
   "consumers": [
-    "bench_cli_test"
+    "bench_cli_test",
+    "gufo_llm_cli",
+    "gufo_serving"
   ],
   "checks": [
     "qwen_vision_serving_test"
