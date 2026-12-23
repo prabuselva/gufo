@@ -15,7 +15,7 @@
 
 #include "src/formats/json/cpp/json.hpp"
 #include "src/runtime/constraint/json_constraint.hpp"
-#include "src/runtime/sampling/sampling_logit_row.hpp"
+#include "tests/runtime/constraint/typed_tagged_syntax.hpp"
 
 namespace {
 
@@ -31,37 +31,6 @@ void Expect(bool condition, std::string_view message) {
   if (!condition) {
     std::cerr << "FAILED: " << message << '\n';
     std::exit(1);
-  }
-}
-
-void TestBlockMaximum() {
-  const float nan = std::numeric_limits<float>::quiet_NaN();
-  const float inf = std::numeric_limits<float>::infinity();
-  // Start unaligned and end at the allocation boundary. Exercise every
-  // masked tail, NaNs in either max operand, infinities and negative rows.
-  for (std::size_t n = 0; n <= 129; ++n) {
-    std::vector<float> values(n + 1, nan);
-    auto block = std::span(values).subspan(1);
-    for (int kind = 0; kind < 4; ++kind) {
-      for (std::size_t i = 0; i < n; ++i)
-        block[i] = kind == 0    ? nan
-                   : kind == 1  ? -inf
-                   : i % 7 == 0 ? nan
-                                : -static_cast<float>(i + 1);
-      if (kind == 3 && n != 0)
-        block[n - 1] = inf;
-      float expected = -inf;
-      for (float value : block)
-        expected = value > expected ? value : expected;
-      Expect(gufo::sampling::BlockMaximum(block) == expected,
-             "block maximum ignores NaN and handles every tail");
-    }
-    for (std::size_t winner = 0; winner < n; ++winner) {
-      std::fill(block.begin(), block.end(), -inf);
-      block[winner] = winner % 2 == 0 ? 0.0F : -0.0F;
-      Expect(gufo::sampling::BlockMaximum(block) == 0.0F,
-             "block maximum finds each lane including signed zero");
-    }
   }
 }
 
@@ -340,10 +309,10 @@ void TestReasoningBudgetFollowsGrammarEnd() {
       gufo::json::parse(R"({"type":"object",
         "properties":{"value":{"type":"string","const":"42"}},
         "required":["value"],"additionalProperties":false})"),
-      true, JsonConstraint::ToolFormat::kDeepSeek);
-  const auto tools = JsonConstraint::WithReasoning(
-      JsonConstraint::WithTools(nullptr, {{"record", arguments}}, true, false,
-                                JsonConstraint::ToolFormat::kDeepSeek));
+      true, gufo::sampling::test::TypedTaggedBlockSyntax());
+  const auto tools = JsonConstraint::WithReasoning(JsonConstraint::WithTools(
+      nullptr, {{"record", arguments}}, true, false,
+      gufo::sampling::test::TypedTaggedBlockSyntax()));
   const std::vector<std::string> native{
       "thinking", "</think>",
       "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n",
@@ -814,11 +783,134 @@ void TestLinearSampleMatchesDistribution() {
   Expect(draws > 600 && single > 30, "linear sample cases not covered");
 }
 
+void TestDraftGrammarTokensStylesAndGuards() {
+  const auto schema = gufo::json::parse(R"({
+    "type": "object",
+    "properties": {
+      "act": {"type": "string", "enum": ["schedule", "decline"]},
+      "note": {"type": "string"},
+      "urgent": {"type": "boolean"}
+    },
+    "required": ["act", "note", "urgent"],
+    "additionalProperties": false
+  })");
+  const auto grammar = JsonConstraint::Compile(schema, true);
+  const std::vector<ConstraintVocabulary::Piece> pieces = {
+      {"", true},            // 0: stop
+      {"{\"", false},        // 1
+      {"{\n", false},        // 2
+      {"  \"", false},       // 3
+      {"act", false},        // 4
+      {"\":\"", false},      // 5
+      {"\": \"", false},     // 6
+      {"s", false},          // 7
+      {"chedule", false},    // 8
+      {"\",\"", false},      // 9
+      {"\",\n  \"", false},  // 10
+      {"note", false},       // 11
+      {"2:30, ok", false},   // 12 (string with ':' and ',' inside!)
+      {"urgent", false},     // 13
+      {"\":", false},        // 14
+      {"\": ", false},       // 15
+      {"true", false},       // 16
+      {"}", false},          // 17
+      {"\n}", false},        // 18
+      {"\"", false},         // 19
+      {":", false},          // 20
+      {",", false},          // 21
+      {"\", \"", false},     // 22
+  };
+  auto vocab = std::make_shared<ConstraintVocabulary>(
+      static_cast<std::uint32_t>(pieces.size()),
+      [&](std::uint32_t id) { return pieces[id]; });
+  auto constraint = std::make_shared<TokenConstraint>();
+  constraint->grammar = grammar;
+  constraint->vocabulary = vocab;
+
+  // 1. Compact JSON auto-learns compact separators and ignores ':' / ',' inside
+  // strings.
+  SamplingConfig config;
+  config.constraint = constraint;
+  SamplerState compact(config);
+  compact.Accept(1);  // {"
+  Expect(compact.DraftGrammarTokens(8) == (std::vector<TokenId>{4, 14}),
+         "before colon style is seen, bridges act\":");
+  compact.Accept(4);  // act
+  compact.Accept(5);  // ":"
+  compact.Accept(7);  // s
+  Expect(compact.DraftGrammarTokens(8) == (std::vector<TokenId>{8, 9, 11, 5}),
+         "compact style drafts chedule\",\"note\":\"");
+  compact.Accept(8);
+  compact.Accept(9);
+  compact.Accept(11);
+  compact.Accept(5);
+  compact.Accept(12);  // "2:30, ok" inside string must NOT corrupt style!
+  compact.Accept(19);  // closing "
+  Expect(
+      compact.DraftGrammarTokens(8) == (std::vector<TokenId>{21, 19, 13, 14}),
+      "compact style stays intact after string containing ': ' and ', '");
+
+  // 1b. One-line JSON with ": " drafts ", " before its first comma (#1774).
+  SamplerState spaced(config);
+  spaced.Accept(1);  // {"
+  spaced.Accept(4);  // act
+  spaced.Accept(6);  // ": "
+  spaced.Accept(7);  // s
+  Expect(spaced.DraftGrammarTokens(8) == (std::vector<TokenId>{8, 22, 11, 6}),
+         "one-line style infers \", \" from \": \"");
+  SamplingConfig sampled_config = config;
+  sampled_config.temperature = 0.7F;
+  SamplerState sampled(sampled_config);
+  for (TokenId t : {TokenId{1}, TokenId{4}, TokenId{6}, TokenId{7}})
+    sampled.Accept(t);
+  Expect(sampled.DraftGrammarTokens(8) == (std::vector<TokenId>{8, 9, 11, 6}),
+         "sampled requests keep their drafts: no inferred comma spacing");
+
+  // 2. Pretty 2-space JSON auto-learns "\n  " and ": ".
+  SamplerState pretty(config);
+  pretty.Accept(2);  // {\n
+  pretty.Accept(3);  //   "
+  pretty.Accept(4);  // act
+  pretty.Accept(6);  // ": "
+  pretty.Accept(7);  // s
+  Expect(pretty.DraftGrammarTokens(8) == (std::vector<TokenId>{8, 10, 11, 6}),
+         "pretty style drafts chedule\",\\n  \"note\": \"");
+  pretty.Accept(8);
+  pretty.Accept(10);
+  pretty.Accept(11);
+  pretty.Accept(6);
+  pretty.Accept(12);  // 2:30, ok
+  pretty.Accept(19);  // "
+  // Verify closing brace on pretty style after all required fields:
+  SamplerState pretty_close(config);
+  for (TokenId t :
+       {TokenId{2}, TokenId{3}, TokenId{4}, TokenId{6}, TokenId{7}, TokenId{8},
+        TokenId{10}, TokenId{11}, TokenId{6}, TokenId{12}, TokenId{10},
+        TokenId{13}, TokenId{15}, TokenId{16}}) {
+    pretty_close.Accept(t);
+  }
+  Expect(pretty_close.DraftGrammarTokens(8) == (std::vector<TokenId>{18}),
+         "pretty style drafts \\n} at end of object");
+
+  // 3. Guards: WithoutConstraint, ResetHistory, and ForcedToken().
+  Expect(compact.WithoutConstraint().DraftGrammarTokens(8).empty(),
+         "WithoutConstraint returns no grammar drafts");
+  compact.ResetHistory({});
+  Expect(compact.DraftGrammarTokens(8).empty() ||
+             compact.AllowsToken(compact.DraftGrammarTokens(8).front()),
+         "ResetHistory clears observed style and resets grammar state");
+  SamplingConfig forcing = config;
+  forcing.reasoning_budget = Budget(0, {0});
+  SamplerState forced_sampler(forcing);
+  Expect(forced_sampler.ForcedToken().has_value() &&
+             forced_sampler.DraftGrammarTokens(8).empty(),
+         "ForcedToken suppresses grammar drafting");
+}
+
 int main() {
   TestLinearSampleMatchesDistribution();
   TestConstrainedTopKMatchesMaskedRow();
   TestConstrainedGreedyMatchesMaskedRow();
-  TestBlockMaximum();
   TestRawLogprobs();
   TestReasoningBudgetForcesTheEnd();
   TestReasoningBudgetWaitsForOpener();
@@ -829,6 +921,7 @@ int main() {
   TestReasoningBudgetFollowsGrammarEnd();
   TestCompactTargetContract();
   TestTopPOverLargeVocabularyMatchesDefinition();
+  TestDraftGrammarTokensStylesAndGuards();
   std::cout << "sampling_test passed\n";
   return 0;
 }

@@ -22,6 +22,7 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/serving/text/continuation_types.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
+#include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_publication_wait.hpp"
 
 namespace gufo::server {
@@ -134,6 +135,9 @@ public:
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);
+    /// The sampler has a constraint and draws no random numbers
+    /// (TextRunnerCapabilities::constrained_multi_token_decode).
+    [[nodiscard]] bool greedy_constrained() const noexcept;
     /// The text the runner's pieces hold back (TextModelRunner::HeldText),
     /// counting a selected token not advanced yet.
     [[nodiscard]] std::string HeldText() const;
@@ -164,10 +168,14 @@ public:
     std::unique_ptr<Impl> impl_;
   };
 
+  /// `automatic_ram_limit`: with an automatic RAM cache size, called once the
+  /// slots exist; the cache commits at most what it returns (a TP2 rank 0
+  /// waits there for rank 1's ceiling). It may throw to refuse the load.
   TextRunnerPool(
       std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
       std::optional<TextRunnerDiskCacheOptions> disk_cache = std::nullopt,
-      TextRunnerRamCacheOptions ram_cache = {});
+      TextRunnerRamCacheOptions ram_cache = {},
+      std::function<std::size_t()> automatic_ram_limit = {});
   ~TextRunnerPool();
 
   TextRunnerPool(const TextRunnerPool&) = delete;
@@ -210,6 +218,7 @@ public:
   struct StateTicket {
     std::size_t tokens{0};
     mem::StateReservation reservation;
+    std::shared_ptr<void> pinned_slot;
   };
   /// Runs a restore's copies, possibly on another thread, told how long they
   /// would stop the calling thread; see cache::RestoreCopyRunner.
@@ -224,6 +233,8 @@ public:
   /// wait for the disk write `waited_checkpoint`
   /// (TextPendingPublication::checkpoint_id): pass it only when the caller
   /// already waited for that write as long as it is worth, or 0.
+  /// `shared_prefix_tokens` ends the prefix new prompts are expected to
+  /// repeat, such as a leading system message (TextPreparedPrompt), or 0.
   [[nodiscard]] Request Acquire(
       std::vector<TextRunnerToken> prompt,
       const sampling::SamplingConfig& sampling,
@@ -232,7 +243,8 @@ public:
       bool reuse_prompt = true, std::size_t cache_prefix_tokens = 0,
       bool stop_at_eos = true, bool persist = true,
       StateTicket* state = nullptr, const RestoreCopyRunner& run_copies = {},
-      std::uint64_t waited_checkpoint = 0);
+      std::uint64_t waited_checkpoint = 0, bool capture = true,
+      RequestLora lora = {}, std::size_t shared_prefix_tokens = 0);
 
   /// Whether sessions share their demand-mapped state (#715): more sessions
   /// are configured at full context than fit at once. Each request then
@@ -260,7 +272,9 @@ public:
   /// in flight.
   [[nodiscard]] std::optional<StateTicket> ReserveState(
       std::size_t tokens, std::span<const TextRunnerToken> prompt,
-      const TextPromptContext* context);
+      const TextPromptContext* context, bool reuse_prompt = true,
+      std::size_t cache_prefix_tokens = static_cast<std::size_t>(-1),
+      bool capture = true);
   /// Raises a running request's claim to `tokens`, reclaiming idle
   /// sessions' state when short. False when it does not fit now.
   [[nodiscard]] bool ExtendState(Request& request, std::size_t tokens);
@@ -285,12 +299,16 @@ public:
   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
       std::span<const TextRunnerToken> prompt, const TextPromptContext* context,
       std::uint64_t checkpoint_id = 0) const;
-  /// When a text-only prompt repeats an idle live frontier's text, uses that
-  /// frontier's tokens for it, so a different split of a previous answer does
-  /// not lose the frontier (#1154). Moves `cache_prefix_tokens` with the
-  /// rewrite. `chat_template` allows whitespace the template trimmed from
-  /// the edges of a reply.
+  /// When a prompt repeats an idle live frontier's text, uses that frontier's
+  /// tokens for it, so a different split of a previous answer does not lose
+  /// the frontier (#1154). Moves `cache_prefix_tokens` with the rewrite, and
+  /// image positions through `TextPromptContext::Realigned` (#1539).
+  /// `chat_template` allows whitespace the template trimmed from the edges of
+  /// a reply. A non-empty `selection`, an adapter selection's input identity,
+  /// selects frontiers that ran it.
   bool AlignToLiveFrontier(std::vector<TextRunnerToken>& prompt,
+                           std::shared_ptr<const TextPromptContext>& context,
+                           const std::vector<std::uint8_t>& selection,
                            std::size_t& cache_prefix_tokens,
                            bool chat_template) const;
 
@@ -299,18 +317,34 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+/// Whether `runner`'s model writes Qwen tool values without framing newlines
+/// for `request`: its ToolGrammarSyntax spells them
+/// `<parameter=K>V</parameter>`, as MiMo's template does, rather than Qwen's
+/// `<parameter=K>\nV\n</parameter>`.
+[[nodiscard]] bool QwenVerbatimValues(const TextModelRunner& runner,
+                                      const ChatRequest& request);
+
+/// Whether `runner`'s grammar ends reasoning at the compact Qwen header
+/// QwenToolSyntax::kCompactCallOpen for `request` (MiMo's
+/// `<tool_call><function=`), so the response parsers must end it there too.
+[[nodiscard]] bool QwenCompactCallHeader(const TextModelRunner& runner,
+                                         const ChatRequest& request);
+
 /// Build output constraints and attach server-authored instructions as framing,
 /// preserving client message content and the model's native prompt layout.
 /// `tool_format` receives the built-in format the request was constrained
 /// with (none for a provider syntax) and `tool_dialect` the runner's dialect
 /// identity, which the response parsers select by. Throws
 /// std::invalid_argument for an identity that is neither built in nor
-/// registered.
+/// registered. `initial_override` replaces runner.InitialOutputState(request),
+/// for a TP2 worker that rebuilds rank 0's constraint without the request's
+/// messages.
 [[nodiscard]] std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr,
     std::string* tool_dialect = nullptr,
+    std::optional<InitialOutputState> initial_override = std::nullopt,
     std::optional<ext::ThoughtMarkers>* thought = nullptr);
 
 }  // namespace gufo::server

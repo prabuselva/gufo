@@ -38,7 +38,7 @@ CONTEXT = 32768
 COOL_TIMEOUT_S = 240
 # A suspected slowdown adds balanced pairs (one base-first, one PR-first) until
 # it clears or holds in all of them. A stall that slows a random 20-30% of arms,
-# as on Devlab's DeepSeek runners, then fails a no-op PR with probability
+# as seen on Devlab runners, then fails a no-op PR with probability
 # well below 1e-3 per phase instead of a few percent.
 CONFIRM_STEP = 2
 MAX_REPEATS = 6
@@ -379,6 +379,27 @@ def evaluate(arms):
     return phases, diverged
 
 
+def check_workload(arms, mode):
+    """Every request does its token work; every speculative binary executes drafts.
+
+    Drafts are counted per binary, over all of its arms: a gated drafter
+    (DeepSeek V4.1 DSpark) may correctly propose none for one of the word-list
+    prompts, or for a whole arm whose first request waited twice as long as
+    usual on streamed experts.
+    """
+    drafts = {}
+    for arm in arms:
+        requests = arm['requests'].values()
+        for request in requests:
+            if request['completion_tokens'] != GENERATED_TOKENS or request['prompt_tokens'] <= 0:
+                raise ValueError('phase workload did not perform the expected token work')
+        revision = arm.get('revision')
+        drafts[revision] = drafts.get(revision, 0) + sum(
+            request['draft_tokens'] for request in requests)
+    if mode != 'off' and any(count <= 0 for count in drafts.values()):
+        raise ValueError('phase workload did not execute actual drafts')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-binary", type=Path, required=True)
@@ -433,12 +454,7 @@ def main():
     phases, diverged = evaluate(arms)
     from devlab_models import registry
     mode = registry()['models'][args.model_id]['mode'] if args.model_id else 'mtp'
-    for arm in arms:
-        for request in arm['requests'].values():
-            if request['completion_tokens'] != GENERATED_TOKENS or request['prompt_tokens'] <= 0:
-                raise ValueError('phase workload did not perform the expected token work')
-            if mode != 'off' and request['draft_tokens'] <= 0:
-                raise ValueError('phase workload did not execute actual drafts')
+    check_workload(arms, mode)
     result = {
         "schema": 1,
         "revisions": {"base": args.base_revision, "head": args.head_revision},

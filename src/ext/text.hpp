@@ -62,9 +62,25 @@ struct TextPromptContext {
   /// prompt text: no token positions, input rows or prepared handles. The
   /// host may then rewrite a replayed answer to the tokens a live frontier
   /// sampled for that text (#1154), as for a request without a context. A
-  /// context with cache inputs is never rewritten. The default keeps the
-  /// rendered tokens.
+  /// context with cache inputs is rewritten only through `Realigned`. The
+  /// default keeps the rendered tokens.
   [[nodiscard]] virtual bool TokenizationIndependent() const { return false; }
+  /// The context for `tokens`, another tokenization of this prompt's text that
+  /// keeps its first `common` tokens and continues with its tokens from `seam`
+  /// on at `aligned_seam` (#1539). Inputs before `common` stay, inputs at or
+  /// after `seam` move by `aligned_seam - seam`, and inputs inside
+  /// `[common, seam)` move, in order, to where `tokens` repeats their
+  /// placeholders before `aligned_seam`; their cache identities follow the
+  /// moved positions. The host keeps the rewrite only when the identity up to
+  /// the frontier's end is the frontier's own. Returns null when an input
+  /// straddles `common` or `seam`, when its placeholders are not found, or
+  /// when the context cannot move its inputs, as the default does: the host
+  /// then keeps the rendered tokens.
+  [[nodiscard]] virtual std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> /*tokens*/, std::size_t /*common*/,
+      std::size_t /*seam*/, std::size_t /*aligned_seam*/) const {
+    return nullptr;
+  }
   /// Moves a candidate prefill stop, a token count, to a position where
   /// prefill may end: the nearest legal one at or before `position`, or at or
   /// after it when `up`. A model whose input rows must be evaluated in one
@@ -84,11 +100,33 @@ struct TextPromptContext {
   }
 };
 
+/// For `TextPromptContext::Realigned`: the first run of exactly `count`
+/// `placeholder` tokens in `tokens` at or after `from`.
+[[nodiscard]] inline std::optional<std::size_t> FindPlaceholderRun(
+    std::span<const TextRunnerToken> tokens, std::size_t from,
+    TextRunnerToken placeholder, std::size_t count) {
+  for (std::size_t i = from; i + count <= tokens.size(); ++i) {
+    if (tokens[i] != placeholder || (i != 0 && tokens[i - 1] == placeholder))
+      continue;
+    std::size_t end = i;
+    while (end < tokens.size() && tokens[end] == placeholder)
+      ++end;
+    if (end - i == count)
+      return i;
+    i = end;
+  }
+  return std::nullopt;
+}
+
 struct TextPreparedPrompt {
   std::vector<TextRunnerToken> tokens;
   std::shared_ptr<const TextPromptContext> context;
   /// Snapshot before mutable assistant framing. Zero uses the complete prompt.
   std::size_t cache_prefix_tokens{0};
+  /// End of the prefix new conversations are expected to repeat verbatim,
+  /// such as leading system turns, or zero for none. The prompt cache may
+  /// keep a checkpoint there for them.
+  std::size_t shared_prefix_tokens{0};
 };
 
 /// Optional hidden-state encoding, which lets another model use a text
@@ -99,6 +137,10 @@ struct TextHiddenStateEncoding {
   std::size_t width{0};
   /// Most tokens one `EncodeHiddenStates` call accepts.
   std::size_t max_tokens{0};
+  /// Decoder layers `TextHiddenStateRequest::layers` may select, numbered
+  /// from zero at the input; the last is `layer_count - 1`. Zero when the
+  /// runner returns only the last layer and rejects any selection.
+  std::size_t layer_count{0};
 };
 
 /// One complete prompt, framed and tokenized by the caller.
@@ -108,15 +150,30 @@ struct TextHiddenStateRequest {
   /// Polled during execution; returning true stops the call with
   /// `TextHiddenStateStatus::kCancelled`.
   std::function<bool()> is_cancelled;
+  /// Decoder layers to return, strictly ascending, each below
+  /// `TextHiddenStateEncoding::layer_count`. Empty returns the last layer
+  /// alone in the single-layer layout. Any other list is
+  /// `TextHiddenStateStatus::kInvalidInput` and nothing is executed.
+  std::span<const std::uint32_t> layers{};
 };
 
-/// Hidden states of one request. `values` holds `rows * width` FP32 scalars
-/// in row-major order; row `i` belongs to request token `i`, so rows follow
-/// token order and `rows` equals the request's token count.
+/// Hidden states of one request. Row `i` belongs to request token `i`, so
+/// rows follow token order and `rows` equals the request's token count.
 ///
-/// Each row is the residual stream after the last decoder layer, before the
-/// model's final output norm. Runners apply no normalization: a consumer that
-/// conditions on normalized states applies that final norm exactly once.
+/// With empty `layers`, `values` holds `rows * width` FP32 scalars in
+/// row-major order, and each row is the residual stream after the last
+/// decoder layer, before the model's final output norm.
+///
+/// With `layers` (the request's selection, echoed), `values` holds
+/// `rows * layers.size() * width` FP32 scalars ordered
+/// `[token][layer][width]`: row `i` holds one `width` block per selected
+/// layer, in `layers` order, and block `j` is the residual stream after
+/// decoder layer `layers[j]`, which the next layer or the final output norm
+/// reads. Selecting only the last layer returns the same values as an empty
+/// selection.
+///
+/// Runners apply no normalization: a consumer that conditions on normalized
+/// states applies the final norm exactly once.
 ///
 /// The result owns its storage; it never aliases runner memory and remains
 /// valid after the runner is destroyed.
@@ -124,14 +181,16 @@ struct TextHiddenStates {
   std::size_t rows{0};
   std::size_t width{0};
   std::vector<float> values;
+  std::vector<std::uint32_t> layers{};
 };
 
 enum class TextHiddenStateStatus : std::uint8_t {
   kOk,
   /// `is_cancelled` returned true; no states are returned.
   kCancelled,
-  /// Empty prompt, more than `max_tokens` tokens, or a token outside the
-  /// model's vocabulary. Nothing was executed.
+  /// Empty prompt, more than `max_tokens` tokens, a token outside the
+  /// model's vocabulary, or an invalid `layers` selection. Nothing was
+  /// executed.
   kInvalidInput,
   /// Execution failed. A later call may succeed.
   kFailed,
@@ -155,6 +214,9 @@ struct TextRunnerDiskCacheOptions {
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
   std::size_t min_checkpoint_step_tokens{2048};
+  /// Retire a checkpoint whose last store or restore is older than this, at
+  /// startup and while idle. Zero keeps it until its space is needed.
+  std::chrono::seconds max_age{0};
 };
 
 enum class TextExecutionPlanKind : std::uint8_t {
@@ -197,6 +259,12 @@ struct TextRunnerCapabilities {
   bool prompt_tail_reuse{false};
   /// Boundaries one PrefillThrough call may capture in place.
   std::size_t max_in_pass_checkpoints{1};
+  /// Without multi_token_decode, the host still decodes a request through
+  /// DecodeStep when its sampler has a constraint and draws no random
+  /// numbers (greedy), unless other requests decode beside it: the runner
+  /// may then return several tokens per step, for example grammar-forced
+  /// tokens verified in one pass. Its other requests keep one-token steps.
+  bool constrained_multi_token_decode{false};
 };
 
 struct TextRunnerDescriptor {
@@ -359,6 +427,11 @@ public:
     return prefill_prompt_end_;
   }
 
+  /// Installs the host's cancellation check for the leased request; an empty
+  /// check clears it. A runner may poll it between device calls and stop when
+  /// it returns true. The serve scheduler counts each poll as progress for
+  /// --stall-timeout-ms, so a runner must not poll it while it waits for a
+  /// device call to complete; a hung device would then look like progress.
   virtual void SetCancellationCheck(const CancellationCheck&) {}
 
   /// Set by the host for the next Prefill or PrefillThrough call only, with
@@ -502,6 +575,90 @@ struct ChatTool {
   std::string definition_json;
 };
 
+struct TextLoraScale {
+  bool operator==(const TextLoraScale&) const = default;
+  std::size_t id;
+  float scale;
+};
+
+/// What a registered request adapter does. Steering vectors are llama.cpp
+/// control-vector GGUFs applied to the selected layers' residual writes:
+/// ablation removes the component along each layer's unit direction,
+/// w <- w - s*(w.v)*v, and addition adds the scaled vector to the layer's
+/// output write, w <- w + s*v.
+enum class TextAdapterKind : std::uint8_t {
+  kLora,
+  kSteeringAblation,
+  kSteeringAddition,
+};
+
+struct TextLoraFile {
+  std::string path;
+  float scale{1};
+  TextAdapterKind kind{TextAdapterKind::kLora};
+};
+
+struct TextLoraOptions {
+  std::vector<TextLoraFile> files;
+  bool init_without_apply{false};
+  /// Adapters to register. The flag alone registers none, as in llama-server.
+  bool Requested() const { return !files.empty(); }
+};
+
+/// Provider-owned allocations. Destruction releases an unsuccessful
+/// registration too.
+struct TextLoraHandle {
+  virtual ~TextLoraHandle() = default;
+};
+
+struct TextLoraRegistration {
+  std::shared_ptr<const TextLoraHandle> handle;
+  /// Lowercase GgufIdentityHex of the mapped file, stable across path changes.
+  std::string fingerprint, task_name, prompt_prefix;
+  float alpha{};
+  /// LoRA ranks in pair order; empty for a steering vector.
+  std::vector<std::uint32_t> ranks;
+  TextAdapterKind kind{TextAdapterKind::kLora};
+  /// Nonfatal registration findings for the host log, such as a steering
+  /// vector's mismatched model hint.
+  std::vector<std::string> warnings;
+};
+
+struct TextLoraTerm {
+  std::shared_ptr<const TextLoraHandle> handle;
+  /// A steering vector's coefficient s.
+  float scale;
+  // In the registration's pair order; empty for a steering vector.
+  std::vector<float> multipliers;
+};
+using TextLoraSelection = std::vector<TextLoraTerm>;
+
+class TextLoraCapability {
+public:
+  virtual ~TextLoraCapability() = default;
+  /// Validate, allocate and account for the factors before fitting sessions.
+  virtual TextLoraRegistration Register(const std::string& path) = 0;
+  /// Validate and upload a steering vector of a kind other than kLora. Its
+  /// terms join the same selections, install and cache identity as LoRA
+  /// terms. The default rejects steering.
+  virtual TextLoraRegistration RegisterSteering(const std::string& path,
+                                                TextAdapterKind) {
+    throw std::invalid_argument(path +
+                                ": runner does not support steering vectors");
+  }
+  /// Null selects stock. Keep the selection alive through executor completion.
+  /// A changed selection invalidates a populated continuation. Replay its
+  /// prompt before selecting or appending a token. Equivalent ordered factors
+  /// and coefficients preserve the frontier, including a restored frontier.
+  /// Fail the execution if applying an update produces nonfinite logits, so
+  /// the host invalidates the affected state before its next acquisition.
+  virtual void Install(TextRunnerState&,
+                       std::shared_ptr<const TextLoraSelection>) const = 0;
+  /// Fit session resources after all registrations and defaults validate,
+  /// before the pool reads the claim or allocates any slots.
+  virtual void FinalizeRegistration(std::size_t /*sessions*/) {}
+};
+
 struct ChatRequest {
   enum class ToolChoice : std::uint8_t {
     kAuto,
@@ -525,10 +682,18 @@ struct ChatRequest {
   bool add_vision_id{false};
   bool cache_prompt{true};
   bool cache_persist{true};
+  bool cache_capture{true};
   bool return_progress{false};
   std::vector<std::string> stop_sequences;
   std::shared_ptr<const sampling::JsonConstraint> response_format;
   std::string response_format_description;
+  std::vector<TextLoraScale> lora{};
+  /// The JSON text `response_format` was parsed from, when the host parsed
+  /// it from a request: OpenAI's `response_format` object, or with
+  /// `response_format_responses` the Responses API's `text.format` object.
+  /// Empty for a `response_format` built otherwise.
+  std::string response_format_json;
+  bool response_format_responses{false};
 };
 
 class TextModelRunner {
@@ -590,6 +755,13 @@ public:
   /// For a runner that publishes ToolDialectId() and ReasoningDelimiters()
   /// markup but whose model writes another spelling: the spelling grammars
   /// must constrain. std::nullopt (the default) uses the published one.
+  /// Parsing follows the published dialect, with two exceptions for a Qwen
+  /// spelling. Values without framing newlines (`parameter_open`
+  /// "<parameter=", `raw_value_open` without a final '\n', `value_close`
+  /// "</parameter>") make Qwen calls keep every byte of a value up to its
+  /// "</parameter>". With `reasoning_header`, a compact header (`open` +
+  /// `name_prefix` "<tool_call><function=") ends reasoning in the parsers
+  /// where the grammar ends it, instead of "<tool_call>\n<function=".
   [[nodiscard]] virtual std::optional<sampling::JsonConstraint::ToolSyntax>
   ToolGrammarSyntax(const ChatRequest&) const {
     return std::nullopt;
@@ -779,6 +951,8 @@ public:
   }
   [[nodiscard]] virtual bool DeviceUsable() const { return true; }
 
+  virtual TextLoraCapability* TextLora() { return nullptr; }
+
 private:
   mutable std::mutex constraint_mutex_;
   mutable std::shared_ptr<const sampling::ConstraintVocabulary>
@@ -848,6 +1022,11 @@ struct TextSpeculativeConfig {
   /// The provider's draft policy (see `TextSpeculativeDefaults`); empty when
   /// the backend has no policy.
   std::string draft_policy{};
+  /// `--speculative off` was given (`backend` is then `kDisabled`). A model
+  /// that drafts without being asked, such as a Loom package with its own
+  /// drafter, decodes without drafting; without the option it keeps its
+  /// default.
+  bool off{false};
 };
 
 struct TextDiskCacheConfig {
@@ -859,6 +1038,8 @@ struct TextDiskCacheConfig {
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
   std::size_t min_checkpoint_step_tokens{2048};
+  /// TextRunnerDiskCacheOptions::max_age.
+  std::chrono::seconds max_age{0};
 };
 
 struct TextRunnerOptions {
@@ -875,10 +1056,13 @@ struct TextRunnerOptions {
   /// declares for this command (see `ext::FindOption`). An option that was not
   /// given is absent and keeps the provider's default.
   ParsedOptions provider_options{};
+  TextLoraOptions lora{};
 };
 
 struct TextBenchOptions {
   std::string model_path;
+  /// Context tokens per session; 0 keeps the model's native context.
+  std::uint32_t max_context{0};
   std::vector<std::size_t> n_prompts{2048};
   std::vector<std::size_t> n_gens{128};
   std::vector<std::size_t> n_depths{0};
@@ -904,10 +1088,13 @@ struct TextBenchOptions {
   /// declares for this command (see `ext::FindOption`). An option that was not
   /// given is absent and keeps the provider's default.
   ParsedOptions provider_options{};
+  TextLoraOptions lora{};
 };
 
 struct TextPromptOptions {
   std::string model_path;
+  /// Context tokens per session; 0 keeps the model's native context.
+  std::uint32_t max_context{0};
   std::string vision_model_path;
   std::vector<std::string> image_paths;
   bool add_vision_id{false};
@@ -935,6 +1122,7 @@ struct TextPromptOptions {
   /// declares for this command (see `ext::FindOption`). An option that was not
   /// given is absent and keeps the provider's default.
   ParsedOptions provider_options{};
+  TextLoraOptions lora{};
 
   // Qwen3.6-35B-A3B prefill attention sparsity: sliding-window tokens plus the
   // always-attended initial sink. 0 disables sparsity (dense).
@@ -969,19 +1157,18 @@ struct ScannedToolCall {
 /// the grammar that constrains calls and the parser that reads them back.
 ///
 /// Identity: `id` (or, when empty, BuiltinToolDialectId(format)). `json` and
-/// `qwen` are parsed by the host and cannot be registered; `deepseek` is the
-/// DeepSeek extension's registration. A TextModelRunner selects a dialect with
-/// ToolDialectId(), and that one identity drives both constrained generation
-/// and the buffered and streamed parsers of every OpenAI-compatible and
-/// Messages endpoint. Only the selected dialect's `markers` start calls; other
-/// dialects' markup is ordinary text.
+/// `qwen` are parsed by the host and cannot be registered. A TextModelRunner
+/// selects a dialect with ToolDialectId(), and that one identity drives both
+/// constrained generation and the buffered and streamed parsers of every
+/// OpenAI-compatible and Messages endpoint. Only the selected dialect's
+/// `markers` start calls; other dialects' markup is ordinary text.
 ///
 /// Grammar: `syntax` describes the native call syntax (JsonConstraint::
 /// ToolSyntax), compiled from each tool's JSON schema for tool_choice
 /// required/auto, strict and best-effort tools; a request that allows no calls
 /// (no tools or tool_choice none) after earlier calls admits text that never
 /// completes `syntax->open`, and is otherwise unconstrained. Without `syntax`,
-/// the built-in grammar of `format` (kQwen or kDeepSeek) is used.
+/// the built-in grammar of `format` (kQwen) is used.
 ///
 /// Parsing: `markers` open a call (each must contain '<' and `syntax->open`
 /// must be one of them); `reasoning_markers` are complete native call headers
@@ -1084,6 +1271,10 @@ struct TextProvider {
   bool accepts_unsized_tensors = false;
   /// Draft settings per speculative backend the provider supports.
   std::vector<TextSpeculativeDefaults> speculative_defaults{};
+  /// Whether `bench_driver` measures simultaneous requests: values above 1 in
+  /// `TextBenchOptions::concurrency`. Without it, `gufo bench` refuses them
+  /// before loading weights, for the driver and for the shared runner alike.
+  bool bench_concurrency = false;
 };
 
 void RegisterTextProvider(TextProvider provider);

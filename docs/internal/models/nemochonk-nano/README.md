@@ -1,0 +1,163 @@
+# NemoChonk-Nano-95B-A7B implementation
+
+The `nemochonk_nano` extension (`src/models/nemochonk_nano/`) runs Unsloth's
+UD-Q4_K_XL GGUF of NemoChonk-Nano-95B-A7B-Preview, its MTP Q8_0 sidecar and
+its BF16 vision projector (`mmproj-BF16.gguf`) on gfx1151. It uses only core modules: nothing from `src/families/` or other
+models.
+
+## Model
+
+- Three hyper-connection (HC) streams of 3,072 floats per token; each block
+  reads them through `HcRead` and writes its update back.
+- Mixers: GDP blocks (a delta-product recurrence with three Householder
+  sub-steps per token, 24 heads of 128 keys × 64 values, a short conv) and
+  MQA blocks (16 heads of 256 sharing one K/V head, with a sparse indexer
+  that keeps the top 2,048 keys per query).
+- FFNs: dense, or MoE with a 768-wide latent, MXFP4 routed experts and a
+  shared expert.
+- MXFP4 experts are repacked chunk-major at load (`hipk::Mxfp4Index`):
+  each 128-value chunk of an expert's rows is one contiguous plane, which
+  prompt-pass GEMMs stream.
+- One MTP layer predicts the next tokens for speculative decoding.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `nemochonk_weights.*`, `nemochonk_config.*` | Strict GGUF binding; the probe accepts only what the loader loads |
+| `nemochonk_engine.*` | Device weights, sessions, scratch, prompt passes, decode, verify |
+| `hip/nemochonk_prefill.*` | WMMA GEMMs: dense Q8_0 (128/192-token tiles), MoE MXFP4, fused GDP projection and conv, prefill attention |
+| `hip/nemochonk_kernels.*` | HC, norms, GDP recurrence, indexer, TopK, router, decode GEMVs |
+| `nemochonk_runner.cpp`, `nemochonk_cache_adapter.*` | Text runner, sampling defaults, prompt snapshots and in-pass checkpoints |
+| `text/` | Tokenizer, chat template, tool dialect |
+| `vision/` | Image decode and preprocessing, Pixtral encoder, image caches |
+
+## Prompt passes
+
+Prompts run in passes of up to 32,768 rows (`Engine::kPassRows`). Every pass,
+including one-token chunks, runs the same kernels in the same order per
+output value, so the result never depends on how a prompt is split. The GEMMs
+take F16 activations, rounded once from F32; HC streams and the recurrence
+stay F32. Checkpoints inside a pass are captured in place.
+
+## Decoding
+
+- Speculative decoding runs through the core `SpeculativeVerifier`
+  (`nemochonk_speculative.*`): the engine is its target executor
+  (`Engine::Verify` / `Accept`, and `Engine::VerifyBatch` for several
+  sessions in one pass) and the MTP head its draft backend. A greedy, coupled or
+  guided session decoding alone verifies 1 to 8 rows a step
+  (`VerifyPlanner`): it drafts while a further draft is expected to repay
+  its time, then takes the chain or 4-row tree with the most expected tokens
+  for its cost. The acceptance chances and pass costs are constants fitted
+  on gfx1151 at Q4 (`nemochonk_nano_spec_check --trace` records the data);
+  they change speed, never tokens. Other steps draft up to three tokens, a
+  further one only after one the head gives at least 0.7. Drafting reads a 4-bit copy of the first 131,072 output rows; the Q8 head
+  verifies.
+  Coupled sampling (`nemochonk_coupled.*`, `hip/nemochonk_coupled.*`):
+  with temperature alone or with min-p, every token is the argmax over the
+  min-p set of (logit - max) / T plus a Gumbel variate hashed from (the
+  sampler's RNG state, position, token id), an exact sample of the tempered
+  softmax over that set. One-token decoding, MTP chains and trees
+  all pick that way (drafts too, from the head's top 8), so speculative
+  output equals plain decoding for a seed; the verifier runs these steps
+  greedy, comparing drafts with each row's coupled pick.
+  Guided selection (the same files): requests with a grammar (tool calls,
+  JSON output) or a reasoning budget, greedy or with coupled sampling and
+  min-p. The token is chosen among those the sampler's state allows: greedy,
+  the best allowed logit; coupled, min-p relative to the best allowed logit
+  and the perturbed argmax over that set. The device lists each row's logits
+  near its maximum, and the host asks the grammar only about the few it
+  needs, with a sampler copy that follows the accepted drafts. A list that
+  does not reach the rule's threshold proves nothing: the step ends at that
+  row and its token is chosen from the whole row, by the same rule, so the
+  screen never changes a result. Drafts skip refused tokens, and the literal
+  bytes a grammar forces are drafted without the MTP head
+  (`GuidedForced`).
+  Other sampled requests draft from the head's tempered top-32 and verify by
+  rejection sampling.
+- Several sessions decode in one pass (`AdvanceBatch`, `DecodeBatch`; up to
+  8). With MTP every step drafts, its sessions sharing 16 verify rows.
+- Every per-session kernel sees the rows of its own session only, so batched
+  results equal serial ones byte for byte (`nemochonk_nano_batch_check`).
+- A verification leaves the recurrent state as before its rows and logs each
+  row; the session's next pass applies the accepted ones
+  (`nemochonk_nano_rollback_check` compares every accept length and tree
+  outcome with one-token decoding, across positions 256 and 2,048 too).
+- A row's bits depend on its own keys only, never on the rows it runs with:
+  no decode kernel may be chosen by the pass's row count or last position.
+
+## Images
+
+The reference is Mistral's vLLM fork (`pixtral.py`, `VisionTransformer` with
+`PatchMerger` and a tanh-GELU `VisionLanguageAdapter`) and the
+mistral-common 2.0.0rc1 it pins; Unsloth's mmproj holds the same BF16 values
+as the official checkpoint (its patch conv and merger widened to F32, which
+the loader narrows back exactly).
+
+- Preprocessing (`vision/nemochonk_vision_image.*`) follows ImageEncoder:
+  scale to fit 1,540 (Python rounding), a grid of 28-pixel cells,
+  `cv2.resize` INTER_AREA on F32 transcribed (built with
+  `-ffp-contract=off`), CLIP mean and std. Pixels are bit-exact with
+  mistral-common for PNG. JPEG decodes through Gufo's shared decoder, not
+  libjpeg-turbo, so pixels differ by a few levels. Transparent PNGs are
+  composited over white with Pillow's arithmetic.
+- The encoder (`vision/nemochonk_vision_encoder.hip`) runs vLLM's BF16 graph:
+  hipBLASLt BF16 GEMMs with F32 accumulation and BF16 outputs (each shape
+  takes the heuristic's first workspace-free algorithm, so rows do not
+  depend on timing), vLLM's RMSNorm rounding with the residual add fused in,
+  interleaved 2D RoPE (rows on the first 32 pairs, columns on the rest), and
+  a WMMA online-softmax attention over the whole image in 32-key tiles (F32
+  exp2 softmax, BF16 probabilities).
+- Prompts: `([IMG] * cols + [IMG_BREAK]) * rows` with the last token
+  `[IMG_END]`; a user turn's single trailing image after text moves first
+  (`_maybe_put_image_first`). Embeddings replace the `[IMG]` rows only,
+  in the three HC streams and in the MTP head's embedding
+  (`Session::SetInputRows`), so prompt passes may split an image.
+- The cache identity covers each image's position, grid and bytes' SHA-256
+  after the mmproj's GGUF identity. Encoder rows are cached by digest
+  (256 MiB) and encoded outside the engine lock on their own stream.
+
+## Memory
+
+- Session state is a `mem::StateDeclaration`: K/V and indexer rows are
+  demand-mapped as they are written; GDP and conv states and logits are
+  fixed.
+- Prompt passes up to 4,096 rows use a resident scratch. Wider passes (up to
+  32,768 rows) use a `mem::ScratchArena` set that is mapped while they run
+  and released when the runner goes idle. When the device or host cannot
+  hold the set, the prompt runs in 4,096-row passes, with the same result.
+  Without demand mapping (Windows) the set is one device allocation, made by
+  the first wide pass that fits and then kept.
+
+## Streamed experts
+
+- With `--stream-experts`, `--expert-cache-bytes`, or when the resident
+  model would leave the host less than 4 GiB, `Engine::Load` uploads
+  everything but the trunk's routed experts (28 MoE blocks, 512 experts of
+  3.2 MiB each, 48 GB) and creates a `gufo::expert_stream::Store` over the
+  GGUF's `ffn_up_exps` / `ffn_down_exps` tensors (two pieces per expert).
+  Serving sizes the cache with the prompt cache (`TextRunnerExpertCacheClaim`:
+  2 GiB headroom, a 1 GiB automatic prompt-cache share per session). The MTP
+  block's experts stay resident.
+- Shortcut MoE (`shortcut_moe_pos1` in the checkpoint's `params.json`): the
+  router reads the same hyper-connection streams as the mixer (`HcRead` writes
+  `xa` and `xs` together), not the mixer's output. A streamed block runs its
+  router before the mixer (`RouteEarly`, into route buffers outside the
+  mixer's shared scratch), records an event, queues the mixer, then calls
+  `Store::Prepare` with that event: the misses are read from the drive while
+  the GPU runs the mixer.
+- The kernels read streamed experts in their GGUF layout through the store's
+  per-expert tables (`Mxfp4Experts::table`, `hip/nemochonk_mxfp4_raw.hpp`):
+  `MoeRowDot`/`MoeRowDotGroup` for decode up and down, and the kF16 Reg-W
+  GEMM for prompt passes (down unpaired). Their results equal the resident
+  kernels' bit for bit (`nemochonk_nano.stream_kernels`); the scale fold and
+  the 2-bit exponent packing are off for streamed blocks.
+- Prompt passes stay at 4,096 rows: no wide scratch is reserved.
+- Measurements: [BENCHMARKS.md](BENCHMARKS.md#streamed-experts) (speed) and
+  [QUALITY.md](QUALITY.md#streamed-experts) (logits).
+
+## Measurement
+
+See [BENCHMARKS.md](BENCHMARKS.md), [QUALITY.md](QUALITY.md) and
+[EXPERIMENTS.md](EXPERIMENTS.md).

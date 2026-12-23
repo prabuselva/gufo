@@ -18,6 +18,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "anstyle"
+version = "1.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -86,6 +92,31 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "clap"
+version = "4.5.61"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52fa72306bb30daf11bc97773431628e5b4916e97aaa74b7d3f625d4d495da02"
+dependencies = [
+ "clap_builder",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.5.61"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2071365c5c56eae7d77414029dde2f4f4ba151cf68d5a3261c9a40de428ace93"
+dependencies = [
+ "anstyle",
+ "clap_lex",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "core-foundation"
@@ -268,6 +299,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-cli"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "gufo-eval",
+ "gufo-extension-manager",
+ "gufo-ffi",
+]
+
+[[package]]
 name = "gufo-crypto"
 version = "0.0.0"
 dependencies = [
@@ -284,10 +325,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-eval"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "gufo-http-client",
+ "gufo-json",
+]
+
+[[package]]
 name = "gufo-extension-manager"
 version = "0.0.0"
 dependencies = [
+ "clap",
+ "gufo-crypto",
  "gufo-ffi",
+ "gufo-http-client",
  "gufo-json",
  "gufo-sha1",
 ]
@@ -302,12 +355,21 @@ version = "0.0.0"
 dependencies = [
  "gufo-ffi",
  "gufo-json",
+ "memchr",
 ]
 
 [[package]]
 name = "gufo-gguf"
 version = "0.0.0"
 dependencies = [
+ "gufo-ffi",
+]
+
+[[package]]
+name = "gufo-gzip"
+version = "0.0.0"
+dependencies = [
+ "flate2",
  "gufo-ffi",
 ]
 
@@ -385,6 +447,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-logit-sampler"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
+]
+
+[[package]]
 name = "gufo-metrics"
 version = "0.0.0"
 dependencies = [
@@ -421,11 +490,13 @@ dependencies = [
  "gufo-cache-manifest",
  "gufo-chat-request",
  "gufo-chat-response",
+ "gufo-cli",
  "gufo-crypto",
  "gufo-embedding-request",
  "gufo-extension-manager",
  "gufo-generation-parse",
  "gufo-gguf",
+ "gufo-gzip",
  "gufo-http",
  "gufo-http-client",
  "gufo-http-server",
@@ -433,6 +504,7 @@ dependencies = [
  "gufo-jpeg-decode",
  "gufo-json",
  "gufo-json-schema",
+ "gufo-logit-sampler",
  "gufo-metrics",
  "gufo-png",
  "gufo-realtime-voice",
@@ -440,6 +512,8 @@ dependencies = [
  "gufo-speech-request",
  "gufo-speech-stream",
  "gufo-tokenizer-json",
+ "gufo-tp-wire",
+ "gufo-video-jobs",
  "gufo-video-request",
  "gufo-websocket",
 ]
@@ -476,6 +550,23 @@ dependencies = [
 name = "gufo-tokenizer-json"
 version = "0.0.0"
 dependencies = [
+ "gufo-ffi",
+ "gufo-json",
+]
+
+[[package]]
+name = "gufo-tp-wire"
+version = "0.0.0"
+dependencies = [
+ "gufo-crypto",
+ "gufo-ffi",
+]
+
+[[package]]
+name = "gufo-video-jobs"
+version = "0.0.0"
+dependencies = [
+ "gufo-crypto",
  "gufo-ffi",
  "gufo-json",
 ]
@@ -908,10 +999,13 @@ dependencies = [
  "lazy_static",
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
+ "symphonia-codec-aac",
  "symphonia-codec-adpcm",
+ "symphonia-codec-alac",
  "symphonia-codec-pcm",
  "symphonia-codec-vorbis",
  "symphonia-core",
+ "symphonia-format-isomp4",
  "symphonia-format-mkv",
  "symphonia-format-ogg",
  "symphonia-format-riff",
@@ -942,12 +1036,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-codec-aac"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
 name = "symphonia-codec-adpcm"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "445932ecb0c59362fde9c082dd63a75380650c5077fdb8b80b8cac850442a74c"
 dependencies = [
  "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-alac"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "920a78f96f3cf62932d0c497959c0cc2100ef36b03c7ca1417b260f432a482d8"
+dependencies = [
+ "log",
+ "symphonia-common",
  "symphonia-core",
 ]
 
@@ -995,6 +1112,18 @@ dependencies = [
  "log",
  "num-complex",
  "smallvec",
+]
+
+[[package]]
+name = "symphonia-format-isomp4"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
 ]
 
 [[package]]

@@ -22,7 +22,7 @@ The [ROCm 10.1 migration check](ROCM.md) requalifies text, image and audio
 against these independent fixtures on both pinned flake toolchains, with
 unchanged bounds and qualified resident HTTP timing controls.
 
-The [reference model](https://huggingface.co/google/embeddinggemma-2/tree/914f7f89142e33e77833254d9c9b90c3cef7303b) is pinned to the qualified revision.  The probes and their reference vectors are in [`tests/fixtures/embedding_gemma2`](../../../../tests/fixtures/embedding_gemma2).  The fixture stores each reference value with five significant digits, which moves a cosine by less than 1e-6.  [`tools/models/embedding_gemma2/reference_embeddings.py`](../../../../tools/models/embedding_gemma2/reference_embeddings.py) regenerates them with transformers that include `embedding_gemma2` and sentence-transformers 6.1.  Tests are in [`tests/models/embedding_gemma2`](../../../../tests/models/embedding_gemma2), and the model package is [`src/models/embedding_gemma2`](../../../../src/models/embedding_gemma2).
+The [reference model](https://huggingface.co/google/embeddinggemma-2/tree/914f7f89142e33e77833254d9c9b90c3cef7303b) is pinned to the qualified revision.  The probes and their reference vectors are in [`tests/fixtures/embedding_gemma2`](../../../../tests/fixtures/embedding_gemma2).  The fixture stores each reference value with five significant digits, which moves a cosine by less than 1e-6.  [`tools/models/embedding_gemma2/reference_embeddings.py`](../../../../tools/models/embedding_gemma2/reference_embeddings.py) regenerates them with transformers that include `embedding_gemma2` and sentence-transformers 6.1.  Tests are in [`src/models/embedding_gemma2/tests`](../../../../src/models/embedding_gemma2/tests), and the model package is [`src/models/embedding_gemma2`](../../../../src/models/embedding_gemma2).
 
 ## Image and mixed-input parity
 
@@ -46,7 +46,7 @@ a retrieval benchmark or a full Frigate installation. Matching the official
 text, image, and mixed-input outputs preserves their shared vector space.
 Existing llama.cpp image indexes must be re-embedded because its preprocessing
 differs. llama.cpp's non-OpenAI `/embeddings` route is served too, with the
-same preprocessing; see [Embeddings](../../../server.md#embeddings).
+same preprocessing; see [Embeddings](../../../server/retrieval.md#embeddings).
 
 The oracle is [`reference_images.py`](../../../../tools/models/embedding_gemma2/reference_images.py),
 using official transformers commit `50e35cc0ca18ec19b80653690de553e6decf74f5`

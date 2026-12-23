@@ -165,33 +165,29 @@
   "tests": [
     {
       "target": "video_api_test",
-      "ctest": "video_api_test",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "video_api_test"
     },
     {
       "target": "video_request_test",
-      "ctest": "video_request_test",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "video_request_test"
+    },
+    {
+      "target": "video_jobs_scenario_test",
+      "ctest": "video_jobs_scenario_test"
     },
     {
       "target": "minimax_h3_sampling_test",
-      "ctest": "minimax_h3_sampling_test",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "minimax_h3_sampling_test"
     },
     {
       "target": "minimax_h3_runtime_test",
-      "ctest": "minimax_h3_runtime_test",
-      "check_pr": true,
-      "windows_build": true
+      "ctest": "minimax_h3_runtime_test"
     }
   ],
   "test_labels": [
     "minimax-h3"
   ],
-  "fixtures": "tests/fixtures/minimax_h3/",
+  "fixtures": "src/models/minimax_h3/tests/fixtures/",
   "python_checks": [
     {
       "name": "h3-manifest",
@@ -207,7 +203,7 @@
       "sources": [
         "tools/gufo",
         "tools/h3",
-        "tests/fixtures/minimax_h3"
+        "src/models/minimax_h3/tests/fixtures"
       ]
     },
     {
@@ -216,7 +212,7 @@
       "sources": [
         "tools/gufo",
         "tools/h3",
-        "tests/fixtures/minimax_h3"
+        "src/models/minimax_h3/tests/fixtures"
       ]
     }
   ]

@@ -112,6 +112,7 @@ struct Events {
 struct GenerationStream::Host {
   explicit Host(const GenerationSetup& setup)
       : dialect(setup.markup.dialect),
+        qwen_verbatim_values(setup.markup.qwen_verbatim_values),
         tools(setup.tools),
         reasoning(setup.reasoning),
         markers(List(setup.markup.markers)),
@@ -130,6 +131,11 @@ struct GenerationStream::Host {
       flags |= GUFO_GENERATION_NATIVE;
     if (dialect != nullptr && dialect->scan_tool_calls != nullptr)
       flags |= GUFO_GENERATION_DIALECT;
+    // Equal openers carry no type, so the schema settles each value.
+    if (dialect != nullptr && dialect->syntax && dialect->syntax->tagged &&
+        dialect->syntax->tagged->raw_value_open ==
+            dialect->syntax->tagged->typed_value_open)
+      flags |= GUFO_GENERATION_UNTYPED_VALUES;
     if (setup.track_spans)
       flags |= GUFO_GENERATION_TRACK_SPANS;
     if (setup.buffered)
@@ -186,7 +192,8 @@ struct GenerationStream::Host {
     auto& host = *static_cast<Host*>(context);
     return host.failure.Guard(1, [&] {
       host.qwen = tokenization::ScanQwenToolCall(
-          {reinterpret_cast<const char*>(text), len});
+          {reinterpret_cast<const char*>(text), len},
+          host.qwen_verbatim_values);
       host.qwen_parameters.clear();
       *out = {};
       out->matched = host.qwen.matched;
@@ -312,6 +319,7 @@ struct GenerationStream::Host {
   }
 
   const ext::ToolDialect* dialect;
+  bool qwen_verbatim_values;
   std::span<const tokenization::ChatTool> tools;
   ext::ReasoningMarkup reasoning;
   std::vector<GufoGenerationBytes> markers;

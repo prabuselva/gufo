@@ -28,7 +28,6 @@
       "priority": 20,
       "paths": [
         "src/models/minimax_h3/**",
-        "tests/models/minimax_h3*",
         "tools/h3/**",
         "tools/gufo/h3*",
         "tests/cli/video/**",
@@ -111,7 +110,22 @@
       ],
       "owners": [
         "flash-next-q4",
+        "qwen4-35b-a3b-q4",
         "qwen27-q4"
+      ]
+    },
+    {
+      "id": "shared-qwen4exp",
+      "priority": 30,
+      "paths": [
+        "src/families/qwen/qwen4exp_*/**",
+        "tests/families/qwen/qwen4exp/**",
+        "include/gufo/ext/families/qwen/qwen4exp_*/**",
+        "include/gufo/ext/families/qwen/models/flash_next/**"
+      ],
+      "owners": [
+        "flash-next-q4",
+        "qwen4-35b-a3b-q4"
       ]
     },
     {
@@ -123,6 +137,7 @@
       ],
       "owners": [
         "flash-next-q4",
+        "qwen4-35b-a3b-q4",
         "qwen27-q4",
         "image",
         "tts"
@@ -145,7 +160,7 @@
         "src/serving/*/stop_sequences*",
         "src/serving/*/generation_parse*",
         "src/serving/text/generation_parse/**",
-        "src/cli/sampling_options.hpp",
+        "src/cli/dispatch/src/sampling.rs",
         "src/serving/text/sampling_request.hpp",
         "src/serving/*/chat*",
         "src/serving/*/token*",
@@ -170,19 +185,16 @@
       "id": "hosted-checks",
       "priority": 20,
       "paths": [
-        "cmake/Checks.cmake",
-        "tests/cli/arg_parser_test.cpp",
         "tests/cli/bench/bench_test.cpp",
-        "tests/serving/text/component_text_cache_test.cpp",
+        "tests/serving/text/component_text_cache_*",
         "tests/protocol/http_server/http_server_signals_test.cpp",
-        "tests/serving/api/http_server_test.cpp",
-        "tests/serving/api/http_server_test_support.hpp",
+        "tests/serving/api/http_server_*",
         "tests/runtime/sampling/logit_sampler_test.cpp",
         "tests/serving/text/generation_parse_*",
-        "tests/serving/api/openai_chat_test.cpp",
+        "tests/serving/api/openai_chat_*",
         "tests/cli/prompt/prompt_test.cpp",
         "tests/cli/serve/serve_test.py",
-        "tests/serving/text/text_generation_scheduler_test.cpp",
+        "tests/serving/text/text_generation_scheduler_*",
         "tests/serving/text/text_model_runner_test.cpp",
         "tests/runtime/logging/trace_test.cpp"
       ],
@@ -215,18 +227,6 @@
         "asr",
         "tts",
         "image"
-      ]
-    },
-    {
-      "id": "gpu-test-bundles",
-      "priority": 30,
-      "paths": [
-        "tools/ci/ctest_bundle.py",
-        "tests/support/source_path.hpp",
-        "tests/functional/devlab_run.py"
-      ],
-      "owners": [
-        "deepseek4"
       ]
     },
     {

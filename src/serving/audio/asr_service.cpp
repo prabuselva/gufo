@@ -116,7 +116,7 @@ struct AsrService::Impl {
       if (!provider || !provider->probe ||
           !provider->probe(options.model_root.string())) {
         initialization_error =
-            "Qwen3-ASR service requires the supported 1.7B model";
+            "no ASR provider recognized the model for " + requested_id;
         return;
       }
     }
@@ -147,8 +147,9 @@ struct AsrService::Impl {
       if (options.model_id.empty())
         options.model_id = native_runtime->ModelId();
       if (!options.live && native_runtime->SupportsLiveTranscription())
-        options.live = [this](std::uint32_t rate, std::string* error) {
-          return native_runtime->CreateLiveTranscription(rate, error);
+        options.live = [this](const ext::LiveTranscriptionOptions& live,
+                              std::string* error) {
+          return native_runtime->CreateLiveTranscription(live, error);
         };
       if (!options.voice && native_runtime->SupportsVoiceConversation())
         options.voice = [this](std::uint32_t rate, std::string* error) {
@@ -163,6 +164,26 @@ struct AsrService::Impl {
     }
     if (options.model_id.empty())
       options.model_id = requested_id;
+    if (native_runtime && native_runtime->MaximumAudioSeconds() == 0) {
+      initialization_error =
+          "ASR provider maximum audio duration must be positive";
+      return;
+    }
+    if (native_runtime && (native_runtime->DefaultNewTokens() == 0 ||
+                           native_runtime->DefaultNewTokens() >
+                               native_runtime->MaximumNewTokens())) {
+      initialization_error =
+          "ASR provider default new tokens must be between 1 and its "
+          "maximum of " +
+          std::to_string(native_runtime->MaximumNewTokens());
+      return;
+    }
+    if (native_runtime && (native_runtime->InputSampleRate() < 8000 ||
+                           native_runtime->InputSampleRate() > 192000)) {
+      initialization_error =
+          "ASR provider input sample rate must be between 8000 and 192000 Hz";
+      return;
+    }
     ready = true;
   }
 
@@ -204,7 +225,28 @@ const std::vector<std::string>& AsrService::model_aliases() const {
 }
 
 std::string AsrService::backend_name() const {
-  return "native-hip";
+  return impl_->native_runtime ? impl_->native_runtime->BackendName()
+                               : "native-hip";
+}
+
+std::size_t AsrService::default_new_tokens() const {
+  return impl_->native_runtime ? impl_->native_runtime->DefaultNewTokens()
+                               : 256;
+}
+
+std::size_t AsrService::maximum_new_tokens() const {
+  return impl_->native_runtime ? impl_->native_runtime->MaximumNewTokens()
+                               : 512;
+}
+
+std::uint64_t AsrService::maximum_audio_seconds() const {
+  return impl_->native_runtime ? impl_->native_runtime->MaximumAudioSeconds()
+                               : 1800;
+}
+
+std::uint32_t AsrService::input_sample_rate() const {
+  return impl_->native_runtime ? impl_->native_runtime->InputSampleRate()
+                               : 16000;
 }
 
 std::string AsrService::RenderMetrics() const {
@@ -217,12 +259,14 @@ bool AsrService::Transcribe(const ext::TranscriptionRequest& request,
                             std::string* error) {
   AsrRequestScope scope(*impl_->metrics);
   const bool ok = TranscribeAdmitted(request, is_cancelled, result, error);
+  scope.Reported(result);
   if (ok)
     scope.Succeeded(result);
   else if (is_cancelled && is_cancelled())
     scope.Cancelled();
-  else if (result != nullptr && result->invalid_audio)
-    scope.InvalidAudio();
+  else if (result != nullptr &&
+           (result->invalid_audio || result->invalid_request))
+    scope.InvalidInput();
   return ok;
 }
 
@@ -254,16 +298,16 @@ bool AsrService::supports_live() const noexcept {
 }
 
 std::unique_ptr<LiveTranscription> AsrService::CreateLiveTranscription(
-    std::uint32_t rate, std::string* error) {
+    const ext::LiveTranscriptionOptions& options, std::string* error) {
   if (!supports_live()) {
     *error = "live transcription is not supported by this model";
     return nullptr;
   }
-  auto live = impl_->options.live(rate, error);
+  auto live = impl_->options.live(options, error);
   if (live == nullptr)
     return nullptr;
-  return std::make_unique<MeteredLiveTranscription>(std::move(live),
-                                                    impl_->metrics, rate);
+  return std::make_unique<MeteredLiveTranscription>(
+      std::move(live), impl_->metrics, options.rate);
 }
 
 bool AsrService::supports_voice() const noexcept {

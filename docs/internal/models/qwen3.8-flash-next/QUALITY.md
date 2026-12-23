@@ -1,5 +1,126 @@
 # Qwen3.8 Flash-Next quality
 
+## Text LoRA with extension stages, December 15, 2026
+
+On gfx1151 with UD-Q4_K_XL, `qwen38_flash_next_text_lora_test` ran all 300 dense adapter sites through custom stages. With zero B at every site, the frontier logits matched the same stages without an adapter byte for byte after 40 and 1,025 prompt rows and after the next decode step. Separate nonzero adapters for Q, K, V, attention output, GDN QKV, GDN gate, GDN output, shared gate, shared up and shared down each changed logits on a 40-row prefill and when enabled only for decode after an identical stock prefix. With a nonzero adapter, all 3,228,160 logits from a packed batch of 2, 7 and 4 rows matched independent sessions byte for byte.
+
+With native Q8 shared projections and a deferred epilogue, the custom `MoeFfn` read byte-identical F32 inputs on 1,025 rows with and without a zero-scale shared up update. The test rejected omitted, zero-row, partial and duplicate calls for active shared updates, as well as registration without the opt-in or with the folded-base flag set.
+
+## TP=2 across two hosts, December 2026
+
+With TP=2 each rank computes half of every split block. Its precision
+contract:
+
+- Both ranks run the weight and activation encodings of one host.
+- A rank's half of a split mixer runs one host's prefill kernels.
+  `attention_ops_test`, `projection_ops_test` and `routed_wmma_ops_test`
+  compare a rank's slice with the whole kernel's output bit for bit.
+- Each rank's partial of a split block is F32, and the exchange carries it as
+  F32.
+- Both ranks verify copied MTP tokens at the narrower of their two widths,
+  agreed when they pair.
+- TP changes the order of the sums over a split block's halves. Each rank
+  adds its own partial and the peer's, so both ranks add identical operands
+  and are bit-identical. Compare the two ranks' records with
+  `qwen38_flash_next_tp_probe --record RANK1 --compare RANK0 --exact`.
+- Against one host, outputs may differ by that summation order. On the
+  19-token prompt of `qwen38_flash_next_tp_probe` (UD-Q4_K_XL, MTP Q8_0), the
+  largest prefill logit difference is 0.85, and greedy output changes
+  formatting at token 12 of the second batch member.
+- A prompt pass runs as two overlapped batches, with the state and output of
+  the same two batches run one after the other. Check it by comparing a probe
+  run with `--prompt-tokens 2048 --prefill-step 1024` and one without the
+  step, with `--exact`.
+
+Against the F32 reference (`qwen38_flash_next_reference_probe`, the same
+prompt's last position):
+
+| run | max abs logit error | RMS error | KL(reference, run) | top token |
+| --- | --- | --- | --- | --- |
+| one host | 0.890 | 0.141 | 7.5e-5 | same |
+| TP=2 | 0.392 | 0.070 | 3.8e-4 | same |
+
+TP=2 halves the logit error but raises the KL divergence. This is one
+position of one prompt, measured on December 13, 2026.
+
+## Tiled text LoRA prefill, December 12, 2026
+
+The tile ran on gfx1151 with the revised F16 storage cutoff. With UD-Q4_K_XL, MTP and DFlash2, `qwen38_flash_next_text_lora_test` passed. The generated fixtures now include rank 16 beside 1, 3 and 7. The site oracle ran both regimes against the original GGUF values in FP64. The tolerance includes factor storage error for F32 tensors stored as F16. Matrix work that takes the tile also allows for rounding the input and rank vector to F16. The bound holds for activations below 2^64. In matrix work the generated fixtures reached 0.0508 and 0.0527 of the FP32 and F16 input tolerances. HUIHUI-V2 (rank 1) reached 0.103 and 0.103. Prefill of 1,023, 1,024 and 1,025 rows was split-invariant and the in-pass checkpoint exact. The hook check, whose fixture stores FP32 factors and so takes the original kernel, reached 0.0131 against its 0.05 limit.
+
+## Split text LoRA decode, December 12, 2026
+
+The split kernels ran on gfx1151 before the revised F16 storage cutoff. With UD-Q4_K_XL, MTP and DFlash2, `qwen38_flash_next_text_lora_test` passed. The rank-8 hook check had a maximum relative error of 0.0131 against a limit of 0.05. HUIHUI-V2 (rank 1) used 0.1245 and 0.1233 of the FP32 and F16 input tolerances. Ragged verification, cancelled lanes and stock graph capture after adapted work matched their isolated controls.
+
+## GGUF text LoRA with F16 factors, December 12, 2026
+
+The [factor storage rule](../../../cli/text.md) stores all 192 HUIHUI-V2 tensors as F16. Two values in two tensors round to zero. Resident factors take 1,142,784 bytes, down from 2,285,568 bytes with FP32 storage. `qwen38_flash_next_text_lora_test` passes. Against the original GGUF values, the site oracle includes a rounding allowance for F32 tensors stored as F16 and reaches 0.103 and 0.103 of tolerance for HUIHUI-V2 with F32 and F16 inputs. With the adapter registered at scale zero, four greedy prompts of 96 tokens with `logprobs: 20` gave identical text, token strings and returned logprob fields to the parent build (up to 20 alternatives per position; some positions returned 17 to 19).
+
+Matched tokens, UD-Q4_K_XL with HUIHUI-V2 at scale 1 against the FP32-factor parent. One fixed history: `docs/models/qwen3.8-flash-next.md` at `d3765fac` (SHA-256 `86a3becd…5cae6`), the first 512 tokens of its tokenization, of which the first 256 are prefilled with `Session::Sync` and the next 255 fed one at a time with `Session::Evaluate` (the 512th is only predicted); the full-vocabulary logits after each prefix of 256 to 511 tokens (256 rows) are compared in float64 between an AR session of each build. The probe that does this is a few lines on `Model::RegisterLora`, `Session::InstallLora`, `Sync`, `Evaluate` and `Logits` and is not in the tree; `gpu_probe` cannot load an adapter. Each build reproduced its own logits bit for bit. The control is the FP32-factor build at scale 1.000001. One history on one adapter; it bounds nothing beyond it.
+
+| Against FP32 factors at scale 1 | KL mean | KL median | KL p99 | KL max | Top-1 agree | Same top-20 set | Max \|Δ logit\| |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| F16 storage, scale 1 | 0.00517 | 0.000612 | 0.0751 | 0.127 | 252/256 | 41/256 | 6.1 |
+| FP32 factors, scale 1.000001 | 0.00544 | 0.00068 | 0.0555 | 0.107 | 251/256 | 48/256 | 4.49 |
+| Stock (no adapter) | 0.025 | 0.00301 | 0.289 | 0.362 | 244/256 | 14/256 | 9.98 |
+
+On this history, mean KL with F16 storage was slightly below the scale control. The p99 was higher (0.0751 versus 0.0555), as was the maximum (0.127 versus 0.107). The difference from stock was about 4.8 times as large in mean KL.
+
+## GGUF text LoRA, December 5, 2026
+
+Build `qwen38_flash_next_text_lora_test` (with `qwen38_flash_next_model_tests`).
+CTest runs it as `qwen38_flash_next.text_lora` when `QWEN38_FLASH_NEXT_MODEL`
+and `QWEN38_FLASH_NEXT_MTP_MODEL` are set (optionally
+`QWEN38_FLASH_NEXT_TEXT_LORA`), with fixtures in a temporary directory.
+`QWEN38_FLASH_NEXT_DFLASH_MODEL` adds the DFlash2 pass that the results below
+include; without it the test checks the failed and cancelled lanes with MTP
+drafts instead and does not qualify DFlash2. Manually, pass `MODEL MTP DFLASH2 FIXTURE_DIR [ADAPTER]`;
+`--write-only MODEL DIR` writes the two generated 96-pair adapters (ranks 1,
+3 and 7) alone. On gfx1151 with UD-Q4_K_XL, the shared Q8_0 MTP head and the
+Q4_K_M DFlash2 drafter:
+
+- The FP64 site oracle's worst error over five rows at each of the 96 sites
+  was 0.172 (F32 input) and 0.173 (F16 input) of tolerance for the generated
+  adapters, and 0.123 and 0.124 for the HUIHUI F32 adapter. The GDN control in
+  grouped value-head order exceeded tolerance by 76,959 times. An adapter
+  marked `prism.hadamard.version` fails registration.
+- Adapted greedy AR, MTP (16/24 drafts accepted) and DFlash2 (22/41; stock
+  22/39) emitted the same tokens through 24 and 32 tokens. Packed verification
+  of chains of 2, 7 and 4 tokens returned all 3,228,160 logits byte-equal to
+  scalar decoding, and a 12-row wide verification kept to 9 rows matched
+  scalar decoding.
+- Snapshots restore only under their own adapted selection; a term at -0
+  keeps the frontier and snapshot of the same term at +0. A selection
+  change invalidates a populated session, and a checkpoint inside the
+  replayed prompt matches separate passes.
+- Prompts of 1,023, 1,024 and 1,025 tokens gave byte-equal logits in one pass
+  and split at token 512, stock and adapted; an adapted in-pass checkpoint at
+  1,024 equalled its own pass. A peer decoding inside a layer yield of an
+  adapted or a stock prompt pass, and the prompt pass, matched isolated runs.
+- After adapted work, a stock session's first decode of a shape ran eagerly
+  and its second recorded the graph, as on a cold session. A stock DFlash2
+  request after adapted traffic on its slot decoded in step with a fresh slot.
+- DFlash2 batches of three lanes (the healthy batch committed 1, 6 and 5
+  tokens) with the middle lane nonfinite or cancelled: the other lanes'
+  logits equalled the healthy batch's, and the next 16 tokens matched step by
+  step (IDs, drafted and accepted counts, logits).
+- After exceptions in an adapted prompt pass, decode pass and packed pass, a
+  stock session's prompt logits and eight greedy steps' IDs and logits equal
+  those before the failures.
+- Against the float32 reference with the HUIHUI adapter merged into F32
+  copies of all 96 projections, at scale 4 the adapter changed 15 of 17
+  argmax tokens; the device's change of the logits had cosine at least
+  0.9907 and relative error at most 0.136 per position (0.0355 for the
+  prefill row). Leaving either site family out of the merge dropped the
+  cosine to 0.20 or −0.19.
+
+With no adapter selected, AR, MTP and DFlash2 requests matched main
+`bf79d714` in IDs, logit bytes, the ordered kernel dispatches (19,894, 6,603
+and 4,636 in a warmed 341-token prompt with 24 tokens), the HIP
+synchronizations and waits and the executing thread's HIP calls. With the
+HUIHUI file registered and held (2.3 MB of factors resident) but not
+selected, the executing thread matched as well; in the DFlash2 window the
+page-pool thread cleared one more page (4,637 dispatches).
+
 ## Q4_K draft head, November 13, 2026
 
 Main `6858788b` against the candidate on the same host and toolchain; the
@@ -217,7 +338,7 @@ needing a pass of its own. `Session::Feed` aligns its own passes the same
 way. An unaligned prefill frontier is not kept as a live continuation;
 decoded frontiers are. `TextRunnerPool::Request::Prefill` asserts that every
 step after a request's first starts aligned. The snapshot payload version
-is 19.
+is 21.
 
 - `component_text_cache_test` checks the planning with a fake runner of
   alignment 4: pass ends 8/16/24/32/41 for a 41-token prompt at budget 10,
@@ -1308,7 +1429,7 @@ context exceeds 262,144 tokens.
 
 ## Reproduce
 
-Tests live in [`tests/models/qwen38_flash_next`](../../../../tests/models/qwen38_flash_next).
+Tests live in [`src/models/qwen38_flash_next/tests`](../../../../src/models/qwen38_flash_next/tests).
 Use `--batch-only`, `--sampling-only`, `--prefill-only` or `--cache-only` on the
 session test; the snapshot test covers persistent image/text state.
 
@@ -1320,7 +1441,7 @@ For independent MTP checks:
 ```sh
 nix develop -c cmake --build --preset gpu-test \
   --target qwen38_flash_next_model_tests qwen38_flash_next_gpu_probe
-nix develop -c build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe \
+nix develop -c build/gpu-test/src/models/qwen38_flash_next/tests/qwen38_flash_next_gpu_probe \
   --model "$MODEL" --mtp-model "$MTP" --batch 2048 --mtp-audit
 ```
 
@@ -1331,20 +1452,20 @@ weights. [Vision reproduction](../qwen3.8-27b/QUALITY.md#vision).
 
 ### F32 reference fixtures
 
-[`tests/fixtures/qwen38_flash_next/f32_reference`](../../../../tests/fixtures/qwen38_flash_next/f32_reference)
+[`src/models/qwen38_flash_next/tests/fixtures/f32_reference`](../../../../src/models/qwen38_flash_next/tests/fixtures/f32_reference)
 holds the CPU F32 reference's log-sum-exp and top-256 logits for 2,479 prefill
 positions over four prompts (documentation, C++ source, chat, tool calls),
 for the model shards and reference revision in its `manifest.json`. Score
 a build in about a minute, without the CPU reference:
 
 ```sh
-F=tests/fixtures/qwen38_flash_next/f32_reference
-PROBE=build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe
+F=src/models/qwen38_flash_next/tests/fixtures/f32_reference
+PROBE=build/gpu-test/src/models/qwen38_flash_next/tests/qwen38_flash_next_gpu_probe
 for p in docs:2048 code:512 chat:512 tools:512; do
   "$PROBE" --model "$MODEL" --prompt-file "$F/prompts/${p%%:*}.txt" \
     --batch "${p##*:}" --context 4096 --logit-rows 256 --dump "dumps/${p%%:*}.bin"
 done
-nix develop -c python3 tests/models/qwen38_flash_next/f32_reference.py compare \
+nix develop -c python3 tests/families/qwen/qwen4exp/f32_reference.py compare \
   --manifest "$F/manifest.json" --dumps dumps [--against main-dumps]
 ```
 

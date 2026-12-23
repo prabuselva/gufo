@@ -1,0 +1,266 @@
+{
+  "schema": "gufo-benchmarks/2",
+  "model": {
+    "id": "qwen3-reranker-0.6b",
+    "name": "Qwen3-Reranker-0.6B",
+    "short": "Reranker 0.6B",
+    "category": "reranker",
+    "class": "companion",
+    "summary": "Qwen3-Reranker-0.6B scoring one query against 40 documents through `gufo serve rerank`; the llama.cpp comparison is N/A until the pinned reference builds.",
+    "format": "Official BF16 safetensors (revision e61197ed)",
+    "sources": [
+      "src/models/qwen3_reranker/**"
+    ],
+    "variants": {
+      "default": {
+        "label": "BF16"
+      }
+    }
+  },
+  "hosts": {
+    "7f965b419004259d44489a42e2c3af01698901a1c2e82c7aae360b1c57673df6": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 16.2.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 40,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.3.7",
+      "memoryTotalBytes": 134304509952,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "10.1.0",
+      "schemaVersion": "1.0.0",
+      "platform": "Strix Halo"
+    }
+  },
+  "engines": {
+    "gufo": {
+      "name": "Gufo",
+      "role": "subject"
+    },
+    "llama.cpp": {
+      "name": "llama.cpp",
+      "role": "reference",
+      "homepage": "https://github.com/ggml-org/llama.cpp"
+    }
+  },
+  "runs": {
+    "gufo-2026-12-19-ad4b485e-requests": {
+      "engine": "gufo",
+      "version": "ad4b485e542c6da31b68afa6160def7b4c51c31e",
+      "dirty": true,
+      "patch_id": "e64f31e78f5a290b71538738a6795fa68306ce76",
+      "build": "nix-release",
+      "command": [
+        "gufo",
+        "serve",
+        "--port",
+        "48541",
+        "rerank",
+        "--model",
+        "qwen3-reranker-0.6b",
+        "--served-model-name",
+        "bench"
+      ],
+      "notes": [
+        "query 'how do I enable prefix caching and what does it cost in memory' and the first N 600-word sections of docs/*.md at 194db882; 1 warm-up then 3 timed rounds per cell"
+      ],
+      "date": "2026-12-19",
+      "host": "7f965b419004259d44489a42e2c3af01698901a1c2e82c7aae360b1c57673df6"
+    },
+    "gufo-2026-12-19-ad4b485e-memory": {
+      "engine": "gufo",
+      "version": "ad4b485e542c6da31b68afa6160def7b4c51c31e",
+      "dirty": true,
+      "patch_id": "e64f31e78f5a290b71538738a6795fa68306ce76",
+      "build": "nix-release",
+      "command": [
+        "gufo",
+        "serve",
+        "--port",
+        "57851",
+        "rerank",
+        "--model",
+        "qwen3-reranker-0.6b",
+        "--served-model-name",
+        "bench"
+      ],
+      "notes": [
+        "peak device-global hipMemGetInfo used (total - free), sampled every 100 ms, minus the 2.38 GiB in use before the server started"
+      ],
+      "date": "2026-12-19",
+      "host": "7f965b419004259d44489a42e2c3af01698901a1c2e82c7aae360b1c57673df6"
+    },
+    "gufo-2026-12-19-ad4b485e-loading": {
+      "engine": "gufo",
+      "version": "ad4b485e542c6da31b68afa6160def7b4c51c31e",
+      "dirty": true,
+      "patch_id": "e64f31e78f5a290b71538738a6795fa68306ce76",
+      "build": "nix-release",
+      "command": [
+        "gufo",
+        "serve",
+        "--port",
+        "37085",
+        "rerank",
+        "--model",
+        "qwen3-reranker-0.6b",
+        "--served-model-name",
+        "bench"
+      ],
+      "notes": [
+        "file cache dropped before each launch; readiness = HTTP 200 on /ready"
+      ],
+      "date": "2026-12-19",
+      "host": "7f965b419004259d44489a42e2c3af01698901a1c2e82c7aae360b1c57673df6"
+    }
+  },
+  "suites": [
+    {
+      "id": "requests",
+      "title": "Served request",
+      "description": "One query and 40 documents of 600 words, 42,765 prompt tokens. Gufo runs BF16; the reference is to run Q8_0.",
+      "fixed": {},
+      "axes": [
+        "documents",
+        "concurrency"
+      ],
+      "metrics": [
+        "wall_s",
+        "input_tok_s"
+      ],
+      "compare": "llama.cpp",
+      "display": {
+        "units": {
+          "input_tok_s": "ktok/s"
+        }
+      },
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "documents": 40,
+            "concurrency": 1
+          },
+          "status": "measured",
+          "metrics": {
+            "wall_s": {
+              "value": 1.266421,
+              "digits": 3
+            },
+            "input_tok_s": {
+              "value": 33761.272216,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-19-ad4b485e-requests"
+        },
+        {
+          "engine": "llama.cpp",
+          "params": {
+            "documents": 40,
+            "concurrency": 1
+          },
+          "status": "unsupported",
+          "reason": "`.#llama-cpp-reference` did not build at 9ed257a7 on this host: its hipblaslt-10.1 dependency stops in postPatch."
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "documents": 8,
+            "concurrency": 1
+          },
+          "status": "measured",
+          "metrics": {
+            "wall_s": {
+              "value": 0.281725,
+              "digits": 3
+            },
+            "input_tok_s": {
+              "value": 31299.469339,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-19-ad4b485e-requests"
+        },
+        {
+          "engine": "gufo",
+          "params": {
+            "documents": 8,
+            "concurrency": 4
+          },
+          "status": "measured",
+          "metrics": {
+            "wall_s": {
+              "value": 0.704172,
+              "digits": 3
+            },
+            "input_tok_s": {
+              "value": 31332.58342,
+              "digits": 0
+            }
+          },
+          "run": "gufo-2026-12-19-ad4b485e-requests"
+        }
+      ]
+    },
+    {
+      "id": "loading",
+      "title": "Loading time",
+      "fixed": {},
+      "axes": [
+        "model_variant"
+      ],
+      "metrics": [
+        "load_ready_s"
+      ],
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "model_variant": "default"
+          },
+          "status": "measured",
+          "metrics": {
+            "load_ready_s": {
+              "value": 1.4744,
+              "digits": 2
+            }
+          },
+          "run": "gufo-2026-12-19-ad4b485e-loading"
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "title": "Memory occupation",
+      "fixed": {},
+      "axes": [
+        "workload"
+      ],
+      "metrics": [
+        "peak_device_memory_bytes"
+      ],
+      "results": [
+        {
+          "engine": "gufo",
+          "params": {
+            "workload": "40 documents"
+          },
+          "status": "measured",
+          "metrics": {
+            "peak_device_memory_bytes": {
+              "value": 3191427072.0
+            }
+          },
+          "run": "gufo-2026-12-19-ad4b485e-memory"
+        }
+      ]
+    }
+  ]
+}

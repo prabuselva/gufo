@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -18,9 +19,13 @@
 namespace {
 bool watch_allocations{};
 std::size_t watched_allocations{};
+// Fails the allocation this many allocations ahead; negative never fails.
+thread_local std::int64_t fail_allocation_after{-1};
 }  // namespace
 // Observe physical allocation before a rejected ledger admission.
 void* operator new(std::size_t bytes) {
+  if (fail_allocation_after >= 0 && fail_allocation_after-- == 0)
+    throw std::bad_alloc();
   if (watch_allocations)
     ++watched_allocations;
   if (void* pointer = std::malloc(bytes ? bytes : 1))
@@ -38,6 +43,19 @@ using namespace gufo::cache;
 using namespace gufo::cache::testing;
 namespace fs = std::filesystem;
 namespace {
+// Overwrites the first byte of a payload file in place. The store skips the
+// checksum of a file it verified while its inode, size, mtime and ctime are
+// unchanged, and Linux stamps those times from a coarse clock, so a write in
+// the same tick as the file's last change can leave them all equal. Moving
+// mtime forward makes the store check the file again.
+void Corrupt(const fs::path& path) {
+  {
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.put('\xff');
+  }
+  fs::last_write_time(path,
+                      fs::last_write_time(path) + std::chrono::seconds(1));
+}
 void DeeperDiskAndRAMEviction() {
   TieredFixture f;
   f.Append(3, 0);
@@ -149,10 +167,7 @@ void CorruptionInvalidatesAllDependents() {
   const auto chunk = first->Manifest().components[0].chunks[0];
   assert(chunk == second->Manifest().components[0].chunks[0]);
   const auto path = f.directory.path / "v2/chunks" / DiskFileName(chunk.file);
-  {
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    file.put('\xff');
-  }
+  Corrupt(path);
   auto destination = f.adapter.CreateSlot(f.guard);
   TransferTiming timing;
   bool fallback{};
@@ -446,6 +461,125 @@ void SharedPrefixLendsNothingToItsBranches() {
   assert(Evicted(f) == sibling->Id());
   assert(Evicted(f) == root->Id());
 }
+// #1599: two disk-only conversations take turns. Each turn restores the
+// conversation's previous checkpoint and publishes a longer one from a new
+// execution, as a disk restore does. The new checkpoint continues the
+// restored conversation, so it is as reused as its restore point: the
+// covered restore point leaves first, then the leaf, then the conversation's
+// root anchor, and the older conversation before the newer one. A checkpoint
+// published before the restore gets nothing from it
+// (LeafOutlivesItsLaterPrefix).
+void ResumedLeafOutlivesItsRestoredPrefix() {
+  TieredFixture f;
+  const auto conversation = [](Token first) {
+    std::vector<Token> tokens(12);
+    std::iota(tokens.begin(), tokens.end(), first);
+    return tokens;
+  };
+  const auto a = conversation(7), b = conversation(500);
+  const auto capture = [&](const std::vector<Token>& tokens,
+                           std::size_t count) {
+    auto history = ExecutionHistory::Cold(f.ledger, f.adapter.Components(),
+                                          f.adapter.CompatibilityIdentity());
+    return CaptureCold(f, history, {tokens.begin(), tokens.begin() + count});
+  };
+  const auto a_root = capture(a, 4), b_root = capture(b, 4);
+  const auto a_prefix = capture(a, 8), b_prefix = capture(b, 8);
+  const auto a_leaf = capture(a, 12), b_leaf = capture(b, 12);
+  for (const auto& checkpoint : {a_root, b_root, a_prefix, b_prefix})
+    (void)f.Publish(*checkpoint);
+  f.catalog.Touch(a_prefix->Id());
+  (void)f.Publish(*a_leaf);
+  f.catalog.Touch(b_prefix->Id());
+  (void)f.Publish(*b_leaf);
+  // The lent reuse is not a read: admission still keeps the newest unread
+  // checkpoint for the write that extends it (#1549).
+  auto incoming = f.catalog.Find(b_leaf->Id())->Manifest();
+  incoming.checkpoint = {b_leaf->Id().value + 100};
+  incoming.tokens.push_back(999);
+  const auto first = f.catalog.EvictOne(&incoming);
+  assert(first && first.reused && !first.superseded);
+  assert(first.description->Manifest().checkpoint == a_prefix->Id());
+  assert(f.catalog.Find(a_leaf->Id()) && f.catalog.Find(b_leaf->Id()));
+  for (const auto& checkpoint : {a_leaf, a_root, b_prefix, b_leaf, b_root})
+    assert(Evicted(f) == checkpoint->Id());
+}
+// #1599: each turn also publishes its generated frontier, a dead branch when
+// the client does not send reasoning back. The next turn restores the prompt
+// checkpoint into a new execution. The unread frontier leaves first; the
+// restore point then no longer forks, and it leaves before the prompt
+// checkpoint that continues it.
+void ResumedPromptOutlivesItsRestorePoint() {
+  TieredFixture f;
+  std::vector<Token> prompt(12);
+  std::iota(prompt.begin(), prompt.end(), 7);
+  const auto turn = [&](std::size_t count, Token dead) {
+    auto history = ExecutionHistory::Cold(f.ledger, f.adapter.Components(),
+                                          f.adapter.CompatibilityIdentity());
+    std::vector<Token> tokens(prompt.begin(), prompt.begin() + count);
+    f.adapter.Append(*f.slot, tokens, tokens);
+    auto checkpoint = f.Capture(history, *f.slot, tokens);
+    const std::vector<Token> reasoning(4, dead);
+    f.adapter.Append(*f.slot, reasoning, reasoning);
+    tokens.insert(tokens.end(), reasoning.begin(), reasoning.end());
+    auto frontier =
+        f.Capture(history, *f.slot, tokens, CheckpointPurpose::kGenerated);
+    assert(f.adapter.Invalidate(*f.slot));
+    return std::pair{checkpoint, frontier};
+  };
+  auto anchor_history = ExecutionHistory::Cold(
+      f.ledger, f.adapter.Components(), f.adapter.CompatibilityIdentity());
+  const auto anchor =
+      CaptureCold(f, anchor_history, {prompt.begin(), prompt.begin() + 4});
+  (void)f.Publish(*anchor);
+  const auto [first, first_frontier] = turn(8, 900);
+  (void)f.Publish(*first);
+  (void)f.Publish(*first_frontier);
+  f.catalog.Touch(first->Id());
+  const auto [second, second_frontier] = turn(12, 901);
+  (void)f.Publish(*second);
+  (void)f.Publish(*second_frontier);
+  assert(Evicted(f) == first_frontier->Id());
+  assert(Evicted(f) == first->Id());
+  assert(f.disk.Open(second->Id()));
+}
+// #1599: a restored prefix that another conversation continues lends
+// nothing. Conversation X resumes at its own checkpoint, then one-shot
+// requests each restore the shared system prompt and publish a leaf. The
+// one-shot leaves stay unreused and leave before X; X's covered restore point
+// then leaves before its leaf.
+void SharedRestoreLendsNothing() {
+  TieredFixture f;
+  const auto conversation = [](Token first) {
+    std::vector<Token> tokens{7, 8, 9, 10};
+    for (Token i = 0; i < 8; ++i)
+      tokens.push_back(first + i);
+    return tokens;
+  };
+  const auto capture = [&](const std::vector<Token>& tokens,
+                           std::size_t count) {
+    auto history = ExecutionHistory::Cold(f.ledger, f.adapter.Components(),
+                                          f.adapter.CompatibilityIdentity());
+    return CaptureCold(f, history, {tokens.begin(), tokens.begin() + count});
+  };
+  const auto x = conversation(100);
+  const auto system = capture(x, 4), restore = capture(x, 8),
+             leaf = capture(x, 12);
+  (void)f.Publish(*system);
+  (void)f.Publish(*restore);
+  f.catalog.Touch(restore->Id());
+  (void)f.Publish(*leaf);
+  std::vector<std::shared_ptr<const Checkpoint>> one_shots;
+  for (Token first : {200, 220, 240}) {
+    one_shots.push_back(capture(conversation(first), 12));
+    f.catalog.Touch(system->Id());
+    (void)f.Publish(*one_shots.back());
+  }
+  for (const auto& checkpoint : one_shots)
+    assert(Evicted(f) == checkpoint->Id());
+  assert(Evicted(f) == restore->Id());
+  assert(Evicted(f) == leaf->Id());
+}
 void DiskUseHistorySurvivesCatalogRestart() {
   TieredFixture f;
   f.Append(8, 4);
@@ -465,6 +599,134 @@ void DiskUseHistorySurvivesCatalogRestart() {
   assert(f.disk.Open(first->Id()) && !f.disk.Open(second->Id()));
   assert(recovered.EvictOne());
   assert(f.disk.Stats().managed_bytes == 0);
+}
+void DiskMaxAgeRetiresByLastStoreOrRestore() {
+  using std::chrono::hours;
+  using std::chrono::seconds;
+  using std::chrono::system_clock;
+  TieredFixture f;
+  const system_clock::time_point start{seconds{1'800'000'000}};
+  auto now = start;
+  const DiskWallClock clock = [&now] { return now; };
+  constexpr seconds kMaxAge{hours{24}};
+  const auto at = [&](auto offset) {
+    return std::chrono::duration_cast<seconds>(
+               (start + offset).time_since_epoch())
+        .count();
+  };
+  CheckpointId stale, restored, stored;
+  {
+    DiskCatalog catalog(f.ledger, f.disk, f.index, UINT64_MAX, SIZE_MAX,
+                        nullptr, clock);
+    const auto publish = [&](unsigned tokens) {
+      f.Append(tokens, tokens / 2);
+      auto checkpoint = f.Capture();
+      (void)f.Publish(*checkpoint, false);
+      catalog.Track(checkpoint->Id());
+      return checkpoint->Id();
+    };
+    stale = publish(8);
+    restored = publish(4);
+    // An unflushed record dates from its manifest: the real publication time.
+    const auto real = std::chrono::duration_cast<seconds>(
+                          system_clock::now().time_since_epoch())
+                          .count();
+    const auto unflushed = f.disk.UseHistory(stale).used_at_seconds;
+    assert(unflushed > real - 60 && unflushed <= real + 1);
+    now = start + hours{20};
+    stored = publish(4);
+    catalog.Touch(restored);
+    assert(catalog.RetireUnusedFor(kMaxAge) == 0);
+    now = start + hours{30};
+    std::vector<CheckpointId> retired;
+    assert(catalog.RetireUnusedFor(kMaxAge, [&](const DiskEviction& eviction) {
+      retired.push_back(eviction.description->Manifest().checkpoint);
+    }) == 1);
+    assert(retired == std::vector{stale});
+    assert(!f.disk.Open(stale) && f.disk.Open(restored) && f.disk.Open(stored));
+    // No limit retires nothing.
+    assert(catalog.RetireUnusedFor(seconds{0}) == 0);
+    assert(catalog.FlushUses() == 0);
+    assert(f.disk.UseHistory(restored).used_at_seconds == at(hours{20}));
+    assert(f.disk.UseHistory(stored).used_at_seconds == at(hours{20}));
+  }
+  // A restart reads the stamps back: exactly the limit stays, past it goes,
+  // and a reader pin defers retirement to a later call.
+  now = start + hours{44};
+  DiskCatalog recovered(f.ledger, f.disk, f.index, UINT64_MAX, SIZE_MAX,
+                        nullptr, clock);
+  assert(recovered.Size() == 2);
+  assert(recovered.RetireUnusedFor(kMaxAge) == 0);
+  now += seconds{1};
+  auto pin = f.disk.Pin(stored);
+  assert(recovered.RetireUnusedFor(kMaxAge) == 1);
+  assert(!f.disk.Open(restored) && f.disk.Open(stored));
+  pin = {};
+  assert(recovered.RetireUnusedFor(kMaxAge) == 1);
+  assert(recovered.Size() == 0 && f.disk.Stats().managed_bytes == 0);
+}
+// Every tracked checkpoint enters and leaves through the observer once, with
+// its tokens and use stamps; installing it reports what is already tracked.
+void CatalogObserverSeesTrackedCheckpoints() {
+  using std::chrono::hours;
+  using std::chrono::seconds;
+  using std::chrono::system_clock;
+  struct Recorder final : DiskCatalogObserver {
+    std::vector<std::pair<std::uint64_t, std::vector<Token>>> tracked;
+    std::vector<std::pair<std::uint64_t, DiskRemoval>> removed;
+    std::vector<std::pair<std::uint64_t, std::int64_t>> touched;
+    void Tracked(const DiskDescription& description,
+                 std::span<const Token> tokens,
+                 std::int64_t) noexcept override {
+      tracked.emplace_back(description.Manifest().checkpoint.value,
+                           std::vector<Token>(tokens.begin(), tokens.end()));
+    }
+    void Removed(const DiskDescription& description,
+                 DiskRemoval reason) noexcept override {
+      removed.emplace_back(description.Manifest().checkpoint.value, reason);
+    }
+    void Touched(CheckpointId id, std::int64_t used_at) noexcept override {
+      touched.emplace_back(id.value, used_at);
+    }
+  } recorder;
+  TieredFixture f;
+  const system_clock::time_point start{seconds{1'800'000'000}};
+  auto now = start;
+  DiskCatalog catalog(f.ledger, f.disk, f.index, UINT64_MAX, SIZE_MAX, nullptr,
+                      [&now] { return now; });
+  std::vector<std::vector<Token>> prompts;
+  const auto publish = [&](unsigned tokens) {
+    f.Append(tokens, tokens / 2);
+    auto checkpoint = f.Capture();
+    prompts.emplace_back(checkpoint->Tokens().begin(),
+                         checkpoint->Tokens().end());
+    (void)f.Publish(*checkpoint, false);
+    catalog.Track(checkpoint->Id());
+    return checkpoint->Id();
+  };
+  const auto first = publish(8);
+  catalog.SetObserver(&recorder);
+  assert(recorder.tracked.size() == 1 &&
+         recorder.tracked[0].first == first.value &&
+         recorder.tracked[0].second == prompts[0]);
+  now = start + hours{30};
+  const auto second = publish(4);
+  assert(recorder.tracked.size() == 2 &&
+         recorder.tracked[1].first == second.value &&
+         recorder.tracked[1].second == prompts[1]);
+  catalog.Touch(second);
+  const auto at = std::chrono::duration_cast<seconds>(now.time_since_epoch());
+  assert(recorder.touched.size() == 1 &&
+         recorder.touched[0] == std::pair(second.value, at.count()));
+  assert(catalog.RetireUnusedFor(hours{24}) == 1);
+  assert(recorder.removed.size() == 1 &&
+         recorder.removed[0] == std::pair(first.value, DiskRemoval::kExpired));
+  assert(catalog.EvictOne());
+  assert(recorder.removed.size() == 2 &&
+         recorder.removed[1] == std::pair(second.value, DiskRemoval::kEvicted));
+  catalog.SetObserver(nullptr);
+  (void)publish(4);
+  assert(recorder.tracked.size() == 2);
 }
 void DiskReuseExpiresAfterAByteTurnoverAndSurvivesRestart() {
   for (const std::uint64_t turnover : {1U, 1U << 20}) {
@@ -653,12 +915,7 @@ void PublicationCorruptionQuarantinesImmediately() {
     assert(rejected && !description->Quarantined());
     assert(description->Pin() && f.index.Lookup(f.Query()).selected);
 
-    {
-      std::fstream file(
-          f.directory.path / "v2/chunks" / DiskFileName(chunk.file),
-          std::ios::binary | std::ios::in | std::ios::out);
-      file.put('\xff');
-    }
+    Corrupt(f.directory.path / "v2/chunks" / DiskFileName(chunk.file));
     if (queued) {
       PersistenceQueue queue(f.ledger, f.streams, 1, 1, [] { return true; });
       assert(queue.TrySubmit(
@@ -701,12 +958,7 @@ void RepublishedQuarantineCannotRehabilitateOldRAM() {
     manifest.checkpoint = {999};
     manifest.components.resize(1);
     const auto chunk = manifest.components[0].chunks[0];
-    {
-      std::fstream file(
-          f.directory.path / "v2/chunks" / DiskFileName(chunk.file),
-          std::ios::binary | std::ios::in | std::ios::out);
-      file.put('\xff');
-    }
+    Corrupt(f.directory.path / "v2/chunks" / DiskFileName(chunk.file));
     TransferTiming timing;
     bool failed{};
     try {
@@ -871,6 +1123,163 @@ void CatalogAdmissionFailures() {
     assert(f.catalog.Size() == 0 && f.catalog.MetadataBytes() == 0);
   }
 }
+// A reference joining a file another record already holds grows that file's
+// array. An allocation failure anywhere in tracking leaves the first record's
+// references as they were; the shared bucket may keep the slot it grew, half
+// full, and then the ledger holds exactly the slot the catalog counts.
+void CatalogSharedReferenceAllocationFailures() {
+  TieredFixture f;
+  f.Append(8, 4);
+  auto first = f.Capture();
+  auto a = f.Publish(*first);
+  f.Append(8, 8);
+  auto second = f.Capture();
+  auto b = f.Publish(*second, false);
+  assert(a->Manifest().components[0].chunks[0] ==
+         b->Manifest().components[0].chunks[0]);
+  const auto baseline = f.ledger.Snapshot().total_bytes;
+  const auto metadata = f.catalog.MetadataBytes();
+  // Each shared bucket holds one reference in one slot and grows to two.
+  std::size_t shared{};
+  for (const auto& component : a->Manifest().components)
+    for (const auto& chunk : component.chunks)
+      for (const auto& other : b->Manifest().components)
+        shared +=
+            std::ranges::count(other.chunks, chunk.file, &DiskPayload::file);
+  assert(shared > 0);
+  const std::size_t kSlot = shared * sizeof(std::uint64_t);
+  bool completed{};
+  for (std::int64_t failure = 0; failure < 512 && !completed; ++failure) {
+    fail_allocation_after = failure;
+    try {
+      f.catalog.Track(second->Id());
+      completed = true;
+    } catch (const std::bad_alloc&) {
+    }
+    fail_allocation_after = -1;
+    if (!completed) {
+      assert(f.catalog.Size() == 1 && f.catalog.MetadataBytes() >= metadata &&
+             f.catalog.MetadataBytes() <= metadata + kSlot);
+      assert(f.ledger.Snapshot().total_bytes - baseline ==
+             f.catalog.MetadataBytes() - metadata);
+      (void)f.catalog.RecordsForTesting();
+    }
+  }
+  assert(completed && f.catalog.Size() == 2);
+  (void)f.catalog.RecordsForTesting();
+  // Retiring the leaf frees its reference to the shared file; the bucket,
+  // half full, keeps the slot and its charge.
+  assert(f.catalog.EvictOne());
+  assert(f.catalog.Size() == 1 &&
+         f.catalog.MetadataBytes() == metadata + kSlot);
+  (void)f.catalog.RecordsForTesting();
+}
+// One conversation's nested checkpoints share its first chunk files while
+// the earlier checkpoints stay alive: their buckets hold every checkpoint,
+// growing their arrays and charges by doubling, and shrink with
+// retirements. Returns the first checkpoint's description.
+std::shared_ptr<const DiskDescription> PublishNested(
+    TieredFixture& f, std::vector<std::shared_ptr<const Checkpoint>>& history,
+    unsigned checkpoints) {
+  std::shared_ptr<const DiskDescription> first;
+  for (unsigned n = 0; n < checkpoints; ++n) {
+    f.Append(8, 4);
+    history.push_back(f.Capture());
+    auto description = f.Publish(*history.back());
+    if (!first)
+      first = std::move(description);
+  }
+  return first;
+}
+// The number of buckets a record's manifest references.
+std::size_t BucketsOf(const DiskManifest& manifest) {
+  std::size_t buckets{};
+  for (const auto& component : manifest.components)
+    buckets += component.chunks.size() + bool(component.tail) +
+               bool(component.private_state);
+  return buckets;
+}
+// A bucket is charged for its array's capacity, not its references: the
+// shared buckets of 17 references hold 32 slots, and retiring all but the
+// first checkpoint shrinks them back to one or two.
+void CatalogBucketChargeFollowsCapacity() {
+  constexpr std::size_t kSlot = sizeof(std::uint64_t);
+  TieredFixture f;
+  std::vector<std::shared_ptr<const Checkpoint>> history;
+  const auto first = PublishNested(f, history, 1);
+  const auto alone = f.catalog.MetadataBytes();
+  (void)PublishNested(f, history, 16);
+  assert(f.catalog.Size() == 17);
+  (void)f.catalog.RecordsForTesting();
+  const auto pin = first->Pin();
+  while (f.catalog.Size() > 1)
+    assert(f.catalog.EvictOne());
+  (void)f.catalog.RecordsForTesting();
+  // Every bucket left holds the first checkpoint alone, in at most two
+  // slots; a bucket that kept its peak array would hold 32.
+  const auto buckets = BucketsOf(first->Manifest());
+  assert(f.catalog.MetadataBytes() >= alone);
+  assert(f.catalog.MetadataBytes() <= alone + buckets * kSlot);
+}
+// Recovery admits each bucket's growth where a reference finds it full. A
+// failure at any admission leaves the ledger as it was, and the catalog that
+// recovers counts what a catalog that tracked the same checkpoints counts.
+void CatalogRecoveryAdmitsBucketGrowth() {
+  TieredFixture f;
+  std::vector<std::shared_ptr<const Checkpoint>> history;
+  (void)PublishNested(f, history, 17);
+  const auto tracked = f.catalog.MetadataBytes();
+  const auto baseline = f.ledger.Snapshot().total_bytes;
+  bool completed{};
+  unsigned failures{};
+  for (; failures < 4096 && !completed; ++failures) {
+    {
+      PrefixIndex index{f.ledger};
+      f.ledger.FailAfter(LedgerStep::kReserve, failures);
+      try {
+        DiskCatalog recovered(f.ledger, f.disk, index);
+        f.ledger.ClearFaults();
+        completed = true;
+        assert(recovered.Size() == 17 && recovered.MetadataBytes() == tracked);
+        (void)recovered.RecordsForTesting();
+      } catch (const std::bad_alloc&) {
+      }
+      f.ledger.ClearFaults();
+    }
+    assert(f.ledger.Snapshot().total_bytes == baseline);
+  }
+  // 17 records, their buckets, and the growth of the shared buckets.
+  assert(completed && failures > 17);
+}
+// The allowance pass counts the growth of full shared buckets in what a
+// publication adds. The third nested checkpoint doubles its shared buckets
+// from two slots to four; an allowance one byte short of the result fits
+// everything else that publication adds, so only that growth starts the pass.
+void CatalogAllowanceCountsBucketGrowth() {
+  std::vector<std::shared_ptr<const Checkpoint>> history;
+  TieredFixture unbounded;
+  (void)PublishNested(unbounded, history, 2);
+  const auto before = unbounded.catalog.MetadataBytes();
+  (void)PublishNested(unbounded, history, 1);
+  const auto after = unbounded.catalog.MetadataBytes();
+  assert(after > before);
+  TieredFixture f;
+  for (unsigned n = 0; n < 2; ++n) {
+    f.Append(8, 4);
+    history.push_back(f.Capture());
+    (void)f.Publish(*history.back(), false);
+  }
+  PrefixIndex index{f.ledger};
+  DiskCatalog catalog(f.ledger, f.disk, index, UINT64_MAX, after - 1);
+  assert(catalog.Size() == 2 && catalog.MetadataBytes() == before);
+  f.Append(8, 4);
+  history.push_back(f.Capture());
+  (void)f.Publish(*history.back(), false);
+  std::size_t retired{};
+  catalog.Track(history.back()->Id(), [&](const DiskEviction&) { ++retired; });
+  assert(retired > 0 && catalog.Find(history.back()->Id()));
+  assert(catalog.MetadataBytes() <= catalog.MetadataAllowance());
+}
 // Publishes a checkpoint that holds only its token list and one private file
 // of its own, TieredFile(3, id), so metadata dominates the way a long
 // conversation's does (#1329).
@@ -950,14 +1359,21 @@ void CatalogMetadataTracksAdmissionAndRetirement() {
   assert(catalog.MetadataBytes() < unique + 4 * 2048 + 1024);
   // Retirement releases what the catalog counted for the entry, apart from
   // the store's entry slot, which stays as vector capacity, within the bound
-  // the catalog assumes for the store's private availability record.
+  // the catalog assumes for the store's private availability record. The
+  // ledger releases one more thing the catalog does not count: the claim row
+  // of the entry's payload file, which this retirement was the last owner
+  // of. kClaimRowBound bounds that row (kClaimBytes in disk.cpp, ~224 B
+  // today) the way this test bounds every other store-side residue.
+  const std::size_t kClaimRowBound = 1024;
   while (catalog.Size()) {
     const auto counted = catalog.MetadataBytes();
     const auto charged = s.Metadata();
     assert(catalog.EvictOne());
     const auto released = charged - s.Metadata();
     const auto uncounted = counted - catalog.MetadataBytes();
-    assert(released <= uncounted && uncounted - released <= 128);
+    const std::size_t over = released > uncounted ? released - uncounted : 0;
+    const std::size_t under = uncounted > released ? uncounted - released : 0;
+    assert(over <= kClaimRowBound && under <= 128);
   }
   assert(catalog.MetadataBytes() == 0);
 }
@@ -1390,7 +1806,8 @@ void VisitGeneratedRebuildsDurableOnlyPaths() {
     f.index.DropResident(entry);
   const auto visit = [&] {
     std::vector<std::vector<Token>> seen;
-    f.index.VisitGenerated(identity, [&](std::span<const Token> tokens) {
+    f.index.VisitGenerated(identity, [&](std::span<const Token> tokens,
+                                         std::span<const std::uint8_t>) {
       // Reentrant const lookups stay valid.
       (void)f.index.CachedPrefixTokens(
           {identity, tokens, InputIdentity(tokens.size()), 0});
@@ -2381,7 +2798,12 @@ int main(int argc, char** argv) {
   PromptAnchorOutlivesCoveredAndLeafGeneratedFrontiers();
   LeafOutlivesItsLaterPrefix();
   SharedPrefixLendsNothingToItsBranches();
+  ResumedLeafOutlivesItsRestoredPrefix();
+  ResumedPromptOutlivesItsRestorePoint();
+  SharedRestoreLendsNothing();
   DiskUseHistorySurvivesCatalogRestart();
+  DiskMaxAgeRetiresByLastStoreOrRestore();
+  CatalogObserverSeesTrackedCheckpoints();
   DiskReuseExpiresAfterAByteTurnoverAndSurvivesRestart();
   AUsedFrontierIsNotAnOptionalVictim();
   DiskEvictionNeedsNoLedgerHeadroom();
@@ -2392,6 +2814,10 @@ int main(int argc, char** argv) {
   InvalidUnusedRAMComponentStillSelectsMixed();
   DurableAvailabilityAdmissionOrder();
   CatalogAdmissionFailures();
+  CatalogSharedReferenceAllocationFailures();
+  CatalogBucketChargeFollowsCapacity();
+  CatalogRecoveryAdmitsBucketGrowth();
+  CatalogAllowanceCountsBucketGrowth();
   DiskMetadataAllowanceRule();
   CatalogMetadataTracksAdmissionAndRetirement();
   MetadataAllowanceEvictsInsteadOfFillingTheLedger();

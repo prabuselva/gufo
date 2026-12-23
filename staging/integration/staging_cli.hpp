@@ -13,8 +13,6 @@ class GgufReader;
 
 namespace gufo::cli {
 
-class ArgParser;
-
 // Staging model packages predate the extension registry; when no
 // provider claims the architecture, the `gufo prompt` flow is served here.
 // Returns nullopt when no staging model claims the architecture; the value
@@ -36,9 +34,10 @@ std::optional<int> StagingRunBenchmark(
     const std::shared_ptr<const core::GgufReader>& reader,
     std::chrono::steady_clock::time_point model_load_start);
 
-// Registers the staging-model-only CLI options in the shared option tables.
-void RegisterStagingTextOptions(ArgParser& parser,
-                                ext::TextPromptOptions& opt);
+// Staging-model-only CLI options (--attn-window/--attn-sink) will return when
+// staging models are exposed as ext text providers, which is how they will be
+// registered after upstream 0.44 replaced the fork CLI parser with the Rust
+// dispatcher.
 
 }  // namespace gufo::cli
 

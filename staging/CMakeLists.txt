@@ -5,6 +5,10 @@
 if(ENGINE_ENABLE_HIP)
   # Shared dense binary16 prefill GEMM used by the staging model engines.
   add_subdirectory(core/gemm)
+  # Vendored GGML MMQ tier (gufo_qwen38_flash_next_mmq), reused by the staging
+  # gemma4/qwen36_a3b GEMM kernels. Fork-side home after upstream removed the
+  # copy from src/models/qwen38_flash_next (see core/mmq/CMakeLists.txt).
+  add_subdirectory(core/mmq)
 endif()
 
 # Qwen3.6-35B-A3B (qwen35moe) — isolated hybrid GDN + gated-GQA + MoE engine.

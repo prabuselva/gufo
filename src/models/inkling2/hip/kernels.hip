@@ -1,5 +1,6 @@
 // Simple HIP kernels for Inkling 2 Mini. See kernels.hpp.
 // MIT. Dequantisation follows llama.cpp ggml-quants.c / ggml-common.h (MIT).
+#include <type_traits>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -500,10 +501,14 @@ __global__ void mix_k(MixStates st, const float* __restrict__ query, int nq,
 // every query's dot product (each sums lane-strided, in i order, then a wave
 // sum, as mix_k does), and the output loop issues all of its state loads at
 // once. Identical results.
+// H: the rows are written as F16 (and the inverse RMS summed from them).
+template<bool H = false>
 __global__ void __launch_bounds__(256)
     mix2304_k(MixStates st, const float* __restrict__ query, int nq, int dim,
-              float* __restrict__ out, float eps, float* __restrict__ inv_out,
+              void* __restrict__ outp, float eps, float* __restrict__ inv_out,
               int t_count) {
+  using OT = std::conditional_t<H, _Float16, float>;
+  OT* const out = static_cast<OT*>(outp);
   constexpr int D = 2304, M = D / kWave, R = D / 256;
   const int t = blockIdx.x;
   const int wid = threadIdx.x / kWave, lane = threadIdx.x % kWave;
@@ -514,10 +519,20 @@ __global__ void __launch_bounds__(256)
   const float fdim = static_cast<float>(dim);
   if (wid < st.n) {
     const float* xr = st.ptr[wid] + static_cast<size_t>(t) * D;
+    const _Float16* xh =
+        st.h16[wid] ? static_cast<const _Float16*>(st.h16[wid]) +
+                          static_cast<size_t>(t) * D
+                    : nullptr;
     float x[M];
+    if (xh) {
 #pragma unroll
-    for (int m = 0; m < M; ++m)
-      x[m] = xr[lane + kWave * m];
+      for (int m = 0; m < M; ++m)
+        x[m] = static_cast<float>(xh[lane + kWave * m]);
+    } else {
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+        x[m] = xr[lane + kWave * m];
+    }
     float ss = 0.f;
 #pragma unroll
     for (int m = 0; m < M; ++m)
@@ -554,11 +569,20 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
   float x[R][8];
 #pragma unroll
-  for (int r = 0; r < R; ++r)
+  for (int j = 0; j < 8; ++j)
+    if (j < st.n) {
+      const size_t e0 = static_cast<size_t>(t) * D + threadIdx.x;
+      if (st.h16[j]) {
+        const _Float16* hp = static_cast<const _Float16*>(st.h16[j]) + e0;
 #pragma unroll
-    for (int j = 0; j < 8; ++j)
-      if (j < st.n)
-        x[r][j] = st.ptr[j][static_cast<size_t>(t) * D + threadIdx.x + 256 * r];
+        for (int r = 0; r < R; ++r)
+          x[r][j] = static_cast<float>(hp[256 * r]);
+      } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+          x[r][j] = st.ptr[j][e0 + 256 * r];
+      }
+    }
   for (int q = 0; q < nq; ++q) {
     float c[8];
 #pragma unroll
@@ -571,18 +595,19 @@ __global__ void __launch_bounds__(256)
       for (int j = 0; j < 8; ++j)
         if (j < st.n)
           a = __fmaf_rn(c[j], x[r][j], a);
-      out[(static_cast<size_t>(t) * nq + q) * D + threadIdx.x + 256 * r] = a;
+      out[(static_cast<size_t>(t) * nq + q) * D + threadIdx.x + 256 * r] =
+          static_cast<OT>(a);
     }
   }
   if (inv_out) {
     __threadfence_block();
     __syncthreads();
     if (wid < nq) {
-      const float* o = out + (static_cast<size_t>(t) * nq + wid) * D;
+      const OT* o = out + (static_cast<size_t>(t) * nq + wid) * D;
       float v[M];
 #pragma unroll
       for (int m = 0; m < M; ++m)
-        v[m] = o[lane + kWave * m];
+        v[m] = static_cast<float>(o[lane + kWave * m]);
       float b = 0.f;
 #pragma unroll
       for (int m = 0; m < M; ++m)
@@ -603,11 +628,27 @@ __global__ void logscale_k(float* tau, int pos0, int t_count, float floor_,
   tau[t] = 1.0f + alpha * logf(r);
 }
 
+// Row t of x as the conv kernels read it: with kSteer, steered by direction
+// sv and the row's scale ss[t].
+template<bool kSteer>
+__device__ __forceinline__ float conv_input(const float* __restrict__ x,
+                                            size_t t, int C, int c,
+                                            const float* __restrict__ sv,
+                                            const float* __restrict__ ss) {
+  const float v = x[t * C + c];
+  if constexpr (kSteer)
+    return fmaf(ss[t], sv[c], v);
+  return v;
+}
+
+template<bool kSteer = false>
 __global__ void conv_k(const float* __restrict__ x,
                        const float* __restrict__ state,
                        const float* __restrict__ w,
                        const float* __restrict__ dyn, float* __restrict__ out,
-                       int t_count, int C, int hd, float scale) {
+                       int t_count, int C, int hd, float scale,
+                       const float* __restrict__ sv = nullptr,
+                       const float* __restrict__ ss = nullptr) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= C)
@@ -615,7 +656,7 @@ __global__ void conv_k(const float* __restrict__ x,
   float xin[4];
   for (int i = 0; i < 4; ++i) {
     const int idx = t - 3 + i;
-    xin[i] = idx >= 0 ? x[static_cast<size_t>(idx) * C + c]
+    xin[i] = idx >= 0 ? conv_input<kSteer>(x, idx, C, c, sv, ss)
                       : state[static_cast<size_t>(c) * 3 + idx + 3];
   }
   float y = 0.f;
@@ -647,10 +688,33 @@ __global__ void conv_state_k(const float* __restrict__ x,
     state[static_cast<size_t>(c) * 3 + j] = nw[j];
 }
 
+// conv_state_k reading x steered (conv_input).
+__global__ void conv_state_steer_k(const float* __restrict__ x,
+                             float* __restrict__ state, int t_count, int C,
+                             const float* __restrict__ sv,
+                             const float* __restrict__ ss) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C)
+    return;
+  float old[3] = {state[static_cast<size_t>(c) * 3],
+                  state[static_cast<size_t>(c) * 3 + 1],
+                  state[static_cast<size_t>(c) * 3 + 2]};
+  float nw[3];
+  for (int j = 0; j < 3; ++j) {
+    const int idx = t_count + j;  // index in concat(state(3), x(T))
+    nw[j] = idx < 3 ? old[idx] : conv_input<true>(x, idx - 3, C, c, sv, ss);
+  }
+  for (int j = 0; j < 3; ++j)
+    state[static_cast<size_t>(c) * 3 + j] = nw[j];
+}
+
+template<bool kSteer = false>
 __global__ void conv_state_capture_k(const float* __restrict__ x,
                                      const float* __restrict__ old_state,
                                      float* __restrict__ dst_state, int t_count,
-                                     int C) {
+                                     int C,
+                                     const float* __restrict__ sv = nullptr,
+                                     const float* __restrict__ ss = nullptr) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C)
     return;
@@ -658,7 +722,7 @@ __global__ void conv_state_capture_k(const float* __restrict__ x,
     const int idx = t_count + j;
     dst_state[static_cast<size_t>(c) * 3 + j] =
         idx < 3 ? old_state[static_cast<size_t>(c) * 3 + idx]
-                : x[static_cast<size_t>(idx - 3) * C + c];
+                : conv_input<kSteer>(x, idx - 3, C, c, sv, ss);
   }
 }
 
@@ -845,18 +909,28 @@ void LogScale(hipStream_t s, float* tau, int pos0, int t_count, float floor_,
 
 void Conv(hipStream_t s, const float* x, const float* state, const float* w,
           const float* dyn, float* out, int t_count, int channels, int hd,
-          float scale) {
+          float scale, const float* sv, const float* ss) {
   const dim3 grid((channels + 127) / 128, t_count);
-  conv_k<<<grid, 128, 0, s>>>(x, state, w, dyn, out, t_count, channels, hd,
-                              scale);
+  if (sv != nullptr)
+    conv_k<true><<<grid, 128, 0, s>>>(x, state, w, dyn, out, t_count, channels,
+                                      hd, scale, sv, ss);
+  else
+    conv_k<<<grid, 128, 0, s>>>(x, state, w, dyn, out, t_count, channels, hd,
+                                scale);
   Check(hipGetLastError(), "conv");
 }
 
 void Mix(hipStream_t s, const MixStates& states, const float* query, int nq,
-         int dim, int t_count, float* out, float eps, float* inv_out) {
+         int dim, int t_count, float* out, float eps, float* inv_out,
+         void* out16) {
   if (nq > 4 || states.n > 8)
     throw std::runtime_error("inkling2: mix too large");
-  if (dim == 2304)
+  if (out16) {
+    if (dim != 2304)
+      throw std::runtime_error("inkling2: F16 mix needs dim 2304");
+    mix2304_k<true><<<t_count, 256, 0, s>>>(states, query, nq, dim, out16, eps,
+                                            inv_out, t_count);
+  } else if (dim == 2304)
     mix2304_k<<<t_count, 256, 0, s>>>(states, query, nq, dim, out, eps, inv_out,
                                       t_count);
   else
@@ -865,15 +939,24 @@ void Mix(hipStream_t s, const MixStates& states, const float* query, int nq,
   Check(hipGetLastError(), "mix");
 }
 void ConvStateUpdate(hipStream_t s, const float* x, float* state, int t_count,
-                     int channels) {
-  conv_state_k<<<(channels + 127) / 128, 128, 0, s>>>(x, state, t_count,
-                                                      channels);
+                     int channels, const float* sv, const float* ss) {
+  if (sv != nullptr)
+    conv_state_steer_k<<<(channels + 127) / 128, 128, 0, s>>>(
+        x, state, t_count, channels, sv, ss);
+  else
+    conv_state_k<<<(channels + 127) / 128, 128, 0, s>>>(x, state, t_count,
+                                                        channels);
   Check(hipGetLastError(), "conv_state");
 }
 void ConvStateCapture(hipStream_t s, const float* x, const float* old_state,
-                      float* dst_state, int t_count, int channels) {
-  conv_state_capture_k<<<(channels + 127) / 128, 128, 0, s>>>(
-      x, old_state, dst_state, t_count, channels);
+                      float* dst_state, int t_count, int channels,
+                      const float* sv, const float* ss) {
+  if (sv != nullptr)
+    conv_state_capture_k<true><<<(channels + 127) / 128, 128, 0, s>>>(
+        x, old_state, dst_state, t_count, channels, sv, ss);
+  else
+    conv_state_capture_k<<<(channels + 127) / 128, 128, 0, s>>>(
+        x, old_state, dst_state, t_count, channels);
   Check(hipGetLastError(), "conv_state_capture");
 }
 void Add(hipStream_t s, const float* a, const float* b, float* out, int n) {

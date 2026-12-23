@@ -7,6 +7,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <string_view>
 
 #include "loom_text_embed.h"
 
@@ -43,8 +44,12 @@ struct loom_text_embed_t {
   char error[256]{};
 };
 struct loom_text_embed_request_t {
+  loom_text_embed_t* embed{nullptr};
   std::string body;
   bool logits{false};
+  // The output reader's response so far and the bytes it released.
+  std::string response;
+  std::size_t released{0};
 };
 struct loom_text_embed_decoder_t {};
 
@@ -71,8 +76,12 @@ int Fail(loom_text_embed_t* e, const char* text) {
 }
 std::string Render(const std::string& body) {
   const auto& st = fake::state();
+  if (body.find("Q7shared9") != std::string::npos)
+    return "BODY:" + body;  // every message shapes the rendering
   if (body.find("Q7reasoning9") != std::string::npos)
     return "<|a|>Q7reasoning9" + st.reasoning_close + "Q7answer9";
+  if (body.find("Q7copy9") != std::string::npos)
+    return "<doc>" + st.copy_text + "</doc>";
   if (body.find("qprobe") != std::string::npos)
     return "<tools>qprobe</tools>" + st.tool_call_text;
   return "PROMPT:" + body.substr(0, 8);
@@ -81,9 +90,19 @@ std::string Render(const std::string& body) {
 
 extern "C" {
 int loom_text_embed_open_ex(const loom_text_embed_options_ex_t* o,
-                            loom_text_embed_t** out, char*, size_t) {
+                            loom_text_embed_t** out, char* error,
+                            size_t error_size) {
+  const std::uint32_t rows = o->base.rows ? o->base.rows : 4;
+  const std::uint32_t spans = std::max(rows, o->span_capacity);
+  fake::state().opened_spans = spans;
+  if (spans < fake::state().reject_spans_below) {
+    std::snprintf(error, error_size,
+                  "compilation.c:70: INVALID_ARGUMENT; head.loom:1:1: "
+                  "TARGET/034: target rejected 'cfg.cond_br'");
+    return 2;
+  }
   auto* e = new loom_text_embed_t;
-  e->rows.resize(o->base.rows ? o->base.rows : 4);
+  e->rows.resize(rows);
   e->logits = o->logits != 0 && fake::state().declares_logits;
   *out = e;
   return 0;
@@ -117,8 +136,8 @@ void loom_text_embed_logits_info(const loom_text_embed_t* e,
   i->width = e->logits ? fake::kWidth : 0;
   i->max_rows = static_cast<std::uint32_t>(e->rows.size());
 }
-int loom_text_embed_chat_prepare(loom_text_embed_t*, const char* body, size_t n,
-                                 int32_t* tokens, size_t capacity,
+int loom_text_embed_chat_prepare(loom_text_embed_t* e, const char* body,
+                                 size_t n, int32_t* tokens, size_t capacity,
                                  size_t* out_count,
                                  loom_text_embed_request_t** out_request) {
   const std::string text = Render(std::string(body, n));
@@ -129,6 +148,7 @@ int loom_text_embed_chat_prepare(loom_text_embed_t*, const char* body, size_t n,
   *out_count = tokens ? text.size() : 0;
   if (out_request) {
     auto* r = new loom_text_embed_request_t;
+    r->embed = e;
     r->body.assign(body, n);
     r->logits = r->body.find("\"logits\":true") != std::string::npos ||
                 r->body.find("\"logits\": true") != std::string::npos;
@@ -151,11 +171,34 @@ int loom_text_embed_row_prefill_request(loom_text_embed_t*, uint32_t,
                                         size_t, int) {
   return 2;
 }
-int loom_text_embed_output_feed(loom_text_embed_request_t*, const char* text,
-                                size_t n, int, char* out, size_t capacity,
+// Text passes through. With withhold_calls, as a package's reader: tool
+// syntax from the call marker on is withheld, and so is a tail that may still
+// become the marker.
+int loom_text_embed_output_feed(loom_text_embed_request_t* r, const char* text,
+                                size_t n, int final, char* out, size_t capacity,
                                 size_t* out_size) {
-  *out_size = std::min(n, capacity);
-  std::memcpy(out, text, *out_size);
+  const std::string_view kMarker = fake::state().call_marker;
+  if (!fake::state().withhold_calls) {
+    *out_size = std::min(n, capacity);
+    std::memcpy(out, text, *out_size);
+    return 0;
+  }
+  r->response.append(text, n);
+  const std::string_view response = r->response;
+  std::size_t settled = std::min(response.find(kMarker), response.size());
+  if (settled == response.size() && !final) {
+    for (std::size_t k = std::min(kMarker.size() - 1, response.size()); k > 0;
+         --k) {
+      if (response.ends_with(kMarker.substr(0, k))) {
+        settled -= k;
+        break;
+      }
+    }
+  }
+  settled = std::max(settled, r->released);
+  *out_size = std::min(settled - r->released, capacity);
+  std::memcpy(out, response.data() + r->released, *out_size);
+  r->released += *out_size;
   return 0;
 }
 int loom_text_embed_output_close(loom_text_embed_request_t*, char*, size_t,
@@ -163,9 +206,26 @@ int loom_text_embed_output_close(loom_text_embed_request_t*, char*, size_t,
   *out_size = 0;
   return 0;
 }
-int loom_text_embed_output_tools(loom_text_embed_request_t*, int, char*, size_t,
-                                 size_t* out_size) {
+// The scripted parse: tools_json as the calls, or tools_error as the
+// package's parser rejecting the withheld text. Size queries as the library's.
+int loom_text_embed_output_tools(loom_text_embed_request_t* r, int, char* json,
+                                 size_t capacity, size_t* out_size) {
+  const auto& st = fake::state();
   *out_size = 0;
+  if (!st.tools_error.empty())
+    return Fail(r->embed, st.tools_error.c_str());
+  *out_size = st.tools_json.size();
+  if (st.tools_json.size() <= capacity)
+    std::memcpy(json, st.tools_json.data(), st.tools_json.size());
+  return 0;
+}
+int loom_text_embed_output_withheld(loom_text_embed_request_t* r, char* out,
+                                    size_t capacity, size_t* out_size) {
+  const std::string_view withheld =
+      std::string_view(r->response).substr(r->released);
+  *out_size = withheld.size();
+  if (out && withheld.size() <= capacity)
+    std::memcpy(out, withheld.data(), withheld.size());
   return 0;
 }
 int loom_text_embed_tokenize(loom_text_embed_t*, const char* text, size_t n,
@@ -271,10 +331,13 @@ int loom_text_embed_row_prefill(loom_text_embed_t* e, uint32_t row,
   epoch.rows = {row};
   epoch.tokens = {tokens[count - 1]};
   epoch.exported = {r.valid};
+  epoch.prefill = true;
   fake::state().epochs.push_back(epoch);
   return 0;
 }
 int loom_text_embed_row_decode(loom_text_embed_t* e, uint32_t row) {
+  if (!fake::state().decode_error.empty())
+    return Fail(e, fake::state().decode_error.c_str());
   const int token = e->rows[row].pending;
   const std::uint32_t rows[1] = {row};
   const int32_t tokens[1] = {token};
@@ -329,10 +392,49 @@ int loom_text_embed_decode_batch_tokens(loom_text_embed_t* e,
   fake::state().epochs.push_back(epoch);
   return 0;
 }
-int loom_text_embed_verify_batch(loom_text_embed_t* e, const uint32_t*, size_t,
-                                 const uint32_t*, int32_t*, uint32_t*,
-                                 uint32_t*) {
-  return Fail(e, "no drafting");
+// A drafter that never gets a draft accepted: each row consumes its pending
+// token and emits only the next selection, as one recorded epoch.
+int loom_text_embed_verify_batch(loom_text_embed_t* e, const uint32_t* rows,
+                                 size_t count, const uint32_t* limits,
+                                 int32_t* tokens, uint32_t* counts,
+                                 uint32_t* consumed) {
+  return loom_text_embed_verify_batch_drafts(e, rows, count, limits, nullptr,
+                                             nullptr, tokens, counts, consumed);
+}
+// The fake drafter proposes nothing the model keeps; copied proposals are
+// verified greedily against the scripted model, as on device.
+int loom_text_embed_verify_batch_drafts(
+    loom_text_embed_t* e, const uint32_t* rows, size_t count,
+    const uint32_t* limits, const int32_t* drafts, const uint32_t* draft_counts,
+    int32_t* tokens, uint32_t* counts, uint32_t* consumed) {
+  if (fake::state().draft_depth == 0)
+    return Fail(e, "no drafting");
+  fake::Epoch epoch;
+  for (size_t i = 0; i < count; ++i) {
+    auto& r = e->rows[rows[i]];
+    const uint32_t proposed =
+        draft_counts && limits[i]
+            ? std::min(
+                  {draft_counts[i], fake::state().draft_depth, limits[i] - 1})
+            : 0;
+    uint32_t n = 0;
+    for (;;) {
+      const int token = r.pending;
+      r.position += 1;
+      Select(e, rows[i], token);
+      epoch.rows.push_back(rows[i]);
+      epoch.tokens.push_back(token);
+      epoch.exported.push_back(r.valid);
+      tokens[16 * i + n] = r.pending;
+      ++n;
+      if (n > proposed || r.pending != drafts[16 * i + n - 1])
+        break;
+    }
+    counts[i] = n;
+    consumed[i] = n;
+  }
+  fake::state().epochs.push_back(epoch);
+  return 0;
 }
 int loom_text_embed_row_logits(loom_text_embed_t* e, uint32_t row, float* out,
                                size_t capacity, size_t* out_count) {
@@ -373,7 +475,9 @@ int loom_text_embed_row_restore(loom_text_embed_t*, uint32_t,
   return 1;
 }
 void loom_text_embed_checkpoint_release(loom_text_embed_t*,
-                                        loom_text_embed_checkpoint_t*) {}
+                                        loom_text_embed_checkpoint_t* c) {
+  fake::state().released.push_back(c);
+}
 void loom_text_embed_image_layout(loom_text_embed_t*,
                                   loom_text_embed_image_layout_t* l) {
   std::memset(l, 0, sizeof(*l));

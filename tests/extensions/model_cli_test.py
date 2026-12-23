@@ -14,6 +14,9 @@ import sys
 import tempfile
 import threading
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from http_fixtures import listen
+
 binary = sys.argv[1]
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 TOKEN = "hf_fixture_token"
@@ -146,8 +149,16 @@ def loaded(result):
     raise AssertionError(result)
 
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
+# The redirect names localhost, which clients try on [::1] first, so the
+# server answers on both loopback addresses of one port.
+port, sockets = listen()
+servers = []
+for sock in sockets:
+    server = http.server.ThreadingHTTPServer(sock.getsockname()[:2], Handler, False)
+    server.socket.close()
+    server.socket = sock
+    servers.append(server)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary)
     weights = component("weights", "--model", "required", ["weights/*"], "weights/big.bin")
@@ -169,7 +180,7 @@ with tempfile.TemporaryDirectory() as temporary:
     (extensions / "installed.json").write_text(json.dumps({"schema": 1, "extensions": entries}))
     store = root / "models"
     env = {**os.environ, "GUFO_EXTENSIONS_DIR": str(extensions), "GUFO_MODELS_DIR": str(store),
-           "HF_ENDPOINT": f"http://127.0.0.1:{server.server_address[1]}",
+           "HF_ENDPOINT": f"http://127.0.0.1:{port}",
            "HF_HOME": str(root / "hf"), "HF_TOKEN": ""}
     env.pop("HF_HUB_CACHE", None)
     # Plain listings never read the registry.
@@ -201,15 +212,19 @@ with tempfile.TemporaryDirectory() as temporary:
     # Then the module loader's warnings about the fixture extensions.
     assert table.stderr.startswith("Warning: " + listing["problems"][0] + "\n"), table.stderr
     usage = gufo("model", check=False)
-    assert usage.returncode == 2 and usage.stdout.startswith("Usage: gufo model <COMMAND>"), usage
-    exactly(gufo("model", "--help"), 0, usage.stdout, "")
-    exactly(gufo("model", "list", "x", check=False), 1, "",
-            "Error: usage: gufo model list [--json] [--registry]\n")
-    exactly(gufo("model", "install", "--json", check=False), 1, "",
-            "Error: unexpected argument --json; see gufo model --help\n")
-    exactly(gufo("model", "update", "--connections", "65", check=False), 1, "",
-            "Error: --connections takes a number from 1 to 64\n")
-    exactly(gufo("model", "bogus", check=False), 1, "", "Error: unknown model command bogus\n")
+    assert usage.returncode == 2 and usage.stderr.startswith(
+        "error: 'gufo model' requires a subcommand"), usage
+    help_text = gufo("model", "--help")
+    assert help_text.returncode == 0 and "Usage: gufo model <COMMAND>" in help_text.stdout, help_text
+    for args, message in [
+            (["list", "x"], "error: unexpected argument 'x' found"),
+            (["install", "--json"], "error: unexpected argument '--json' found"),
+            (["update", "--connections", "65"],
+             "error: invalid value '65' for '--connections <N>': takes a number from 1 to 64"),
+            (["bogus"], "error: unrecognized subcommand 'bogus'")]:
+        failed = gufo("model", *args, check=False)
+        assert failed.returncode == 2 and failed.stdout == "", failed
+        assert failed.stderr.startswith(message), failed
     exactly(gufo("model", "verify", "fixture-model", check=False), 1, "",
             "Error: model fixture-model is not installed\n")
 
@@ -303,7 +318,21 @@ with tempfile.TemporaryDirectory() as temporary:
     partials = {p.name.split(".")[0] for p in (store / "downloads").iterdir()}
     assert partials <= {hashlib.sha256(FILES["gated.bin"]).hexdigest()}, partials
 
+    # A Hugging Face cache whose blob is a relative symlink into a shared
+    # store (as deduplicating tools leave it) is reused through its target.
+    extra_sha = hashlib.sha256(FILES["extra.json"]).hexdigest()
+    shared = root / "hf" / "hub" / "blobs" / extra_sha[:2] / extra_sha
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(FILES["extra.json"])
+    cached = root / "hf" / "hub" / "models--owner--repo" / "blobs" / extra_sha
+    cached.parent.mkdir(parents=True)
+    cached.symlink_to(Path("..", "..", "blobs", extra_sha[:2], extra_sha))
+    requests.clear()
     extra = gufo("model", "install", "fixture-model", "--component", "extra")
+    assert "Reusing 1 files" in extra.stderr, extra.stderr
+    assert not any("extra.json" in path or extra_sha in path for path, _ in requests), requests
+    assert (directory / "extra.json").read_bytes() == FILES["extra.json"]
+    assert cached.is_symlink() and shared.read_bytes() == FILES["extra.json"]
     assert extra.stdout == ("Installing fixture-model from fixture_models 1.0.0, license mit: weights, extra "
                             f"(73 MB)\nInstalled fixture-model in {directory}\nUse it with --model fixture-model\n"
                             f"  --extra-model {directory / 'extra.json'}\n"), extra.stdout
@@ -338,6 +367,14 @@ with tempfile.TemporaryDirectory() as temporary:
     assert config.read_bytes() == FILES["weights/config.json"]
     exactly(gufo("model", "verify"), 0, "fixture-model: ok\n", "")
     gufo("model", "install", "gated-model")
+    exactly(gufo("model", "clean"), 0, "Nothing to clean\n", "")
+    (store / "fixture-model.staging").mkdir()
+    listed = gufo("model", "clean", "--keep", "gated-model").stdout.splitlines()
+    assert listed[:2] == ["fixture-model.staging  directory  left by an interrupted install",
+                          "fixture-model/  73 MB  installed, not kept"], listed
+    assert directory.exists(), "clean without --delete deletes nothing"
+    exactly(gufo("model", "clean", "--delete"), 0, "Deleted fixture-model.staging\nDeleted 1 entry, 0 MB. "
+            "Running gufo processes keep open files until they exit.\n", "")
     exactly(gufo("model", "remove", "fixture-model"), 0,
             "Removed fixture-model. Running gufo processes keep its files until they exit.\n", "")
     assert not directory.exists()
@@ -354,5 +391,6 @@ with tempfile.TemporaryDirectory() as temporary:
     prompt_encoding = "mbcs" if os.name == "nt" else "utf-8"
     assert loaded(gufo("prompt", "--model", "gated-model", check=False,
                        encoding=prompt_encoding)) == str(accented)
-server.shutdown()
+for server in servers:
+    server.shutdown()
 print("model CLI test passed")

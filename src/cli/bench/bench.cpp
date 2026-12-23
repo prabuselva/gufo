@@ -1,7 +1,6 @@
 #include "src/cli/bench/bench.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -10,20 +9,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gufo/ext/registry.hpp"
 #include "gufo/ext/text.hpp"
-#include "src/cli/arg_parser.hpp"
 #include "src/cli/provider_options.hpp"
 #include "src/cli/runner_cli.hpp"
-#include "src/cli/sampling_options.hpp"
-#include "src/cli/speculative_settings.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/runtime/sampling/sampling.hpp"
-#if defined(GUFO_STAGING_MODELS)
-#include "staging/integration/staging_cli.hpp"
-#endif
+#include "src/serving/text/speculative_settings.hpp"
 
 namespace gufo::cli {
 
@@ -42,223 +37,29 @@ void PrintModelLoadTime(std::chrono::steady_clock::time_point start,
   output << '\n';
 }
 
-std::optional<std::vector<std::size_t>> ParseCommaSeparatedSizes(
-    std::string_view text, bool keep_zero = false) {
-  if (text.empty() || text.back() == ',')
-    return std::nullopt;
-  std::vector<std::size_t> result;
-  for (std::size_t start = 0; start < text.size();) {
-    const auto comma = text.find(',', start);
-    const auto end = comma == std::string_view::npos ? text.size() : comma;
-    const auto part = text.substr(start, end - start);
-    std::size_t value = 0;
-    const auto [ptr, ec] =
-        std::from_chars(part.data(), part.data() + part.size(), value);
-    if (ec != std::errc{} || ptr != part.data() + part.size())
-      return std::nullopt;
-    if (value != 0 || keep_zero)
-      result.push_back(value);
-    start = end + 1;
-  }
-  return result;
-}
-
-void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
-                          bool& explicit_p, bool& explicit_n,
-                          bool& speculative_explicit) {
-  parser.AddOption("-m", "--model", "PATH",
-                   "Path to GGUF model file (required)", "Model",
-                   &opt.model_path);
-
-  parser.AddCustomOption(
-      "-p", "--n-prompt", "n,n,...",
-      "Prompt token lengths to benchmark (default: 2048)", "Workload",
-      [&opt, &explicit_p](std::string_view flag, std::string_view val,
-                          std::string* error) -> bool {
-        auto sizes = ParseCommaSeparatedSizes(val);
-        if (!sizes) {
-          if (error)
-            *error = "Invalid token counts for " + std::string(flag);
-          return false;
-        }
-        opt.n_prompts = std::move(*sizes);
-        explicit_p = true;
-        return true;
-      });
-
-  parser.AddCustomOption(
-      "-n", "--n-gen", "n,n,...",
-      "Generation token counts to benchmark (default: 128)", "Workload",
-      [&opt, &explicit_n](std::string_view flag, std::string_view val,
-                          std::string* error) -> bool {
-        auto sizes = ParseCommaSeparatedSizes(val);
-        if (!sizes) {
-          if (error)
-            *error = "Invalid token counts for " + std::string(flag);
-          return false;
-        }
-        opt.n_gens = std::move(*sizes);
-        explicit_n = true;
-        return true;
-      });
-
-  parser.AddCustomOption(
-      "-d", "--n-depth", "n,n,...",
-      "Prefix context lengths to benchmark (default: 0)", "Workload",
-      [&opt](std::string_view flag, std::string_view val,
-             std::string* error) -> bool {
-        auto sizes = ParseCommaSeparatedSizes(val, true);
-        if (!sizes) {
-          if (error)
-            *error = "Invalid prefix lengths for " + std::string(flag);
-          return false;
-        }
-        opt.n_depths = std::move(*sizes);
-        return true;
-      });
-
-  parser.AddCustomOption(
-      "-c", "--concurrency", "n,n,...",
-      "DS4 simultaneous requests, 1..8 (default: 1); pp is aggregate, tg per "
-      "user",
-      "Workload",
-      [&opt](std::string_view, std::string_view value, std::string* error) {
-        auto sizes = ParseCommaSeparatedSizes(value, true);
-        if (!sizes || sizes->empty() ||
-            std::any_of(sizes->begin(), sizes->end(),
-                        [](auto size) { return size < 1 || size > 8; })) {
-          if (error)
-            *error =
-                "--concurrency requires DS4 request counts between 1 and 8";
-          return false;
-        }
-        opt.concurrency = std::move(*sizes);
-        return true;
-      });
-
-  parser.AddOption("-r", "--repetitions", "N",
-                   "Number of repetitions per measurement (default: 1)",
-                   "Workload", &opt.repetitions);
-
-  parser.AddOption("", "--validate-prefill", "N",
-                   "Validate prefill logits against reference for N tokens "
-                   "(default: 0 = disabled)",
-                   "Workload", &opt.validate_prefill_tokens);
-
-  parser.AddCustomOption(
-      "", "--speculative", "none|mtp|dflash2|dspark",
-      "Speculative decoding backend (default: none)", "Speculative",
-      [&opt, &speculative_explicit](std::string_view flag, std::string_view val,
-                                    std::string* error) -> bool {
-        speculative_explicit = true;
-        if (val == "off" || val == "none") {
-          opt.speculative_backend.clear();
-          return true;
-        }
-        if (val == "mtp" || val == "dflash2" || val == "dspark") {
-          opt.speculative_backend = std::string(val);
-          return true;
-        }
-        if (error) {
-          *error = "Unknown speculative backend: " + std::string(val);
-        }
-        return false;
-      });
-
-  parser.AddOption("", "--mtp-model", "PATH",
-                   "Path to GGUF model containing MTP draft weights",
-                   "Speculative", &opt.mtp_model_path);
-
-  parser.AddOption("", "--dflash-model", "PATH",
-                   "Path to GGUF model containing DFlash draft weights",
-                   "Speculative", &opt.dflash_model_path);
-
-  parser.AddOption("", "--draft-policy", "POLICY",
-                   "Deprecated and ignored: each model sets its draft length",
-                   "Speculative", &opt.draft_policy);
-
-  parser.AddOption("", "--dspark-model", "PATH",
-                   "Path to GGUF model containing DSpark support weights",
-                   "Speculative", &opt.dspark_model_path);
-
-  parser.AddCustomOption(
-      "", "--draft-tokens", "N",
-      "Maximum draft tokens per speculative step (default: 7)", "Speculative",
-      [&opt](std::string_view, std::string_view value,
-             std::string* error) -> bool {
-        std::uint32_t count = 0;
-        const auto [ptr, ec] =
-            std::from_chars(value.data(), value.data() + value.size(), count);
-        if (ec != std::errc{} || ptr != value.data() + value.size() ||
-            count == 0) {
-          if (error != nullptr) {
-            *error = "Invalid argument for --draft-tokens";
-          }
-          return false;
-        }
-        opt.draft_tokens = count;
-        opt.draft_tokens_specified = true;
-        return true;
-      });
-
-  parser.AddOption("", "--min-draft-tokens", "N",
-                   "Deprecated and ignored: each model sets its draft length",
-                   "Speculative", &opt.min_draft_tokens);
-
-  RegisterSamplingOptions(parser, &opt.sampling, "Sampling", false);
-
-  parser.AddFlag("", "--enable-yarn",
-                 "Flash-Next: YaRN, required when depth + prompt or "
-                 "generation exceeds the native 262144",
-                 "Model", &opt.enable_yarn);
-
-  parser.AddFlag("-v", "--verbose",
-                 "Print detailed timing, latency breakdown, and tok/s metrics",
-                 "General", &opt.verbose);
+// Refuses simultaneous requests unless the benchmark that runs measures them:
+// only a driver whose provider declares `bench_concurrency` does.
+bool RefuseConcurrency(const BenchOptions& opt, std::string_view provider_id,
+                       bool measures_concurrency) {
+  if (measures_concurrency ||
+      std::ranges::all_of(opt.concurrency,
+                          [](std::size_t value) { return value == 1; }))
+    return false;
+  std::cerr << "Error: " << provider_id
+            << " bench supports --concurrency 1 only; use the serving "
+               "benchmark for concurrent requests\n";
+  return true;
 }
 
 }  // namespace
 
-void PrintBenchHelp(std::string_view program_name) {
-  BenchOptions dummy_opt;
-  bool explicit_p = false;
-  bool explicit_n = false;
-  bool speculative_explicit = false;
-  ArgParser parser(
-      std::string(program_name) + " bench",
-      "Benchmark prompt processing (pp) and token generation (tg) throughput.");
-  RegisterBenchOptions(parser, dummy_opt, explicit_p, explicit_n,
-                       speculative_explicit);
-  ext::Registry registry;
-  ext::RegisterBuiltExtensions(registry);
-  ProviderOptions provider(registry, "bench");
-  provider.Register(parser);
-  parser.PrintHelp();
-}
-
-namespace {
-
-std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
-                                              std::string* error_msg,
-                                              ProviderOptions& provider) {
-  BenchOptions opt;
-  bool explicit_p = false;
-  bool explicit_n = false;
-  bool speculative_explicit = false;
-  ArgParser parser(
-      "gufo bench",
-      "Benchmark prompt processing (pp) and token generation (tg) throughput.");
-  RegisterBenchOptions(parser, opt, explicit_p, explicit_n,
-                       speculative_explicit);
-  provider.Register(parser);
-
-  if (!parser.Parse(args, error_msg)) {
-    return std::nullopt;
-  }
-  if (parser.IsHelpRequested()) {
-    return std::nullopt;
-  }
-
+std::optional<BenchOptions> CheckBenchCommandLine(BenchCommandLine line,
+                                                  ProviderOptions& provider,
+                                                  std::string* error_msg) {
+  BenchOptions opt = std::move(line.options);
+  provider.SetTokens(std::move(line.provider_tokens));
+  const bool explicit_p = line.n_prompt_given;
+  const bool explicit_n = line.n_gen_given;
   if (explicit_p && !explicit_n) {
     opt.n_gens.clear();
   } else if (!explicit_p && explicit_n) {
@@ -285,13 +86,14 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
     return std::nullopt;
   }
 
-  if (!speculative_explicit) {
-    opt.speculative_backend =
-        ImpliedSpeculativeBackend(opt.dflash_model_path, opt.dspark_model_path);
+  if (!line.speculative_given) {
+    opt.speculative_backend = server::ImpliedSpeculativeBackend(
+        opt.mtp_model_path, opt.dflash_model_path, opt.dspark_model_path);
   }
   try {
-    (void)SpeculativeConfigFor(opt.speculative_backend, opt.mtp_model_path,
-                               opt.dflash_model_path, opt.dspark_model_path);
+    (void)server::SpeculativeConfigFor(
+        opt.speculative_backend, opt.mtp_model_path, opt.dflash_model_path,
+        opt.dspark_model_path);
   } catch (const std::invalid_argument& exception) {
     if (error_msg)
       *error_msg = exception.what();
@@ -299,38 +101,38 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
   }
 
   // Each model sets its draft settings (TextSpeculativeDefaults).
-  for (const char* option :
-       {"--draft-tokens", "--min-draft-tokens", "--draft-policy"}) {
-    if (parser.WasSupplied(option))
+  for (const auto& [option, given] :
+       {std::pair{"--draft-tokens", line.draft_tokens_given},
+        std::pair{"--min-draft-tokens", line.min_draft_tokens_given},
+        std::pair{"--draft-policy", line.draft_policy_given}}) {
+    if (given)
       std::cerr << "Warning: " << option << " is deprecated and ignored\n";
   }
 
   return opt;
 }
 
-}  // namespace
-
-std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
+std::optional<BenchOptions> CheckBenchOptions(BenchCommandLine line,
                                               std::string* error_msg) {
   ext::Registry registry;
   ext::RegisterBuiltExtensions(registry);
   ProviderOptions provider(registry, "bench");
-  return ParseBenchOptions(args, error_msg, provider);
+  return CheckBenchCommandLine(std::move(line), provider, error_msg);
 }
 
-int RunBench(std::span<const char* const> args) {
+int RunBench(const ext::Registry& registry, BenchCommandLine line,
+             bool* print_usage) {
+  *print_usage = false;
   std::string parse_err;
-  ext::Registry registry;
-  ext::RegisterBuiltExtensions(registry);
   ProviderOptions provider_options(registry, "bench");
-  auto opt_res = ParseBenchOptions(args, &parse_err, provider_options);
+  auto opt_res =
+      CheckBenchCommandLine(std::move(line), provider_options, &parse_err);
   if (!opt_res.has_value()) {
+    *print_usage = true;
     if (!parse_err.empty()) {
       std::cerr << "Error: " << parse_err << "\n";
-      PrintBenchHelp("gufo");
       return 2;
     }
-    PrintBenchHelp("gufo");
     return 0;
   }
 
@@ -341,6 +143,17 @@ int RunBench(std::span<const char* const> args) {
   }
 
   const auto model_load_start = std::chrono::steady_clock::now();
+  const auto run_shared = [&](const ext::TextProvider& provider) {
+    if (RefuseConcurrency(opt, provider.id, false))
+      return 2;
+    try {
+      opt.provider_options = provider_options.Select(provider.id);
+    } catch (const std::invalid_argument& exception) {
+      std::cerr << "Error: " << exception.what() << "\n";
+      return 2;
+    }
+    return RunRunnerBench(opt, model_load_start);
+  };
   // A model directory belongs to the provider whose probe claims it.
   if (const ext::TextProvider* provider = nullptr;
       ext::ProbeModelDirectory(opt.model_path, &provider)) {
@@ -349,10 +162,7 @@ int RunBench(std::span<const char* const> args) {
                 << opt.model_path << "'\n";
       return 1;
     }
-    opt.provider_options = provider_options.Select(provider->id);
-    const int runner_rc = RunRunnerBench(opt, model_load_start);
-    PrintModelLoadTime(model_load_start, runner_rc == 0);
-    return runner_rc;
+    return run_shared(*provider);
   }
   std::string err;
   auto reader_owner = gufo::core::GgufReader::OpenFile(
@@ -373,31 +183,54 @@ int RunBench(std::span<const char* const> args) {
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
-  if (provider != nullptr && provider->bench_driver == nullptr &&
+  if (provider != nullptr &&
+      (provider->bench_driver == nullptr || opt.lora.Requested()) &&
       provider->create != nullptr) {
-    opt.provider_options = provider_options.Select(provider->id);
-    const int runner_rc = RunRunnerBench(opt, model_load_start);
-    PrintModelLoadTime(model_load_start, runner_rc == 0);
-    return runner_rc;
+    // Adapted runs take the stock driver's built-in MTP default below.
+    if (opt.lora.Requested())
+      opt.mtp_model_path = server::DefaultMtpModelPath(
+          opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
+    return run_shared(*provider);
   }
-  if (provider == nullptr || provider->bench_driver == nullptr) {
-#if defined(GUFO_STAGING_MODELS)
-    if (const auto staging_rc =
-            StagingRunBenchmark(opt, reader, model_load_start)) {
-      return *staging_rc;
-    }
+  if (opt.lora.Requested()) {
+    std::cerr << "Error: selected provider has no text LoRA runner\n";
+    return 1;
+  }
+  if (provider == nullptr) {
+#if defined(ENGINE_ENABLE_HIP) && defined(GUFO_STAGING_MODELS)
+    // Staging engines have no registry provider or bench driver; they load
+    // through the shared InferenceBackend, which claims the architecture via
+    // its own staging dispatch. Benchmark them through that same runner path
+    // as `gufo serve` uses instead of rejecting them here.
+    return RunRunnerBench(opt, model_load_start);
+#else
+    std::cerr << "Error: unsupported model architecture for benchmark\n";
+    PrintModelLoadTime(model_load_start, false);
+    return 1;
 #endif
+  }
+  if (provider->bench_driver == nullptr) {
     std::cerr << "Error: unsupported model architecture for benchmark\n";
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
+  if (RefuseConcurrency(opt, provider->id, provider->bench_concurrency)) {
+    PrintModelLoadTime(model_load_start, false);
+    return 2;
+  }
   try {
     opt.provider_options = provider_options.Select(provider->id);
-    // The driver reads the draft model from the command line.
-    RequireDraftModel(opt.speculative_backend, opt.mtp_model_path,
-                      opt.dflash_model_path, opt.dspark_model_path);
-    const auto settings =
-        ResolveSpeculativeSettings(*provider, opt.speculative_backend, {});
+    // Model-specific drivers use an empty backend for autoregression.
+    if (opt.speculative_backend == "off")
+      opt.speculative_backend.clear();
+    // The driver reads the draft model from the command line; a checkpoint
+    // with its own MTP block drafts from itself, as under `gufo serve`.
+    opt.mtp_model_path = server::DefaultMtpModelPath(
+        opt.speculative_backend, *reader, opt.model_path, opt.mtp_model_path);
+    server::RequireDraftModel(opt.speculative_backend, opt.mtp_model_path,
+                              opt.dflash_model_path, opt.dspark_model_path);
+    const auto settings = server::ResolveSpeculativeSettings(
+        *provider, opt.speculative_backend, {});
     opt.draft_tokens = settings.max_draft_tokens;
     opt.min_draft_tokens = settings.min_draft_tokens;
     opt.draft_policy = settings.draft_policy;

@@ -25,7 +25,7 @@ BENCH = """| model | size | backend | test | t/s |
 
 class ReportTest(unittest.TestCase):
     def run_report(self, directory, plan, summary=None, authorize="success", smoke="success",
-                   benchmark=False, bench=None):
+                   benchmark=False, bench=None, build="success"):
         root = Path(directory)
         (root / "plan.json").write_text(json.dumps(plan))
         results = root / "results"
@@ -35,7 +35,7 @@ class ReportTest(unittest.TestCase):
         for name, text in (bench or {}).items():
             (results / name).write_text(text)
         argv = ["report.py", "--plan", str(root / "plan.json"), "--results", str(results),
-                "--authorize", authorize, "--smoke", smoke,
+                "--authorize", authorize, "--smoke", smoke, "--build", build,
                 "--run-url", "https://run",
                 "--comment", str(root / "comment.md"), "--status", str(root / "status.env")]
         if benchmark:
@@ -73,23 +73,45 @@ class ReportTest(unittest.TestCase):
                 status, _ = self.run_report(directory, plan, failed)
             self.assertEqual(status["state"], "failure")
 
+    def test_failed_build_fails_passing_suites(self):
+        group = {"profile": "flash-next-q4/off", "configuration": "standard",
+                 "suites": ["stops"], "status": "passed"}
+        summary = {"groups": [group], "models": [{"id": "flash-next-q4",
+                   "correctness": "passed", "timing": "passed"}]}
+        models = {**self.plan, "schema": 2, "tier": "pr", "release_only": [],
+                  "models": [{"id": "flash-next-q4", "reasons": []}], "groups": [group]}
+        phases = {"flash-next-q4.phases.json": json.dumps({
+            "revisions": {"base": models["base"], "head": models["head"]}})}
+        for plan, bench in ((models, phases), (self.plan, None)):
+            for build, expected in (("success", "success"), ("skipped", "success"),
+                                    ("failure", "failure"), ("cancelled", "failure")):
+                with self.subTest(schema=plan.get("schema", 1), build=build), \
+                        tempfile.TemporaryDirectory() as directory:
+                    with patch.object(report, "timing_state", return_value="observations"):
+                        status, comment = self.run_report(directory, plan, summary, bench=bench,
+                                                          build=build)
+                    self.assertEqual(status["state"], expected)
+                    if expected == "failure":
+                        self.assertIn("GPU test compile", status["description"])
+                        self.assertIn("GPU test compile", comment)
+
     def test_failed_group_is_a_failure_with_detail(self):
         summary = {"groups": [
             {"profile": "flash-next-q4/off", "configuration": "standard",
              "suites": ["stops", "tools", "discovery"], "status": "failed", "error": None,
              "failures": {"stops": "sync close", "tools": "sync close"}, "log_tail": "noise"},
-            {"profile": "flash-next-q4/mtp", "configuration": "cache-pressure",
+            {"profile": "flash-next-q4/dflash2", "configuration": "cache-pressure",
              "suites": ["cache-bridge"], "status": "failed", "error": "server exited 1",
              "failures": {}, "log_tail": "Failed to open GGUF"},
-            {"profile": "flash-next-q4/mtp", "configuration": "standard", "suites": ["stops"],
+            {"profile": "flash-next-q4/dflash2", "configuration": "standard", "suites": ["stops"],
              "status": "passed"}]}
         with tempfile.TemporaryDirectory() as directory:
             status, comment = self.run_report(directory, self.plan, summary, smoke="failure")
         self.assertEqual(status["state"], "failure")
         self.assertTrue(comment.startswith(report.MARKER))
         self.assertIn("| ❌ | AR · standard | 1/3 | `stops`, `tools` |", comment)
-        self.assertIn("| ⚠️ | MTP · cache-pressure | — | server or runner error |", comment)
-        self.assertIn("| ✅ | MTP · standard | 1/1 |  |", comment)
+        self.assertIn("| ⚠️ | DFlash2 · cache-pressure | — | server or runner error |", comment)
+        self.assertIn("| ✅ | DFlash2 · standard | 1/1 |  |", comment)
         self.assertIn("- `stops`, `tools`: sync close", comment)
         self.assertEqual(report.suite_list(["a", "b", "c", "d"], 3), "`a`, `b`, `c` +1 more")
         self.assertIn("Failed to open GGUF", comment)
@@ -97,7 +119,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("only the automatic release merge waits for it", comment)
 
     def test_pr_tier_is_named_with_its_release_suites(self):
-        summary = {"groups": [{"profile": "flash-next-q4/mtp", "configuration": "standard",
+        summary = {"groups": [{"profile": "flash-next-q4/dflash2", "configuration": "standard",
                                "suites": ["stops"], "status": "passed"}]}
         plan = {**self.plan, "tier": "pr", "release_only": [{"suite": "cache-stalls"}]}
         with tempfile.TemporaryDirectory() as directory:

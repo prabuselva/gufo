@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "staging/integration/staging_dialects.hpp"
+#if defined(ENGINE_ENABLE_HIP)
 #include "staging/models/flint/engine.hpp"
 #include "staging/models/flint/serve_runner.hpp"
 #include "staging/models/gemma4/engine.hpp"
@@ -18,6 +19,7 @@
 #include "staging/models/nemotron_h_moe/serve_runner.hpp"
 #include "staging/models/qwen36_a3b/engine.hpp"
 #include "staging/models/qwen36_a3b/serve_runner.hpp"
+#endif
 
 namespace gufo::server {
 
@@ -46,6 +48,7 @@ std::optional<StagingLoadedModel> StagingLoadModel(
       architecture != "glm5-next" && architecture != "flint") {
     return std::nullopt;
   }
+#if defined(ENGINE_ENABLE_HIP)
   if (max_context == 0) {
     const auto native =
         reader.GetMetadataUint64(std::string(architecture) + ".context_length")
@@ -164,6 +167,21 @@ std::optional<StagingLoadedModel> StagingLoadModel(
     SetError(error, exception.what());
     return std::nullopt;
   }
+#else
+  // Staging engines need the HIP kernels; the serve seam that calls this is
+  // itself only wired from the HIP-gated InferenceBackend fallback, so a CPU
+  // build must decline the claim rather than fail to build.
+  (void)model_path;
+  (void)max_context;
+  (void)session_count;
+  (void)speculative_config;
+  (void)disk_cache_config;
+  (void)vision_model_path;
+  (void)attn_window;
+  (void)attn_sink;
+  SetError(error, "staging models require ENGINE_ENABLE_HIP=ON");
+  return std::nullopt;
+#endif
 }
 
 }  // namespace gufo::server

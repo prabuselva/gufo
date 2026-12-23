@@ -90,6 +90,7 @@ class RequestObservation:
     whole_request_tokens_per_second: float | None
     started_at: float
     finished_at: float
+    finish_reason: str | None = None
 
     def public(self) -> dict[str, Any]:
         result = asdict(self)
@@ -191,6 +192,8 @@ def load_prompt_suite(
     categories: set[str] | None = None,
     excluded_categories: set[str] | None = None,
 ) -> list[PromptCase]:
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive")
     document = json.loads(path.read_text(encoding="utf-8"))
     prompts = document.get("prompts") if isinstance(document, dict) else None
     if not isinstance(prompts, list) or not prompts:
@@ -401,6 +404,7 @@ def run_request(
     useful_event_times: list[float] = []
     completion_parts: list[str] = []
     reasoning_parts: list[str] = []
+    finish_reason: str | None = None
     saw_done = False
     try:
         with urllib.request.urlopen(
@@ -426,6 +430,10 @@ def run_request(
                         + json.dumps(chunk["error"], sort_keys=True)
                     )
                 choices = chunk.get("choices")
+                if isinstance(choices, list) and choices:
+                    reason = choices[0].get("finish_reason")
+                    if isinstance(reason, str) and reason:
+                        finish_reason = reason
                 if raw and isinstance(choices, list) and choices:
                     text = choices[0].get("text")
                     if isinstance(text, str) and text:
@@ -473,7 +481,10 @@ def run_request(
 
     prompt_tokens = usage.get("prompt_tokens")
     completion_tokens = usage.get("completion_tokens")
-    details = usage.get("prompt_tokens_details", {})
+    # Some endpoints send null for omitted optional usage fields.
+    details = usage.get("prompt_tokens_details")
+    if details is None:
+        details = {}
     metrics = usage.get("gufo")
     if endpoint_profile == "openai" and not isinstance(metrics, dict):
         metrics = None
@@ -491,7 +502,9 @@ def run_request(
         or (metrics is not None and not isinstance(metrics, dict))
     ):
         raise RuntimeError("terminal usage has an incompatible schema")
-    cached_prompt_tokens = details.get("cached_tokens", 0)
+    cached_prompt_tokens = details.get("cached_tokens")
+    if cached_prompt_tokens is None:
+        cached_prompt_tokens = 0
     if (
         isinstance(cached_prompt_tokens, bool)
         or not isinstance(cached_prompt_tokens, int)
@@ -546,7 +559,8 @@ def run_request(
             raise RuntimeError(
                 "terminal usage is missing string gufo.execution_plan"
             )
-        cache_hit = bool(metrics.get("cache_hit", cache_hit))
+        if (reported_hit := metrics.get("cache_hit")) is not None:
+            cache_hit = bool(reported_hit)
     elif timings is not None:
         # llama-server `timings`: prompt_n counts prompt tokens actually
         # evaluated, cache_n the tokens reused from its prompt cache.  When a
@@ -635,6 +649,7 @@ def run_request(
         whole_request_tokens_per_second=_rate(useful_tokens, wall_ms),
         started_at=started_at,
         finished_at=finished_at,
+        finish_reason=finish_reason,
     )
 
 
@@ -854,7 +869,11 @@ def reference_hashes_from_report(report: dict[str, Any]) -> dict[str, str]:
 
 
 def load_reference_report(path: Path) -> dict[str, Any]:
-    report = json.loads(path.read_text(encoding="utf-8"))
+    return reference_report(json.loads(path.read_text(encoding="utf-8")))
+
+
+def reference_report(report: dict[str, Any]) -> dict[str, Any]:
+    """The C=1 completion hashes and identity of a corpus report, as a comparison reference."""
     workload = report.get("workload", {}) if isinstance(report, dict) else {}
     return {
         "source": "report",
@@ -1180,6 +1199,27 @@ def run_benchmark(
     }
 
 
+# Output tokens of an untimed warm-up round.
+WARMUP_MAX_TOKENS = 16
+
+
+def _prepare_round(*, base_url: str, model: str, cases: list[PromptCase], preparation_tokens: int,
+                   temperature: float, timeout_seconds: float, concurrency: int, repetition: int,
+                   endpoint_profile: str, pin_slots: bool, group_index: int = 0) -> RoundObservation:
+    """Finish every prompt of a cohort (zero or one output token) before its decode round."""
+    prepared = _run_corpus_round(
+        base_url=base_url, model=model, cases=cases,
+        max_tokens=preparation_tokens, temperature=temperature,
+        timeout_seconds=timeout_seconds, concurrency=concurrency,
+        repetition=repetition, group_index=group_index,
+        endpoint_profile=endpoint_profile, cache_prompt=True,
+        pin_slots=pin_slots,
+    )
+    if any(sample.completion_tokens != preparation_tokens for sample in prepared.samples):
+        raise RuntimeError("prompt preparation did not complete")
+    return prepared
+
+
 def run_corpus_benchmark(
     *,
     base_url: str,
@@ -1215,6 +1255,9 @@ def run_corpus_benchmark(
         raise ValueError("temperature must be between zero and two")
     if corpus_layout not in {"distinct", "homogeneous"}:
         raise ValueError("corpus layout must be distinct or homogeneous")
+    if corpus_layout == "distinct" and any(level > len(cases) for level in concurrency_levels):
+        raise ValueError("distinct layout needs at least one selected case per concurrent request; "
+                         "select more cases, lower concurrency, or use homogeneous layout")
     if endpoint_profile not in ENDPOINT_PROFILES:
         raise ValueError("endpoint profile must be gufo or openai")
     if prefill_first and cache_prompt is not True:
@@ -1239,12 +1282,23 @@ def run_corpus_benchmark(
                 scheduled[index : index + concurrency]
                 for index in range(0, padded_count, concurrency)
             ]
-        for warmup in range(0 if prefill_first else warmup_rounds):
+        for warmup in range(warmup_rounds):
+            # Untimed: the first decode after load runs cold. A prepared cohort
+            # warms the way it is timed, preparation first, so the timed round
+            # is never the server's first decode.
+            if prefill_first:
+                _prepare_round(
+                    base_url=base_url, model=model, cases=groups[0],
+                    preparation_tokens=preparation_tokens, temperature=temperature,
+                    timeout_seconds=timeout_seconds, concurrency=concurrency,
+                    repetition=-(warmup + 1), endpoint_profile=endpoint_profile,
+                    pin_slots=pin_slots,
+                )
             _run_corpus_round(
                 base_url=base_url,
                 model=model,
                 cases=groups[0],
-                max_tokens=min(max_tokens, 16),
+                max_tokens=min(max_tokens, WARMUP_MAX_TOKENS),
                 temperature=temperature,
                 timeout_seconds=timeout_seconds,
                 concurrency=concurrency,
@@ -1264,16 +1318,13 @@ def run_corpus_benchmark(
                     # Antirez accepts zero-token prefill; one generated token
                     # would advance its state beyond the reusable frontier.
                     # Gufo/llama.cpp retain a prompt checkpoint after one token.
-                    prepared = _run_corpus_round(
+                    prepared = _prepare_round(
                         base_url=base_url, model=model, cases=group,
-                        max_tokens=preparation_tokens, temperature=temperature,
+                        preparation_tokens=preparation_tokens, temperature=temperature,
                         timeout_seconds=timeout_seconds, concurrency=concurrency,
                         repetition=-(repetition + 1), group_index=group_index,
-                        endpoint_profile=endpoint_profile, cache_prompt=True,
-                        pin_slots=pin_slots,
+                        endpoint_profile=endpoint_profile, pin_slots=pin_slots,
                     )
-                    if any(sample.completion_tokens != preparation_tokens for sample in prepared.samples):
-                        raise RuntimeError("prompt preparation did not complete")
                     preparations.append({
                         "repetition": repetition, "group": group_index,
                         "samples": [{
@@ -1369,8 +1420,9 @@ def run_corpus_benchmark(
                 if corpus_layout == "homogeneous"
                 else "cycle-from-start"
             ),
-            "warmupPolicy": "prepare-every-session" if prefill_first else "first-cohort",
-            "warmupMaxOutputTokens": preparation_tokens if prefill_first else min(max_tokens, 16),
+            "warmupPolicy": "prepared-first-cohort" if prefill_first else "first-cohort",
+            "warmupMaxOutputTokens": min(max_tokens, WARMUP_MAX_TOKENS),
+            "preparationMaxOutputTokens": preparation_tokens if prefill_first else None,
             "maxOutputTokens": max_tokens,
             "temperature": temperature,
             "warmupRounds": warmup_rounds,

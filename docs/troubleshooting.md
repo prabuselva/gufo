@@ -7,7 +7,7 @@ the common failures, and what to include in a bug report.
 
 ```sh
 gufo diagnose
-gufo diagnose --section gpu        # platform, gpu, npu, inventory or extensions
+gufo diagnose --section gpu        # platform, gpu, npu, rdma, inventory or extensions
 gufo diagnose --json               # for scripts and bug reports
 ```
 
@@ -18,6 +18,11 @@ can't see the state of a server that is already running; use `/health` and
 
 ## The GPU isn't found
 
+- With a second AMD GPU in the machine — an eGPU dock or a discrete card — HIP
+  numbers its devices in ROCr topology order, so the RDNA 3.5 APU is not
+  necessarily device 0, and inference opens device 0. `gufo diagnose` prints
+  `hipDeviceIndex` and warns when it is not 0; run with
+  `ROCR_VISIBLE_DEVICES=<index>`.
 - Your user must be in the `video` and `render` groups; log out and back in
   after adding them. Check with `id` and `ls -l /dev/kfd /dev/dri/renderD*`.
 - In rootless Podman, `--group-add keep-groups` needs the `crun` runtime.
@@ -50,9 +55,17 @@ can't see the state of a server that is already running; use `/health` and
 A GPU reset leaves the process unable to use the GPU again. Gufo returns 503
 `device_lost`, logs `event=device_lost remedy=restart`, and exits with status
 75. Run it under a supervisor that restarts it; see
-[health and restarts](server.md#health-and-restarts). If generation hangs
+[health and restarts](server/operations.md#gpu-failures). If generation hangs
 instead of failing, `--stall-timeout-ms 120000` turns the hang into the same
 exit.
+
+## Requests fail with `out of memory`
+
+Check `/proc/meminfo`. A `CmaFree` above `CmaTotal` means the kernel keeps a
+**KHO scratch area** (Ubuntu 26.04 reserves about 8.7 GiB on a 128 GiB Strix
+Halo). The GPU can't use those pages, even when they hold page cache, and Gufo
+only learns their size once it sees them free. Unless the host uses kexec
+handover, boot with `kho=off` to give that memory back.
 
 ## Requests are slow
 
@@ -69,6 +82,14 @@ exit.
   runs:** the host has less than about 2 GiB of available memory. Gufo
   finishes running requests, then gives RAM-cache memory back (the log shows
   `event=host_pressure_release`); retry, or close the other program.
+- **The model file is on a hard disk:** models with an n-gram table, such as
+  Qwen4-35B-A3B, read table rows from the model file for every token. When
+  the file sits on a spinning disk, or on storage whose random reads take
+  2 ms or more (ZFS pools, network shares), Gufo copies the table into RAM at
+  load if it fits beside every session: 11 GiB for Qwen4-35B-A3B Q4, which
+  takes about 75 s from a disk. The log line `event=ngram_table` shows the
+  choice; `reason=no_room` means it did not fit. Moving the model to an SSD
+  avoids both the copy and the slow reads.
 - **Prefill seems stuck:** start the server with `--log-progress` to log each
   prefill chunk and every 50 decoded tokens, with speeds.
 
@@ -99,7 +120,7 @@ cache miss, `cache_miss_reason`.
 
 At `warn` and `error` the startup line is hidden too, so check `/ready` to
 confirm the server started. No level logs prompts or replies, but `debug` logs
-client IP addresses.
+client IP addresses, including those a local proxy forwards.
 
 ## Content trace
 

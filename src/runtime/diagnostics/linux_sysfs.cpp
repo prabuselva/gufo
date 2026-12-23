@@ -1,6 +1,7 @@
 #include "src/runtime/diagnostics/linux_sysfs.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -263,7 +264,14 @@ std::vector<SysfsGpuDevice> LinuxSysfs::QueryDrmGpuDevices() const {
         if (line.starts_with("DRIVER=")) {
           gpu.driver = line.substr(7);
         } else if (line.starts_with("PCI_ID=")) {
+          // amdgpu prints the ids in upper case ("1002:150E"), HIP and the
+          // PCI database in lower case. Keep one spelling so a device id can
+          // be compared against either.
           gpu.pci_id = line.substr(7);
+          for (char& ch : gpu.pci_id) {
+            ch =
+                static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          }
         } else if (line.starts_with("PCI_SLOT_NAME=")) {
           gpu.pci_slot = line.substr(14);
         }
@@ -300,6 +308,65 @@ std::vector<SysfsGpuDevice> LinuxSysfs::QueryDrmGpuDevices() const {
   return devices;
 }
 
+std::optional<std::uint64_t> LinuxSysfs::QueryNodeMemTotal() const {
+  std::error_code ec;
+  std::uint64_t total = 0;
+  bool found = false;
+  for (const auto& entry : std::filesystem::directory_iterator(
+           sys_root_ / "devices" / "system" / "node", ec)) {
+    const auto name = entry.path().filename().string();
+    if (!name.starts_with("node"))
+      continue;
+    const auto content = ReadFile(entry.path() / "meminfo");
+    if (!content)
+      continue;
+    std::istringstream stream(*content);
+    for (std::string line; std::getline(stream, line);) {
+      // "Node 0 MemTotal:       131156748 kB"
+      std::istringstream fields(line);
+      std::string node, index, key;
+      std::uint64_t kib = 0;
+      if (fields >> node >> index >> key >> kib && key == "MemTotal:") {
+        total += kib * 1024ULL;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found || total == 0)
+    return std::nullopt;
+  return total;
+}
+
+std::optional<std::uint64_t> LinuxSysfs::QueryCgroupMemoryLimit() const {
+  const auto membership = ReadFile(proc_root_ / "self" / "cgroup");
+  if (!membership)
+    return std::nullopt;
+  std::istringstream stream(*membership);
+  for (std::string line; std::getline(stream, line);) {
+    if (!line.starts_with("0::/"))
+      continue;
+    auto relative = std::filesystem::path(line.substr(4));
+    if (relative.has_root_path() ||
+        std::ranges::any_of(relative,
+                            [](const auto& part) { return part == ".."; }))
+      return std::nullopt;
+    // A child may say "max" beneath a limited ancestor: walk to the root.
+    const auto root = sys_root_ / "fs" / "cgroup";
+    std::optional<std::uint64_t> limit;
+    for (;; relative = relative.parent_path()) {
+      const auto path = relative.empty() ? root : root / relative;
+      if (const auto text = ReadFile(path / "memory.max"))
+        if (const auto value = ParseUint64(*text))
+          limit = std::min(limit.value_or(*value), *value);
+      if (relative.empty())
+        break;
+    }
+    return limit;
+  }
+  return std::nullopt;
+}
+
 std::optional<GttInfo> LinuxSysfs::ReadGtt(
     const std::filesystem::path& device_dir) const {
   const auto total = ReadFile(device_dir / "mem_info_gtt_total");
@@ -312,7 +379,10 @@ std::optional<GttInfo> LinuxSysfs::ReadGtt(
   if (!total_bytes || !used_bytes || *total_bytes == 0) {
     return std::nullopt;
   }
-  return GttInfo{*total_bytes, *used_bytes};
+  std::uint64_t vram_bytes = 0;
+  if (const auto vram = ReadFile(device_dir / "mem_info_vram_total"))
+    vram_bytes = ParseUint64(*vram).value_or(0);
+  return GttInfo{*total_bytes, *used_bytes, vram_bytes};
 }
 
 std::optional<GttInfo> LinuxSysfs::QueryGtt() const {

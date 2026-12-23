@@ -134,18 +134,29 @@ function(gufo_extension)
     message(FATAL_ERROR "extension metadata: duplicate extension name ${name}")
   endif()
   _gufo_json(api "${json}" STRING api_version)
-  if(NOT api MATCHES "^>= ([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
-    message(FATAL_ERROR "extension metadata: api_version must be >= MAJOR.MINOR.REVISION")
+  # A floor, optionally followed by an exclusive upper bound in the same
+  # MAJOR.MINOR series: ">= 0.3.67" or ">= 0.3.67, < 0.3.76".
+  if(NOT api MATCHES "^>= ([0-9]+)\\.([0-9]+)\\.([0-9]+)(, < ([0-9]+)\\.([0-9]+)\\.([0-9]+))?$")
+    message(FATAL_ERROR "extension metadata: api_version must be >= MAJOR.MINOR.REVISION, optionally followed by , < MAJOR.MINOR.REVISION")
   endif()
   set(requested_major "${CMAKE_MATCH_1}")
   set(requested_minor "${CMAKE_MATCH_2}")
   set(requested_revision "${CMAKE_MATCH_3}")
+  set(bounded "${CMAKE_MATCH_4}")
+  set(bound_major "${CMAKE_MATCH_5}")
+  set(bound_minor "${CMAKE_MATCH_6}")
+  set(bound_revision "${CMAKE_MATCH_7}")
+  if(bounded AND (NOT bound_major EQUAL requested_major OR NOT bound_minor EQUAL requested_minor
+                  OR NOT bound_revision GREATER requested_revision))
+    message(FATAL_ERROR "extension metadata: api_version upper bound must be above the floor in the same MAJOR.MINOR series: ${api}")
+  endif()
   string(REPLACE "." ";" runtime_version "${GUFO_EXTENSION_API_VERSION}")
   list(GET runtime_version 0 runtime_major)
   list(GET runtime_version 1 runtime_minor)
   list(GET runtime_version 2 runtime_revision)
   if(NOT GUFO_EXTENSION_METADATA_ONLY AND
-     (NOT requested_major STREQUAL runtime_major OR NOT requested_minor STREQUAL runtime_minor OR requested_revision GREATER runtime_revision))
+     (NOT requested_major STREQUAL runtime_major OR NOT requested_minor STREQUAL runtime_minor OR requested_revision GREATER runtime_revision
+      OR (bounded AND NOT runtime_revision LESS bound_revision)))
     message(FATAL_ERROR "extension metadata: incompatible API version/revision ${api}; runtime ${GUFO_EXTENSION_API_VERSION}")
   endif()
   _gufo_json(version "${json}" STRING version)
@@ -240,7 +251,7 @@ function(gufo_extension)
       _gufo_identifier("${id}" "^[a-z][a-z0-9_-]*$" "provider ID")
       _gufo_identifier("${entry}" "^[A-Za-z_][A-Za-z0-9_]*$" "provider entry")
       _gufo_entry_symbol("${entry}")
-      if(NOT capability MATCHES "^(text_generation|embeddings|speech_recognition|speech_synthesis|image_generation|video_generation|decision|rerank)$")
+      if(NOT capability MATCHES "^(text_generation|embeddings|speech_recognition|speech_synthesis|image_generation|video_generation|decision|rerank|audio_generation|frame_postprocess|object_generation)$")
         message(FATAL_ERROR "extension metadata: unknown capability ${capability}")
       endif()
       get_property(owner GLOBAL PROPERTY "GUFO_EXT_PROVIDER_${id}" SET)
@@ -690,7 +701,40 @@ function(_gufo_directory_owner out directory)
   set(${out} "${owner}" PARENT_SCOPE)
 endfunction()
 
-# The extension that defines `target` (aliases resolved), or "".
+# The project gufo_extension_vendor added `directory` for, or "": the first
+# vendored root found walking up to the extension's wrapper.
+function(_gufo_directory_vendor out directory)
+  set(vendor "")
+  while(NOT "${directory}" STREQUAL "")
+    get_property(vendor GLOBAL PROPERTY "GUFO_EXT_VENDOR_ROOT_${directory}")
+    get_property(wrapper GLOBAL PROPERTY "GUFO_EXT_WRAPPER_OWNER_${directory}")
+    if(NOT "${vendor}" STREQUAL "" OR NOT "${wrapper}" STREQUAL "")
+      break()
+    endif()
+    get_property(directory DIRECTORY "${directory}" PROPERTY PARENT_DIRECTORY)
+  endwhile()
+  set(${out} "${vendor}" PARENT_SCOPE)
+endfunction()
+
+# The vendored project that defines `target` (aliases resolved), or "".
+function(_gufo_target_vendor out target)
+  set(vendor "")
+  if(TARGET "${target}")
+    get_target_property(aliased "${target}" ALIASED_TARGET)
+    if(aliased)
+      set(target "${aliased}")
+    endif()
+    get_target_property(directory "${target}" SOURCE_DIR)
+    if(directory)
+      _gufo_directory_vendor(vendor "${directory}")
+    endif()
+  endif()
+  set(${out} "${vendor}" PARENT_SCOPE)
+endfunction()
+
+# The extension that defines `target` (aliases resolved), or "". A vendored
+# project's targets belong to no extension: every extension that vendors the
+# same copy links them (_gufo_check_vendor_user).
 function(_gufo_target_owner out target)
   set(owner "")
   if(TARGET "${target}")
@@ -700,10 +744,28 @@ function(_gufo_target_owner out target)
     endif()
     get_target_property(directory "${target}" SOURCE_DIR)
     if(directory)
-      _gufo_directory_owner(owner "${directory}")
+      _gufo_directory_vendor(vendor "${directory}")
+      if("${vendor}" STREQUAL "")
+        _gufo_directory_owner(owner "${directory}")
+      endif()
     endif()
   endif()
   set(${out} "${owner}" PARENT_SCOPE)
+endfunction()
+
+# Fail unless extension `owner` vendors the project that defines `item`
+# (when one does): a shared copy is not a way to reach another extension.
+function(_gufo_check_vendor_user tgt item owner)
+  _gufo_target_vendor(vendor "${item}")
+  if("${vendor}" STREQUAL "")
+    return()
+  endif()
+  get_property(users GLOBAL PROPERTY "GUFO_EXT_VENDOR_${vendor}_USERS")
+  if(NOT owner IN_LIST users)
+    list(JOIN users ", " users)
+    message(FATAL_ERROR "extension target ${tgt} links ${item}, which ${users} vendored as ${vendor}; "
+      "call gufo_extension_vendor(NAME ${vendor} ...) in the extension.cmake of ${owner}")
+  endif()
 endfunction()
 
 # The extension whose gufo:: namespace holds `name`: the longest extension
@@ -832,6 +894,188 @@ function(gufo_extension_export)
   endif()
 endfunction()
 
+# Drop per-call and per-directory variables, never an extension's settings,
+# and the prefixed locals below, from the variable names in `list`.
+function(_gufo_scope_filter list)
+  set(names "${${list}}")
+  list(FILTER names EXCLUDE REGEX
+       "^(ARGC|ARGV[0-9]*|ARGN|CMAKE_CURRENT_.*|CMAKE_PARENT_LIST_FILE|CMAKE_MATCH_.*|_gufo_scope_.*|_gufo_vendor_.*)$")
+  set(${list} "${names}" PARENT_SCOPE)
+endfunction()
+
+# Record the variables an extension.cmake starts with, so that
+# gufo_extension_vendor can tell which ones the extension set itself. The
+# discovery wrapper calls it just before including the extension.cmake.
+# Locals are prefixed: a function sees its caller's variables, and a plain
+# name would hide the caller's variable of that name.
+function(_gufo_extension_scope_begin)
+  get_cmake_property(_gufo_scope_names VARIABLES)
+  _gufo_scope_filter(_gufo_scope_names)
+  set_property(DIRECTORY PROPERTY GUFO_EXT_SCOPE_NAMES "${_gufo_scope_names}")
+  # CMake 4.4 warns on indirect reads of its legacy deprecation variables.
+  # Keep them in the comparison and scope the policy to the snapshot only.
+  cmake_policy(PUSH)
+  if(POLICY CMP0218)
+    cmake_policy(SET CMP0218 NEW)
+  endif()
+  foreach(_gufo_scope_name IN LISTS _gufo_scope_names)
+    set_property(DIRECTORY PROPERTY "GUFO_EXT_SCOPE_${_gufo_scope_name}" "${${_gufo_scope_name}}")
+  endforeach()
+  cmake_policy(POP)
+endfunction()
+
+# SHA-256 of every file below `directory`: relative path, then content or
+# link target, in path order.
+function(_gufo_tree_digest out directory)
+  file(GLOB_RECURSE files LIST_DIRECTORIES false RELATIVE "${directory}" "${directory}/*")
+  list(SORT files)
+  set(lines "")
+  foreach(file IN LISTS files)
+    if(IS_SYMLINK "${directory}/${file}")
+      file(READ_SYMLINK "${directory}/${file}" target)
+      string(SHA256 digest "link:${target}")
+    else()
+      file(SHA256 "${directory}/${file}" digest)
+    endif()
+    string(APPEND lines "${file}\n${digest}\n")
+  endforeach()
+  string(SHA256 digest "${lines}")
+  set(${out} "${digest}" PARENT_SCOPE)
+endfunction()
+
+# The identity of a vendored copy, one "<input>=<SHA-256>" entry per input:
+# its files, each variable that differs from the extension's starting scope
+# `scope` (`names` lists the caller's variables, whose values the caller
+# copied to _gufo_vendor_value_<name>), and the inherited directory settings.
+function(_gufo_vendor_identity out source scope names)
+  _gufo_tree_digest(digest "${source}")
+  set(identity "sources=${digest}")
+  get_property(initial DIRECTORY "${scope}" PROPERTY GUFO_EXT_SCOPE_NAMES)
+  set(all ${names} ${initial})
+  list(REMOVE_DUPLICATES all)
+  list(SORT all)
+  foreach(name IN LISTS all)
+    set(now "unset")
+    if(name IN_LIST names)
+      set(now "value:${_gufo_vendor_value_${name}}")
+    endif()
+    set(before "unset")
+    if(name IN_LIST initial)
+      get_property(value DIRECTORY "${scope}" PROPERTY "GUFO_EXT_SCOPE_${name}")
+      set(before "value:${value}")
+    endif()
+    if(NOT now STREQUAL before)
+      string(SHA256 digest "${now}")
+      list(APPEND identity "variable ${name}=${digest}")
+    endif()
+  endforeach()
+  foreach(property COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES LINK_DIRECTORIES LINK_LIBRARIES LINK_OPTIONS)
+    get_property(value DIRECTORY PROPERTY ${property})
+    string(SHA256 digest "${value}")
+    list(APPEND identity "directory ${property}=${digest}")
+  endforeach()
+  set(${out} "${identity}" PARENT_SCOPE)
+endfunction()
+
+# Add a third-party CMake project the extension carries, such as ggml, with
+# add_subdirectory(... EXCLUDE_FROM_ALL), and link its targets by their own
+# names. CMake target names are global and every extension compiled into one
+# gufo links into one executable, whose symbols share one namespace, so a
+# project NAME exists once per configure: the first extension to vendor it
+# adds it, and each later one whose copy is identical links the same targets.
+# A copy is identical when its files are, and so are the variables the
+# extension.cmake set or changed before the call (the vendored project's
+# options among them) and the calling directory's compile and link settings.
+# A different copy fails configure, naming what differs.
+function(gufo_extension_vendor)
+  # The project configures in this function's scope, which sees the caller's
+  # variables: every local is prefixed so that none hides one of them. The
+  # names are listed before any local exists, so all are the caller's.
+  get_cmake_property(_gufo_vendor_names VARIABLES)
+  _gufo_scope_filter(_gufo_vendor_names)
+  # Match the policy of _gufo_extension_scope_begin for this snapshot.
+  cmake_policy(PUSH)
+  if(POLICY CMP0218)
+    cmake_policy(SET CMP0218 NEW)
+  endif()
+  foreach(_gufo_vendor_variable IN LISTS _gufo_vendor_names)
+    set("_gufo_vendor_value_${_gufo_vendor_variable}" "${${_gufo_vendor_variable}}")
+  endforeach()
+  cmake_policy(POP)
+  cmake_parse_arguments(_gufo_vendor "" "NAME;SOURCE_DIR" "" ${ARGN})
+  set(_gufo_vendor_label "${_gufo_vendor_NAME}")
+  if("${_gufo_vendor_label}" STREQUAL "" OR "${_gufo_vendor_SOURCE_DIR}" STREQUAL ""
+     OR NOT "${_gufo_vendor_UNPARSED_ARGUMENTS}" STREQUAL "")
+    message(FATAL_ERROR "gufo_extension_vendor requires NAME and SOURCE_DIR")
+  endif()
+  if(NOT _gufo_vendor_label MATCHES "^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+    message(FATAL_ERROR "gufo_extension_vendor: invalid NAME '${_gufo_vendor_label}'")
+  endif()
+  get_property(_gufo_vendor_current DIRECTORY PROPERTY SOURCE_DIR)
+  _gufo_directory_owner(_gufo_vendor_caller "${_gufo_vendor_current}")
+  if(_gufo_vendor_caller STREQUAL "")
+    message(FATAL_ERROR "gufo_extension_vendor: call it from an extension.cmake that extension discovery runs")
+  endif()
+  set(_gufo_vendor_base "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(DEFINED GUFO_EXTENSION_BUILD_ROOT)
+    set(_gufo_vendor_base "${GUFO_EXTENSION_BUILD_ROOT}")
+  endif()
+  cmake_path(ABSOLUTE_PATH _gufo_vendor_SOURCE_DIR BASE_DIRECTORY "${_gufo_vendor_base}" NORMALIZE
+             OUTPUT_VARIABLE _gufo_vendor_source)
+  if(NOT IS_DIRECTORY "${_gufo_vendor_source}" OR NOT EXISTS "${_gufo_vendor_source}/CMakeLists.txt")
+    message(FATAL_ERROR "gufo_extension_vendor: ${_gufo_vendor_source} has no CMakeLists.txt")
+  endif()
+  # The extension's starting scope: its wrapper, the nearest directory at or
+  # above the caller that recorded one.
+  set(_gufo_vendor_scope "${_gufo_vendor_current}")
+  while(NOT "${_gufo_vendor_scope}" STREQUAL "")
+    get_property(_gufo_vendor_recorded DIRECTORY "${_gufo_vendor_scope}" PROPERTY GUFO_EXT_SCOPE_NAMES SET)
+    if(_gufo_vendor_recorded)
+      break()
+    endif()
+    get_property(_gufo_vendor_scope DIRECTORY "${_gufo_vendor_scope}" PROPERTY PARENT_DIRECTORY)
+  endwhile()
+  if("${_gufo_vendor_scope}" STREQUAL "")
+    message(FATAL_ERROR "gufo_extension_vendor: no starting scope recorded for ${_gufo_vendor_caller}")
+  endif()
+  _gufo_vendor_identity(_gufo_vendor_identity "${_gufo_vendor_source}" "${_gufo_vendor_scope}"
+                        "${_gufo_vendor_names}")
+
+  set(_gufo_vendor_key "GUFO_EXT_VENDOR_${_gufo_vendor_label}")
+  get_property(_gufo_vendor_seen GLOBAL PROPERTY "${_gufo_vendor_key}_USERS" SET)
+  if(_gufo_vendor_seen)
+    get_property(_gufo_vendor_users GLOBAL PROPERTY "${_gufo_vendor_key}_USERS")
+    get_property(_gufo_vendor_first GLOBAL PROPERTY "${_gufo_vendor_key}_IDENTITY")
+    list(GET _gufo_vendor_users 0 _gufo_vendor_adder)
+    if(_gufo_vendor_caller IN_LIST _gufo_vendor_users)
+      message(FATAL_ERROR "gufo_extension_vendor: extension ${_gufo_vendor_caller} vendors ${_gufo_vendor_label} twice")
+    endif()
+    if(NOT _gufo_vendor_identity STREQUAL _gufo_vendor_first)
+      set(_gufo_vendor_differences)
+      foreach(_gufo_vendor_entry IN LISTS _gufo_vendor_identity _gufo_vendor_first)
+        if(NOT _gufo_vendor_entry IN_LIST _gufo_vendor_identity OR NOT _gufo_vendor_entry IN_LIST _gufo_vendor_first)
+          string(REGEX REPLACE "=[0-9a-f]+$" "" _gufo_vendor_entry "${_gufo_vendor_entry}")
+          list(APPEND _gufo_vendor_differences "${_gufo_vendor_entry}")
+        endif()
+      endforeach()
+      list(REMOVE_DUPLICATES _gufo_vendor_differences)
+      list(JOIN _gufo_vendor_differences ", " _gufo_vendor_differences)
+      message(FATAL_ERROR "gufo_extension_vendor: extensions ${_gufo_vendor_adder} and ${_gufo_vendor_caller} "
+        "vendor different copies of ${_gufo_vendor_label} (they differ in ${_gufo_vendor_differences}). "
+        "Extensions in one configure share one copy of a vendored project: its target names are global, "
+        "and gufo links one copy of its symbols. Make the copies identical, or install one of these "
+        "extensions on its own with `gufo extension install`.")
+    endif()
+    set_property(GLOBAL APPEND PROPERTY "${_gufo_vendor_key}_USERS" "${_gufo_vendor_caller}")
+    return()
+  endif()
+  set_property(GLOBAL PROPERTY "${_gufo_vendor_key}_USERS" "${_gufo_vendor_caller}")
+  set_property(GLOBAL PROPERTY "${_gufo_vendor_key}_IDENTITY" "${_gufo_vendor_identity}")
+  add_subdirectory("${_gufo_vendor_source}" "${CMAKE_CURRENT_BINARY_DIR}/vendor/${_gufo_vendor_label}" EXCLUDE_FROM_ALL)
+  get_property(_gufo_vendor_root DIRECTORY "${_gufo_vendor_source}" PROPERTY SOURCE_DIR)
+  set_property(GLOBAL PROPERTY "GUFO_EXT_VENDOR_ROOT_${_gufo_vendor_root}" "${_gufo_vendor_label}")
+endfunction()
+
 function(gufo_extension_hip_sources target)
   cmake_parse_arguments(ARG "" "" "SOURCES;OPTIONS;DEFINITIONS" ${ARGN})
   if(NOT TARGET ${target})
@@ -888,6 +1132,9 @@ function(_gufo_provider_constant out json index enabled reason)
   set(capability_video_generation kVideoGeneration)
   set(capability_decision kDecision)
   set(capability_rerank kRerank)
+  set(capability_audio_generation kAudioGeneration)
+  set(capability_frame_postprocess kFramePostprocess)
+  set(capability_object_generation kObjectGeneration)
   foreach(field keys model_ids speculative)
     _gufo_optional(array "${provider}" ${field} "[]")
     _gufo_strings(values "${array}")
@@ -1403,6 +1650,15 @@ endfunction()
 function(gufo_host_extension)
   cmake_parse_arguments(ARG "" "NAME;IDENTITY" "PLATFORMS;DEPENDS" ${ARGN})
   if(ARG_NAME IN_LIST GUFO_EXTENSION_MODULES)
+    # The executable exports this extension's gufo:: exports for dependent
+    # modules, so a replacement's own calls into that code would still bind
+    # to the built-in copy (#1997).
+    if(NOT "${ARG_IDENTITY}" STREQUAL "")
+      message(FATAL_ERROR "${ARG_NAME} cannot replace the built-in extension as a module: "
+        "gufo exports the built-in's code to the modules that depend on it, and the "
+        "replacement would run that code instead of its own. Build it into gufo with "
+        "GUFO_EXTENSION_DIRS instead")
+    endif()
     return()
   endif()
   set_property(GLOBAL APPEND PROPERTY GUFO_HOST_EXTENSIONS "${ARG_NAME}")
@@ -1454,7 +1710,7 @@ endfunction()
 # for each host extension it depends on that exports anything, that
 # extension's identity. A standalone module has the host's identity, so a
 # change to a host extension invalidates only the modules that depend on it.
-# src/cli/extension/modules.cpp computes the same value.
+# src/ext/extension_host/extension_modules.cpp computes the same value.
 function(_gufo_module_build_id out name)
   gufo_extension_build_id(id)
   get_property(depends GLOBAL PROPERTY "GUFO_EXT_${name}_DEPENDS")

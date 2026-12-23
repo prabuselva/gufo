@@ -34,6 +34,47 @@ inkling2_oracle --model GGUF --ids ids.bin --ref ref.bin --n 9300 --out ours.bin
 python3 src/models/inkling2/tests/oracle/compare_dumps.py ref.bin ours.bin 1024 4096 8192
 ```
 
+### Text adapters
+
+On December 12, 2026, the updated [factor storage rule](../../../cli/text.md) put all 98 AtomicChat Uncensored tensors in F16, with two values rounding to zero in two tensors. On the rank-512 build, `inkling2_dflash2_lora_test` accepted 22 of 30 greedy and 18 of 27 sampled drafts with AtomicChat, and 8 of 26 greedy and 10 of 27 sampled drafts with the converted rank-100 electroglyph adapter. The 49-site generated test reached 7.61e-8 maximum absolute error. Earlier results below used the previous cutoff.
+
+On December 12, 2026, the indexed tile build before the revised F16 storage cutoff passed `inkling2_text_lora_test` with rank 16 at the first routed down projection and the first attention output. Across 49 sites, the small-row oracle measured at most 7.613e-8 absolute error for FP32 outputs and combines; F16 pair rows passed their separate rounding bound. The 520-token prefill matched across 511/512 splits, and a checkpoint at token 300 of 600 matched a prefill stopped there. With AtomicChat Uncensored (rank 1), `inkling2_dflash2_lora_test` accepted 21 of 35 greedy and 19 of 27 sampled drafts on the adapted target.
+
+On December 12, 2026, the dense tile build before the revised F16 storage cutoff passed `inkling2_text_lora_test`. The fixture's `blk.0.attn_output` is now rank 16, so it splits in decode and takes the F16 tile in prefill. The maximum absolute error was 7.873e-8 across 49 sites at ranks 1, 2, 3 and 16 (small-row oracle). The 520-token prefill was identical across 511/512 splits, and split decode overwrote all 16 rank entries of the slot's scratch. With AtomicChat Uncensored (rank 1), `inkling2_dflash2_lora_test` passed with 21 of 35 greedy and 19 of 27 sampled drafts accepted on the adapted target.
+
+On December 12, 2026, the split decode build before the revised F16 storage cutoff passed `inkling2_text_lora_test` with a maximum absolute error of 7.7645e-8 across 49 generated sites at ranks 1, 2, 3 and 8. The only rank-8 site, `blk.0.attn_output`, replaced all eight NaNs in the slot’s scratch with finite values during single-token decode. With AtomicChat Uncensored, `inkling2_dflash2_lora_test` passed with 21 of 35 greedy and 19 of 27 sampled drafts accepted on the adapted target.
+
+As of December 11, 2026: the same comparison with a GGUF LoRA applied on both
+sides (llama.cpp `1579b025`, CPU backend; Gufo `712900ff`) over 512 tokens of
+English documentation prose. "Pi" is a GGUF holding only the `attn_output`
+factor tensors (rank 48) and the metadata of AtomicChat's published
+`Inkling-2-Mini-Pi-LoRA-F16.gguf`; Gufo rejects that file's `attn_q`, `attn_k`
+and `attn_v` factors. The synthetic adapters are seeded rank-8 Gaussian
+factors for `token_embd` and every block's `ffn_down_exps`; the strong ones
+have four times the update.
+
+| Adapter | Gufo prefill | Gufo decode path | Gufo prefill against stock llama.cpp |
+| --- | --- | --- | --- |
+| none | 2.633e-3 | 2.914e-3 | |
+| Pi `attn_output` | 2.752e-3 | 2.897e-3 | 1.560e-2 |
+| synthetic | 2.064e-3 | 1.858e-3 | 4.025e-3 |
+| synthetic, strong | 3.304e-3 | 3.368e-3 | 1.804e-2 |
+| synthetic, strong, second seed | 2.807e-3 | | 1.655e-2 |
+
+Mean KL; top-1 agreement stays between 98.05% and 99.02%. Against the adapted
+reference, Gufo's error stays near the stock 2.6e-3 to 2.9e-3, while the
+update moves the logits about 2 to 6 times as far. Over 128-token ranges the
+stock error alone varies from 6.9e-4 to 4.2e-3; the strong adapter's higher
+mean comes from its last range (6.1e-3, one position at 0.146), and its
+second seed does not repeat it. `inkling2_text_lora_test` checks each update
+kernel against an FP64 reference of the factors (maximum absolute error
+7.90e-8).
+
+```sh
+llama_dump GGUF ids.bin ref.bin 16 512 - 0 ADAPTER.gguf
+inkling2_oracle --model GGUF --ids ids.bin --ref ref.bin --n 512 --out ours.bin --lora ADAPTER.gguf [--single]
+```
+
 ## Tokenizer and template
 
 The whole WikiText-2 test set tokenizes to the same 312,991 ids as
@@ -99,7 +140,7 @@ The pinned `.#llama-cpp-reference` (b11069) predates Inkling. No llama.cpp
 build loads the DSpark drafter (`joint_proj.weight` is 5,120 × 768 in the
 file, 2,816 × 768 in llama.cpp's DSpark loader; the Inkling drafter's support,
 llama.cpp #32218, is not merged). Its DSpark and loading cells are N/A
-([`artifacts/unavailable.json`](artifacts/unavailable.json)).
+(declared `unsupported` in [`benchmarks.json`](benchmarks.json)).
 
 ```sh
 FILES="--gguf Inkling-2-Mini-UD-Q4_K_XL.gguf --dspark dspark-Inkling-2-Mini-Q8_0.gguf"

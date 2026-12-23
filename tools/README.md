@@ -11,7 +11,6 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
-| `ds4/` | DeepSeek-specific validation and experiments |
 | `expert_stream/` | Offline replay of the experimental expert store's routing traces |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |
@@ -70,7 +69,7 @@ Injection repeats one weight matrix and uses the production cache hint
 `qwen27b/deltanet_bench.hip` checks exact recurrence and state-only replay
 while rotating the 144 MiB target state; `qwen27b/prefill_deltanet_bench.hip`
 contains the separate prefill ablations. Both use the same fast Nix builder.
-`qwen27b/attention_bench.hip` compares scalar and batched attention. It checks exact outputs
+`qwen27b/attention_bench.hip` compares per-row and batched decode attention. It checks exact outputs
 beside component timings, including the 4K split-K boundary; its `rope` mode
 compares separate and fused draft normalization/RoPE.
 `qwen27b/prefill_gemm_bench.hip` compares production Q8_0 gate/up GEMM

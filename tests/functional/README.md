@@ -47,10 +47,22 @@ nix develop -c python3 tests/functional/model_services.py image \
   --lora clay=models/loras/Qwen-Image-2.1-Clay-Sculpture-Style-3000.safetensors \
   --lora-default clay:0.5 --output artifacts/model-services/image-1
 
+nix develop -c python3 tests/functional/model_services.py music \
+  --binary build/release/gufo --model models/YuE2-3B \
+  --output artifacts/model-services/music-1
+
 nix develop -c python3 tests/functional/model_services.py rerank \
   --binary build/release/gufo --model models/Qwen3-Reranker-0.6B \
   --output artifacts/model-services/rerank-1
 ```
+
+Music takes an installed `yue2-3b` directory (its decoder is in `vae/`), the
+YuE2-3B snapshot with `YuE2-Vae` beside it, or the decoder
+snapshot as `--vae-model DIR` (needed for Hugging Face cache snapshots), and
+keeps the server's jobs under the evidence directory. Songs ask for at most 8 seconds,
+so the suite takes about a minute. Devlab downloads the decoder as the entry's
+`vae_asset`, passes it as `--vae-model`, and starts the entry's `serve`
+subcommand (`audio-generation`) where it differs from the service name.
 
 Image takes the complete Qwen-Image-2.1 or Turbo snapshot. `--image-suite smoke`
 (Devlab's PR tier) stops after discovery, OpenAI/sdapi parity, seeded replay, one
@@ -82,7 +94,8 @@ VoiceDesign model (fixed English voice instructions). Neither requires a clone.
 | --- | --- |
 | Embedding | The default three-request smoke check covers text, image, video, mixed video/audio/image input, malformed-video rejection and recovery. `--embedding-suite full` retains the text, image, audio and video HTTP suites: independent reference vectors, dimensions, normalization, encodings, batch ordering, concurrent requests, image/audio formats, multiple clips, audio/text/image interleaving, ignored unknown members, llama.cpp `content`/`embd_normalize`, invalid inputs, cancellation and recovery |
 | ASR | English transcript WER ≤ 0.15, exact greedy replay, JSON/text/verbose formats, complete SSE matching buffered output, concurrent speech/silence, ignored unknown fields, rejected options (including timestamps and logprobs), malformed WAV recovery, stream cancellation and subsequent valid inference |
-| Image | 512 × 512, 8 steps. `--image-suite smoke` keeps discovery, parity, replay, one reference edit, errors and recovery. OpenAI SDK generation equals sdapi `txt2img` pixel for pixel and replays; `cfg_scale` equals `guidance_scale`, and a negative prompt alone stays unguided on both APIs; `lora` defaults, `[]`, two adapters and repeated paths equal their OpenAI `loras`, with unknown and missing paths refused; `img2img` equals `image` + `strength`, including the 0.75 default strength and the init image's size; `batch_size` equals `n`; Open WebUI and SillyTavern request bodies; neither API reads the other's fields; sdapi `{"error"}` and OpenAI error shapes; discovery routes and recovery |
+| Image | 512 × 512, 8 steps. `--image-suite smoke` keeps discovery, parity, replay, one reference edit, errors and recovery. OpenAI SDK generation equals sdapi `txt2img` pixel for pixel and replays; `cfg_scale` equals `guidance_scale`, and a negative prompt alone stays unguided on both APIs; `lora` defaults, `[]`, two adapters and repeated paths equal their OpenAI `loras`, with unknown and missing paths refused; `img2img` equals `image` + `strength`, including the 0.75 default strength and the init image's size; an `img2img` mask equals the same OpenAI edit mask, inverted and replayed, keeps the start image above it (PSNR at least 30 dB) and refuses a mask of another size; `batch_size` equals `n`; Open WebUI and SillyTavern request bodies; neither API reads the other's fields; sdapi `{"error"}` and OpenAI error shapes; discovery routes and recovery |
+| Music | `gufo serve audio-generation` with the model's routes, fields, options and limits in `/v1/models`; 400s for unsupported, unknown, missing and out-of-range fields, undeclared and invalid `gufo` options and a blank score, 404s for unknown models and jobs; a plan-only job whose content is its score; a song from that score as 48 kHz stereo PCM16 within `duration`, non-silent and unclipped, that echoes the score; exact same-seed replay; deleting a running job stops it in the server log; the next job completes |
 | Rerank | The five rerank routes return the same scores, with the relevant passage first; a document scores the same bits alone, reordered or beside others; `top_n` with `return_documents`; `instruction` changes the score; an image part is 400 `unsupported_input`; an over-length pair is 400 `context_length_exceeded` and scores with `truncate`; another model ID is 404 `model_not_found`; recovery after the errors. |
 | TTS | Voice discovery, valid non-silent mono PCM16 audio at the sample rate of the server's WAV responses, two fixed texts with ASR WER ≤ 0.25, exact same-seed warm replay, WAV/PCM/SSE equality, different concurrent texts/seeds, ignored unknown fields, rejected inputs, stream cancellation and subsequent valid inference |
 
@@ -113,11 +126,14 @@ runner, toolchain, weights, settings and request histories. `service_phases.py`
 uses server-emitted request timings and work counters: ASR `Server-Timing`
 phases, TTS synthesis time and codec/audio work, image prompt encoding, denoising
 and VAE decoding with the size and step count (a first image, which loads the
-weights, and a warm replay), and embedding request duration
-and token/input counts. ASR and TTS arms also time each event of one WebSocket
-session: each transcript delta and the completion from the commit, and each
-sentence's start, binary audio frames and done from the `input.text` send
-(`websocket.jsonl` keeps the events). Other client latency and first-output
+weights, and a warm replay), the music runner's job telemetry (a plan-only
+score of at most 300 ABC tokens, then an 8-second song from that score and its
+warm replay: semantic, acoustic and decoder time with the score and token
+counts as work), and embedding request duration
+and token/input counts. ASR and TTS arms also time milestones of one WebSocket
+session: the first transcript delta and the completion from the commit, and
+each sentence's first audio frame and the session's end from the `input.text`
+send (`websocket.jsonl` keeps every event). Other client latency and first-output
 observations remain separate. Each request and phase retains every paired
 repeat at the existing 5% and 10-ms thresholds; mismatched work stays
 inconclusive. NPU models
@@ -159,6 +175,23 @@ workloads outside hosted model CI; retained phase times do not qualify speed.
 CPU evidence-refusal checks run with
 `python3 -m unittest discover -s tests/functional -p test_qwen_recovery.py`;
 they do not establish model correctness.
+
+Steering vectors (#1923) have a row-isolation check that owns its server. It
+writes random ablation and addition control vectors for the model's trunk,
+then requires toggled requests and concurrent pairs (stock beside steered,
+two steered requests, ablation beside addition) to reproduce each request's
+solo tokens and logprob bits, and steered requests to accept drafts when a
+drafter is loaded:
+
+```sh
+nix develop -c python3 tests/functional/steering_batches.py \
+  --output /tmp/steering-batches -- \
+  /path/to/production/gufo serve llm --model /path/to/model.gguf \
+  --speculative mtp
+```
+
+Run it for each steering engine (qwen4exp, Qwen3.8-27B, Inkling 2) when
+steering placement, adapter batching or the speculative paths change.
 
 Qwen 27B cancellation inside a prefill pass has a focused latency regression
 check. It disconnects both a cold prompt and a partially completed prompt,
@@ -303,7 +336,7 @@ paths. Inspect a plan locally without running Gufo:
 
 ```sh
 python3 tests/functional/impact.py --model flash-next-q4 \
-  src/models/qwen38_flash_next/continuation_adapter.cpp
+  src/families/qwen/qwen4exp_engine/continuation_adapter.cpp
 ```
 
 `--repo PATH --base SHA --head SHA` reads a Git diff instead. Renames retain both
@@ -342,12 +375,13 @@ Selections from separate paths are combined:
 
 | Changes | Automatic model coverage |
 | --- | --- |
-| Shared LLM behavior, cache, sampling | Every LLM: Flash-Next Q4/MTP, Qwen27 Q4/DFlash2, DeepSeek V4/DSpark |
-| Shared Qwen chat template or vision | Flash-Next Q4/MTP and Qwen27 Q4/DFlash2; DeepSeek V4 renders its own template, and hosted `openai_chat_test` covers the shared JSON-fallback tool parser |
-| Shared Qwen tokenizer or control tokens | Flash-Next Q4/MTP, Qwen27 Q4/DFlash2, the Qwen-Image representative and every TTS model |
+| Shared LLM behavior, cache, sampling | Every LLM: Flash-Next Q4/DFlash2, Qwen27 Q4/DFlash2; DeepSeek V4.1/DSpark on the full tier |
+| Shared Qwen chat template or vision | Flash-Next Q4/DFlash2 and Qwen27 Q4/DFlash2; DeepSeek V4.1 renders its own template, and hosted `openai_chat_test` covers the shared JSON-fallback tool parser |
+| Shared Qwen tokenizer or control tokens | Flash-Next Q4/DFlash2, Qwen27 Q4/DFlash2, the Qwen-Image representative and every TTS model |
 | Private Qwen27, Flash-Next or DeepSeek implementation | That model |
 | Embedding, ASR or TTS code | Every model in the category, NPU variants included |
 | Image generation code | Qwen-Image-2.1-Turbo smoke; both image models in the full tier |
+| YuE2 or the shared media jobs and audio-generation capability | YuE2-3B music suite |
 | Shared infrastructure or unmapped paths | Every model above |
 | Documentation or H3-only paths | No GPU job in this workflow |
 
@@ -358,18 +392,22 @@ A model's `suites` list in its `functional/devlab.json` limits Devlab to those
 suites at every tier; the report counts the others as out of scope. Qwen27 uses
 it to run only the suites its runtime changes (cache and checkpoints, batching
 and scheduling, DFlash2 with sampling, grammars and stops, vision); Flash-Next
-covers the shared Qwen protocol suites. DeepSeek V4's list keeps its runtime,
-cache, DSpark, template and native tool-call suites; the server-generic ones
-(validation, accounting, streaming events, schema shapes, shared-prefix and
-rotation cache logic) run on Flash-Next. So that DeepSeek fits one device,
-`long-context`, `tool-reasoning` and `cache-growth` run on Flash-Next and Qwen27
-only. Flash-Next has no list and runs every
-suite its profile takes.
+covers the shared Qwen protocol suites. DeepSeek V4.1's list keeps its runtime,
+cache, DSpark, template, vision and native tool-call suites; the server-generic
+ones (validation, accounting, streaming events, schema shapes, shared-prefix and
+rotation cache logic) run on Flash-Next. `tool-reasoning` runs on Flash-Next
+only, and `cache-growth` on Flash-Next and Qwen27. Flash-Next has no list and
+runs every suite its profile takes.
+
+A model with `"own_paths_on_pr": true` joins its category's shared-change plans
+only on the full tier; on PRs it runs when its own paths change. DeepSeek V4.1
+sets it: it streams experts from a 280 GiB model and takes the whole device.
 
 A model's `settings` map, keyed by configuration, overrides that
-configuration's server settings for the model. DeepSeek V4 runs `cache-bridge`
-with a 1 GiB `cache_ram_bytes`: its checkpoints are under 1/16 of the shared
-2 GiB budget, so that budget leaves the suite unqualified.
+configuration's server settings for the model. DeepSeek V4.1 runs `cache-bridge`
+with a 240 MiB `cache_ram_bytes`: its checkpoints are too small for the shared
+2 GiB budget to put the suite under pressure, so that budget leaves it
+unqualified.
 
 Embedding runs its text, image, audio and video suites; TTS covers Base,
 CustomVoice and VoiceDesign. Image generation uses Qwen-Image-2.1-Turbo with the
@@ -407,45 +445,65 @@ objects it reuses, and keeps its own; its artifact (`linux-devlab-<attempt>-chec
 carries only the executable and resolves its libraries from the shared runtime.
 
 The checked build also compiles a model's GPU tests when the plan selects them.
-A model's `devlab.json` fragment names its CTest labels, the rules that select
-them and the environment variables that point them at its pinned weights:
+A model's `devlab.json` fragment lists groups of CTest labels, each with the
+rules that select it and the environment variables that point its tests at the
+model's pinned weights:
 
 ```json
-{"ctest": {"labels": ["ds4"], "rules": ["private-deepseek", "gpu-test-bundles"],
-           "environment": {"GUFO_DEEPSEEK_V4_FLASH_MODEL": "target",
-                           "GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL": "draft"}}}
+{"store": "flash-next-q4",
+ "ctest": [{"labels": ["qwen4exp-kernels"], "rules": ["shared-qwen4exp"]},
+           {"labels": ["qwen38-flash-next-gpu"], "rules": ["private-flash-next"],
+            "environment": {"GUFO_MODELS_DIR": "store"}}]}
 ```
 
 `target` and `draft` name the model's target and draft files in its pinned
-assets; `asset` names the asset directory.
+assets; `asset` names the asset directory. `store` names a temporary models
+directory holding the model's `store` entry as `gufo model` installs it: links
+to the files of its target and drafter assets, where
+`tests/support/model_path.hpp` finds them. The directory stays outside the
+uploaded results.
 
-The plan selects them when a listed rule matches a changed path, and on every
-release (`full`) run. The core `gpu-test-bundles` rule owns the bundling and
-running code (`tools/ci/ctest_bundle.py`, `tests/support/source_path.hpp`,
-`tests/functional/devlab_run.py`) and lists every model with GPU tests; `ctest_labels` in the plan reaches the hosted build
+A group runs when one of its rules selected the model for a changed path
+(`unmapped-conservative-fallback` names the rule for unmapped paths), and on
+every release (`full`) run. A group with an empty `rules` list runs on release
+runs only; it holds the slow weight-backed tests, so a model's own PRs stay
+within a few minutes. A label two selected models carry runs once, on the
+first model in id order. The groups and their gating:
+
+| Label | Job | Rules |
+|---|---|---|
+| `core-gpu` | `flash-next-q4` | `shared-infrastructure`, `shared-text`, unmapped paths |
+| `qwen4exp-kernels` | `flash-next-q4`; `qwen27-q4` for the shared Qwen kernels | `shared-qwen4exp`; `shared-qwen-kernels` |
+| `<model>-gpu` | the model's job | the model's own rules (`private-qwen27`, `embedding`, ...) |
+| `qwen38-flash-next-gpu-slow`, `qwen27b-gpu-slow`, `deepseek41flash-gpu-slow` | the model's job | none: release runs only |
+
+Tests that always skip under CTest (they need command-line arguments or an
+adapter no store holds) carry no Devlab label.
+
+`ctest_label_s` in `devlab_costs.json` holds each label's measured seconds; a
+job's GPU-test share is the sum for its selected labels.
+
+`ctest_labels` in the plan reaches the hosted build
 (`tools/ci/linux-checked.nix`). `tools/ci/ctest_bundle.py` bundles each test of
 those labels whose command is an executable built in the tree, with its
 arguments, labels, timeout, skip code and environment from CTest. Tests that run
-an interpreter from the source tree (`ds4.dataset`) stay with the CPU checks; any
-other CTest property is refused at build time. Fixture files named by the tests'
+an interpreter from the source tree stay with the CPU checks; any other CTest
+property is refused at build time. Fixture files named by the tests'
 compile definitions are copied beside them; tests open them through
 `tests/support/source_path.hpp` (link `gufo_test_source_path`), which maps the
 compiled source root to the bundle's copy. On Devlab, the model's job runs the
 labels before its suites (`devlab_run.py --ctest-bundle`), one test at a time in
 CTest order, and reports each test; a failure fails the model's correctness, and
-skips (exit code 77) are listed. DeepSeek V4 Flash runs `ds4`: 22 tests, about
-29 minutes on gfx1151 with 128 GB, where `ds4.dspark` also runs its C8 x 16384
-replay (`ds4.layered_prefill` 9.3 min, `ds4.target` and `ds4.dspark` 6.4 min
-each). Its `ctest_s` in `devlab_costs.json` gives it a device of its own. Reproduce the Devlab step from a clean checkout (the
+skips (exit code 77) are listed. A model's `ctest_s` in `devlab_costs.json`
+sizes its GPU-test job. Reproduce the Devlab step from a clean checkout (the
 bundle never reads the source tree it was built from):
 
 ```sh
-nix build --impure --file tools/ci/linux-checked.nix --argstr labels ds4 -o result-checked
+nix build --impure --file tools/ci/linux-checked.nix --argstr labels qwen3-reranker-gpu -o result-checked
 python3 tools/ci/linux_artifact.py pack --package result-checked \
   --revision "$(git rev-parse HEAD)" --output bundle/checked
-python3 tools/ci/ctest_bundle.py run --bundle bundle/checked --label ds4 --output ds4-results \
-  --env GUFO_DEEPSEEK_V4_FLASH_MODEL=/models/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf \
-  --env GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL=/models/DeepSeek-V4-Flash-DSpark-support-0731.gguf
+python3 tools/ci/ctest_bundle.py run --bundle bundle/checked --label qwen3-reranker-gpu \
+  --output reranker-results --env GUFO_QWEN3_RERANKER_MODEL=/models/Qwen3-Reranker-0.6B
 ```
 
 The large Linux runtime is archived separately and cached under
@@ -483,8 +541,10 @@ The plan's `shards` split the work into GPU jobs, one device each:
   name, such as `"isolation": "cache-fill"`, share one server apart from the
   rest: they fill the RAM cache budget, which would refuse later suites'
   checkpoints.
-- A model fragment with `"max_jobs": 1` keeps all its work, GPU tests included,
-  on one device past the budget. DeepSeek V4 Flash uses it.
+- A model fragment with `"max_jobs": N` runs on at most N devices, since each
+  device fetches the model's weights: past the budget, its servers, timing arms
+  and GPU tests spread over N jobs, each piece on the least loaded job.
+  DeepSeek V4.1 Flash uses 2; `"max_jobs": 1` keeps a model on one device.
 - Each model's timing arms run once, on one device.
 - The workflow runs one `smoke` matrix job per shard (`devlab_run.py --shard`,
   `devlab_models.py --shard`). The report job merges each shard's newest attempt
@@ -610,7 +670,15 @@ only affected suites. Reuse matching baseline evidence; do not repeat the whole
 correctness matrix on main. A baseline must match the revision, harness,
 toolchain, weights, settings and preceding cache history.
 
-Use `deepseek4` for DeepSeek. For another model, such as one an extension
+To qualify a TP=2 pair, give `run.py` a command that starts rank 1 on the
+other host with the same arguments plus `--tp-rank 1 --tp-peer ...`, then
+`exec`s rank 0 with `--tp-rank 0 --tp-bind ...` in the foreground: the runner
+then talks to rank 0 and stops the pair through it. Give `--startup-timeout`
+enough time for the slower host's load, and mount `--cache-disk` paths on both
+hosts. Every suite runs unchanged against a pair
+([TP=2 reference](../../docs/internal/server.md#tp2-across-two-hosts)).
+
+Use `deepseek41` for DeepSeek V4.1. For another model, such as one an extension
 serves, use `provider`: `sampling-defaults` then expects the defaults the
 server reports in `/props`, in both thinking modes, and writes the thinking
 mode instead of a preset's default effort. Qwen-only assertions, such as the

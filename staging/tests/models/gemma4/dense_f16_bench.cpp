@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "staging/core/gemm/dense_f16_gemm.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "qfn_mmq.h"  // gufo_qwen38_flash_next_mmq (staging/core/mmq)
 #include "staging/tests/models/gemma4/hip_test.hpp"
 
 namespace gemm = gufo::core::hip::gemm;

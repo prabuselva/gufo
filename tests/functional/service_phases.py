@@ -24,7 +24,11 @@ IMAGE_STEPS = 8
 # The server loads image weights on the first request, not at startup.
 # A second prompt at the same size adds no phase the warm replay lacks.
 IMAGE_REQUESTS = {'short': 'First 512×512 image (loads weights)', 'repeat': 'Warm 512×512 replay'}
-# ASR and TTS also stream over WebSocket; each event is timed from the send it answers.
+# Music jobs: a bounded plan, an 8 s song from that score, and its warm replay.
+# Times come from the runner's job telemetry; the HTTP requests only queue and poll.
+MUSIC_REQUESTS = {'plan': 'Plan-only score (at most 300 ABC tokens)',
+                  'song': 'First 8 s song from that score', 'repeat': 'Warm replay of the song'}
+# ASR and TTS also stream over WebSocket; milestones are timed from the send they answer.
 WEBSOCKET = {'websocket': 'WebSocket events'}
 TTS_VOICES = {'base': 'narrator', 'custom': 'ryan', 'design': 'voice-design'}
 TTS_INSTRUCTIONS = 'A clear English voice speaking calmly and naturally.'
@@ -61,30 +65,27 @@ def npu_fallbacks(log_path):
 
 
 def websocket_metrics(events, reference):
-    """Milliseconds from `reference` to each ASR delta and completion, or to each TTS
-    sentence start, binary audio frame and done; cumulative, so a per-event cost shows
-    in every later phase."""
-    metrics, deltas, frames, sentence = {}, 0, {}, None
+    """Milliseconds from `reference` to an ASR transcript's first delta and completion, or
+    to each TTS sentence's first audio frame and the session's end. Cumulative, so a
+    per-token or per-frame cost still shows in the last phase; websocket.jsonl keeps
+    every event."""
+    metrics, sentence = {}, None
     for event in events:
         kind = event.get('type')
         if kind == ASR_DELTA:
-            deltas += 1
-            name = f'delta_{deltas}_ms'
+            name = 'first_delta_ms'
         elif kind == ASR_COMPLETED:
             name = 'completed_ms'
         elif kind == 'audio.start':
             sentence = event['event']['sentence_index']
-            name = f'start_{sentence}_ms'
+            continue
         elif kind == 'audio':
-            frames[sentence] = frames.get(sentence, 0) + 1
-            name = f'audio_{sentence}_{frames[sentence]}_ms'
-        elif kind == 'audio.done':
-            name = f'done_{event["event"]["sentence_index"]}_ms'
+            name = f'first_audio_{sentence}_ms'
         elif kind == 'session.done':
             name = 'session_done_ms'
         else:
             continue
-        metrics[name] = (event['time'] - reference) * 1000
+        metrics.setdefault(name, (event['time'] - reference) * 1000)
     return metrics
 
 
@@ -147,11 +148,13 @@ def websocket_row(model, root, audio_root, output):
         while not replies or replies[-1]['type'] != ASR_COMPLETED:
             replies.append(stream.receive()[0])
         types = [event['type'] for event in replies]
-        assert types[:2] == ['input_audio_buffer.committed', 'conversation.item.created'], types
-        assert len(types) > 3 and set(types[2:-1]) == {ASR_DELTA}, types
-        text = ''.join(event['event']['delta'] for event in replies[2:-1])
+        committed = types.index('input_audio_buffer.committed')
+        assert types[committed:committed + 2] == ['input_audio_buffer.committed', 'conversation.item.created'], types
+        deltas = [event for event in replies if event['type'] == ASR_DELTA]
+        assert deltas and set(types[:committed]) <= {ASR_DELTA} and set(types[committed + 2:-1]) <= {ASR_DELTA}, types
+        text = ''.join(event['event']['delta'] for event in deltas)
         assert text.strip() and text == replies[-1]['event']['transcript'], replies[-1]
-        work = {'deltas': len(types) - 3, 'text_sha256': hashlib.sha256(text.encode()).hexdigest()}
+        work = {'deltas': len(deltas), 'text_sha256': hashlib.sha256(text.encode()).hexdigest()}
     else:
         stream = Stream(root, '/v1/audio/speech/stream')
         config = {'type': 'session.config', 'model': 'phases', 'voice': TTS_VOICES[model['variant']],
@@ -186,6 +189,46 @@ def websocket_row(model, root, audio_root, output):
     return {'metrics': websocket_metrics(stream.events, reference), 'work': work}
 
 
+def music_job(evidence, url, label, body, timeout=600):
+    """Submit a music job, poll it to completion and return the finished job."""
+    status, data, _ = evidence.call(url + '/audio/music', label=label, json={'model': 'phases', **body})
+    assert status == 202, (status, data[:1000])
+    job_id = json.loads(data)['id']
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = evidence.json(f'{url}/audio/music/{job_id}', label=label + '-poll', method='GET')
+        if job['status'] in ('completed', 'failed', 'cancelled'):
+            assert job['status'] == 'completed', job
+            return job_id, job
+        time.sleep(.5)
+    raise AssertionError(f'{label}: job {job_id} did not finish in {timeout} s')
+
+
+def music_rows(evidence, url):
+    from music_service import LYRICS, SECONDS, SEED, STYLE
+    rows = {}
+    plan_id, job = music_job(evidence, url, 'plan', {'prompt': STYLE, 'lyrics': LYRICS, 'plan_only': True,
+                                                     'seed': SEED, 'gufo': {'abc_max_tokens': 300}})
+    telemetry = job['gufo']['telemetry']
+    rows['plan'] = {'metrics': {'server_ms': number(telemetry['total_ms'], 'total_ms'),
+                                'plan_ms': number(telemetry['plan_ms'], 'plan_ms')},
+                    'work': {'plan_tokens': telemetry['plan_tokens']}}
+    status, score, _ = evidence.call(f'{url}/audio/music/{plan_id}/score', label='plan-score', method='GET')
+    assert status == 200 and score.startswith(b'X:'), score[:200]
+    # A kernel change may plan another score; the song's work then differs and is not compared.
+    song = {'prompt': STYLE, 'lyrics': LYRICS, 'duration': SECONDS, 'seed': SEED,
+            'score': score.decode(), 'score_format': 'abc'}
+    for label in ('song', 'repeat'):
+        _, job = music_job(evidence, url, label, song)
+        telemetry = job['gufo']['telemetry']
+        rows[label] = {'metrics': {'server_ms': number(telemetry['total_ms'], 'total_ms'),
+                                   **{phase + '_ms': number(telemetry[phase + '_ms'], phase + '_ms')
+                                      for phase in ('semantic', 'acoustic', 'decode')}},
+                       'work': {'score_sha256': hashlib.sha256(score).hexdigest(),
+                                **{key: telemetry[key] for key in ('prefix_tokens', 'semantic_tokens')}}}
+    return rows
+
+
 def measure_arm(model_id, binary, assets, output, audio_root):
     from service_http import Evidence, audio_check
     output.mkdir(parents=True, exist_ok=False)
@@ -193,13 +236,18 @@ def measure_arm(model_id, binary, assets, output, audio_root):
     report = {'status': 'running', 'model': model_id}
     evidence = Evidence(output, report)
     launch = service_command(model_id, binary, assets, audio_root, 'phases')
+    if model['category'] == 'music':
+        launch += ['--root', str(output / 'jobs')]  # not the working directory
     server = Server(binary, None, output / 'server.log', launch)
     rows = {}
     try:
         server.start(600)
         startup = server.startup()
         url = f'http://127.0.0.1:{server.port}/v1'
-        for label in IMAGE_REQUESTS if model['category'] == 'image' else REQUESTS:
+        if model['category'] == 'music':
+            rows = music_rows(evidence, url)  # timed by the runner; no per-request log lines
+        labels = () if model['category'] == 'music' else IMAGE_REQUESTS if model['category'] == 'image' else REQUESTS
+        for label in labels:
             if model['category'] == 'embedding':
                 text = 'The river flows past the garden.' if label != 'second' else ' '.join(['river stone garden'] * 100)
                 payload = evidence.json(url + '/embeddings', label=label,
@@ -312,7 +360,7 @@ def summarize(arms):
         if not comparable and unsupported is None:
             diverged.append(label)
         for metric in by['head'][0]['requests'][label]['metrics']:
-            # Arms whose work differs may lack a per-event metric.
+            # Arms whose work differs may lack a metric.
             values = {side: [value(arm, lambda arm: arm['requests'][label]['metrics'].get(metric))
                              for arm in by[side]] for side in by}
             phase = {'group': label, 'key': label + '.' + metric, 'label': metric, **values}
@@ -389,7 +437,7 @@ def main():
                                            lambda: summarize(arms)[0], args.timing_checks)
     phases, diverged = summarize(arms)
     category = registry()['models'][args.model_id]['category']
-    requests = (IMAGE_REQUESTS if category == 'image'
+    requests = (IMAGE_REQUESTS if category == 'image' else MUSIC_REQUESTS if category == 'music'
                 else {**REQUESTS, **WEBSOCKET} if category in ('asr', 'tts') else REQUESTS)
     result = {'schema': 1, 'status': 'passed', 'model': args.model_id,
               'revisions': {'base': args.base_revision, 'head': args.head_revision},

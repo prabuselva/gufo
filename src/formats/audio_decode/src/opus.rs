@@ -67,6 +67,20 @@ impl Head {
         Some(Head { channels, pre_skip, input_rate, gain, streams, coupled, mapping })
     }
 
+    /// The header an MP4 Opus sample entry carries (`dOps`, Encapsulation
+    /// of Opus in ISO Base Media File Format, section 4.3.2) after the
+    /// `OpusHead` magic symphonia prepends: version 0 and big-endian fields.
+    pub fn parse_mp4(entry: &[u8]) -> Option<Self> {
+        if entry.len() < 19 || entry[8] != 0 {
+            return None;
+        }
+        let mut head = entry.to_vec();
+        head[10..12].reverse();
+        head[12..16].reverse();
+        head[16..18].reverse();
+        Self::parse(&head)
+    }
+
     /// 48 kHz samples per decoded sample: libsndfile decodes at the lowest
     /// Opus rate that is at least the input rate.
     pub fn rate_factor(&self) -> u32 {
@@ -91,9 +105,10 @@ const OPUS_SET_GAIN_REQUEST: c_int = 4034;
 // CMake links libopus into every binary through pkg-config. The attribute
 // links it into Cargo's own test binaries; MSVC would embed it as a
 // /DEFAULTLIB directive that the linker resolves by name only, so it is left
-// to CMake there.
+// to CMake there, except in this crate's test binary, whose LIB path names
+// vcpkg's opus.lib.
 #[allow(unsafe_code)]
-#[cfg_attr(not(target_env = "msvc"), link(name = "opus"))]
+#[cfg_attr(any(not(target_env = "msvc"), test), link(name = "opus"))]
 unsafe extern "C" {
     fn opus_multistream_decoder_create(
         fs: i32,

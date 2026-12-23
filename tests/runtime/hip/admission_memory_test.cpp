@@ -102,17 +102,23 @@ int main() {
          "several bits name no node, even on gfx1151");
   Expect(!DxgiNodeFromMask((1u << 31) | 1u, "gfx1100").has_value(),
          "the highest and lowest bits together name no node");
-  // A zero mask is node 0 on Strix Halo only.
+  // A zero mask is node 0 on the RDNA 3.5 APUs only.
   Expect(DxgiNodeFromMask(0, "gfx1151") == 0u,
          "a zero mask is node 0 on gfx1151");
   Expect(DxgiNodeFromMask(0, "gfx1151:sramecc+:xnack-") == 0u,
          "feature suffixes do not change the arch");
+  Expect(DxgiNodeFromMask(0, "gfx1150") == 0u,
+         "a zero mask is node 0 on gfx1150");
+  Expect(DxgiNodeFromMask(0, "gfx1150:sramecc+:xnack-") == 0u,
+         "gfx1150 feature suffixes do not change the arch");
   Expect(!DxgiNodeFromMask(0, "gfx1100").has_value(),
          "a zero mask on another arch names no node");
   Expect(!DxgiNodeFromMask(0, "gfx115").has_value(),
          "a zero mask on a shorter arch name names no node");
   Expect(!DxgiNodeFromMask(0, "gfx11510").has_value(),
          "a zero mask on a longer arch name names no node");
+  Expect(!DxgiNodeFromMask(0, "gfx11500:xnack-").has_value(),
+         "a longer gfx1150 name does not match");
   Expect(!DxgiNodeFromMask(0, "gfx11510:xnack-").has_value(),
          "feature suffixes do not make a longer arch name match");
   Expect(!DxgiNodeFromMask(0, "").has_value(),
@@ -157,6 +163,41 @@ int main() {
       }
     }
   }
+
+  // The expert cache's placement. A Strix Halo under Windows with 96 GiB of
+  // Variable Graphics Memory: 95.8 GiB dedicated, about 17 GiB of host RAM
+  // free; with the default 2 GiB, host RAM is the larger.
+  using gufo::hip::DedicatedFreeBytes;
+  using gufo::hip::PrefersDedicatedMemory;
+  Expect(PrefersDedicatedMemory(95 * kGiB, 17 * kGiB),
+         "a carve-out above the host's free RAM holds the cache");
+  Expect(!PrefersDedicatedMemory(2 * kGiB, 100 * kGiB),
+         "a small carve-out leaves the cache in host RAM");
+  Expect(!PrefersDedicatedMemory(17 * kGiB, 17 * kGiB),
+         "equal sizes leave the cache in host RAM");
+  Expect(!PrefersDedicatedMemory(0, 0), "an unknown carve-out never holds it");
+
+  // As measured there: HIP's 107.9 GiB heap is the 95.8 GiB carve-out plus
+  // 12.0 GiB of host RAM, which allocations take only once the carve-out is
+  // full.
+  constexpr std::uint64_t kTotal = 115822067712;
+  constexpr std::uint64_t kDedicated = 102895403008;
+  constexpr std::uint64_t kShared = kTotal - kDedicated;
+  Expect(DedicatedFreeBytes(kTotal, kTotal, kDedicated) == kDedicated,
+         "an empty heap leaves the whole carve-out");
+  Expect(DedicatedFreeBytes(29745573888, kTotal, kDedicated) ==
+             29745573888 - kShared,
+         "the shared part is not dedicated memory");
+  Expect(DedicatedFreeBytes(kShared, kTotal, kDedicated) == 0,
+         "a full carve-out leaves nothing");
+  Expect(DedicatedFreeBytes(kShared - 1, kTotal, kDedicated) == 0,
+         "an overdrawn carve-out must not wrap around");
+  Expect(DedicatedFreeBytes(8 * kGiB, 16 * kGiB, 0) == 8 * kGiB,
+         "without a dedicated size HIP's free bytes stand");
+  Expect(DedicatedFreeBytes(8 * kGiB, 16 * kGiB, 24 * kGiB) == 8 * kGiB,
+         "a dedicated size covering the heap leaves HIP's free bytes");
+  Expect(DedicatedFreeBytes(kMax, kMax, kMax - 1) == kMax - 1,
+         "large figures do not overflow");
 
   std::cout << "Admission memory checks passed.\n";
 }

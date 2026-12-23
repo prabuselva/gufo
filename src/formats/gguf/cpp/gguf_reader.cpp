@@ -303,7 +303,8 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
   auto combined = std::unique_ptr<GgufReader>(new GgufReader());
   combined->version_ = shards[0]->version_;
   combined->alignment_ = shards[0]->alignment_;
-  combined->metadata_ = shards[0]->metadata_;
+  // The combined reader takes the descriptors and keeps their mappings alive.
+  combined->metadata_ = std::move(shards[0]->metadata_);
   std::size_t actual_count = 0;
   for (const auto& shard : shards) {
     if (shard->tensors_.size() >
@@ -324,20 +325,21 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
       static_cast<std::size_t>(*total_tensor_count));
   combined->mapped_regions_.reserve(split_count);
 
-  for (const auto& shard : shards) {
+  for (auto& shard : shards) {
     combined->mapped_regions_.push_back({shard->data_, shard->size_,
                                          shard->mapping_.PlatformHandle(),
                                          shard->source_path_});
-    for (const auto& tensor : shard->tensors_) {
-      if (combined->tensor_index_.contains(tensor.name)) {
+    for (auto& tensor : shard->tensors_) {
+      if (!combined->tensor_index_
+               .try_emplace(tensor.name, combined->tensors_.size())
+               .second) {
         if (error_msg != nullptr) {
           *error_msg = "Duplicate tensor across split GGUF shards: " +
                        std::string(tensor.name);
         }
         return nullptr;
       }
-      combined->tensor_index_[tensor.name] = combined->tensors_.size();
-      combined->tensors_.push_back(tensor);
+      combined->tensors_.push_back(std::move(tensor));
     }
   }
 
@@ -348,6 +350,13 @@ std::unique_ptr<GgufReader> GgufReader::OpenSplitFileSet(
                    std::to_string(combined->tensors_.size());
     }
     return nullptr;
+  }
+
+  // Keep the shard allocations through the merge, then release the empty
+  // descriptors and indexes before returning the combined reader.
+  for (auto& shard : shards) {
+    decltype(shard->tensors_){}.swap(shard->tensors_);
+    decltype(shard->tensor_index_){}.swap(shard->tensor_index_);
   }
 
   combined->shards_ = std::move(shards);
@@ -398,7 +407,10 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
   // Bound host-side descriptor allocations independently of mapped weight
   // size, charging what this reader's descriptors take.
   const GufoGgufLimits limits{
-      .descriptor_budget = kDescriptorBudget,
+      .descriptor_budget =
+          options.descriptor_allowance
+              ? std::min(kDescriptorBudget, *options.descriptor_allowance)
+              : kDescriptorBudget,
       .metadata_entry_bytes = sizeof(GgufMetadataValue) + 64,
       .tensor_entry_bytes = sizeof(GgufTensorInfo) + 128,
       .string_item_bytes = sizeof(std::string_view),
@@ -479,6 +491,16 @@ bool GgufReader::ParseHeaders(std::string* error_msg, GgufOpenOptions options) {
     case GUFO_GGUF_COMPLETE:
       version_ = header.version;
       alignment_ = header.alignment;
+      if (options.single_file && FindMetadata("split.count") &&
+          GetMetadataUint32("split.count").value_or(UINT32_MAX) > 1) {
+        if (error_msg)
+          *error_msg = "expected one GGUF file (invalid or split declaration)";
+        return false;
+      }
+      // Only an accepted header consumes the shared allowance, including
+      // when a split sibling fails to open afterwards.
+      if (options.descriptor_allowance)
+        *options.descriptor_allowance -= header.descriptor_bytes;
       return true;
     case GUFO_GGUF_REJECTED:
       return false;
@@ -700,6 +722,9 @@ std::size_t QuantizedRowBytes(GgmlType type, std::size_t elements) noexcept {
       break;
     case GgmlType::kIQ4_NL:
       block_bytes = 18;
+      break;
+    case GgmlType::kMXFP4:
+      block_bytes = 17;
       break;
     case GgmlType::kIQ4_XS:
       block_bytes = 136;

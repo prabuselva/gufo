@@ -27,17 +27,20 @@ class GenerateInfrastructureTest(unittest.TestCase):
         manifests = GEN.load_manifests(ROOT)
         names = [m["name"] for m in manifests]
         expected = [
-            "deepseek_v4_flash",
+            "deepseek41flash",
             "embedding_gemma2",
             "inkling2",
             "loom",
             "minimax_h3",
+            "nemochonk_nano",
             "qwen",
             "qwen38_flash_next",
             "qwen3_asr",
             "qwen3_reranker",
             "qwen3_tts",
+            "qwen4_35b_a3b",
             "qwen_image_21",
+            "yue2",
         ]
         self.assertEqual(names, sorted(expected))
 
@@ -139,9 +142,8 @@ class GenerateInfrastructureTest(unittest.TestCase):
                     "guide": "docs/models/full-model.md",
                 },
                 "tests": [
-                    {"target": "full_test", "check_pr": True},
-                    {"target": "full_custom", "ctest": "^custom.*", "check_pr": True},
-                    {"target": "full_ignored", "check_pr": False},
+                    {"target": "full_test", "ctest": "full_test"},
+                    {"target": "full_custom", "ctest": "^custom.*"},
                 ],
                 "runtime_libraries": ["libfull.so"],
                 "production_paths": ["src/models/full_model/runtime.cpp"],
@@ -157,6 +159,13 @@ class GenerateInfrastructureTest(unittest.TestCase):
                 "<!-- BEGIN GENERATED MODEL TABLE -->\n"
                 "old\n"
                 "<!-- END GENERATED MODEL TABLE -->\n",
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "<!-- BEGIN GENERATED README MODELS -->\n"
+                "| Model | Class | Memory |\n| --- | --- | ---: |\n"
+                "| [M1](docs/models/m1.md) | Small | |\n"
+                "<!-- END GENERATED README MODELS -->\n",
                 encoding="utf-8",
             )
             (root / "tools/ci").mkdir(parents=True)
@@ -175,25 +184,6 @@ class GenerateInfrastructureTest(unittest.TestCase):
                 "    # END GENERATED VENDORED PATHS\n",
                 encoding="utf-8",
             )
-            (root / "cmake").mkdir(parents=True)
-            (root / "cmake/Checks.cmake").write_text(
-                "# cmake\n"
-                "  # BEGIN GENERATED MODEL PR TARGETS\n"
-                "old\n"
-                "  # END GENERATED MODEL PR TARGETS\n"
-                "# BEGIN GENERATED MODEL CTEST OVERRIDES\n"
-                "old\n"
-                "# END GENERATED MODEL CTEST OVERRIDES\n",
-                encoding="utf-8",
-            )
-
-            # Generate Checks.cmake
-            checks_cmake = GEN.generate_checks_cmake(root, manifests)
-            self.assertIn("full_test", checks_cmake)
-            self.assertIn("full_custom", checks_cmake)
-            self.assertNotIn("full_ignored", checks_cmake)
-            self.assertIn("list(REMOVE_ITEM gufo_pr_tests\n  full_custom)", checks_cmake)
-            self.assertIn('list(APPEND gufo_pr_tests\n  "^custom.*")', checks_cmake)
 
             # Generate check-docs.py
             docs_py = GEN.generate_check_docs(root, manifests)
@@ -202,7 +192,7 @@ class GenerateInfrastructureTest(unittest.TestCase):
 
             # Generate README.md
             readme = GEN.generate_models_readme(root, manifests)
-            self.assertIn("| Full Model | SafeTensors | [Usage](full-model.md) |", readme)
+            self.assertIn("| Full Model | Other | SafeTensors | [Usage](full-model.md) |", readme)
 
     def test_drift_detection_detects_changes(self):
         """Simulate drift in a managed file and verify check_targets flags it."""
@@ -230,6 +220,13 @@ class GenerateInfrastructureTest(unittest.TestCase):
                 "# Models\n<!-- BEGIN GENERATED MODEL TABLE -->\n<!-- END GENERATED MODEL TABLE -->\n",
                 encoding="utf-8",
             )
+            (root / "README.md").write_text(
+                "<!-- BEGIN GENERATED README MODELS -->\n"
+                "| Model | Class | Memory |\n| --- | --- | ---: |\n"
+                "| [M1](docs/models/m1.md) | Small | |\n"
+                "<!-- END GENERATED README MODELS -->\n",
+                encoding="utf-8",
+            )
             (root / "tools/ci").mkdir(parents=True)
             (root / "tools/ci/check-docs.py").write_text(
                 "    # BEGIN GENERATED MODEL DOCS\n    # END GENERATED MODEL DOCS\n",
@@ -237,12 +234,6 @@ class GenerateInfrastructureTest(unittest.TestCase):
             )
             (root / "tools/ci/check-format.py").write_text(
                 "    # BEGIN GENERATED VENDORED PATHS\n    # END GENERATED VENDORED PATHS\n",
-                encoding="utf-8",
-            )
-            (root / "cmake").mkdir(parents=True)
-            (root / "cmake/Checks.cmake").write_text(
-                "  # BEGIN GENERATED MODEL PR TARGETS\n  # END GENERATED MODEL PR TARGETS\n"
-                "# BEGIN GENERATED MODEL CTEST OVERRIDES\n# END GENERATED MODEL CTEST OVERRIDES\n",
                 encoding="utf-8",
             )
             (root / "tests/functional").mkdir(parents=True)

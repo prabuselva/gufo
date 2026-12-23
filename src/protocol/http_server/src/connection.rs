@@ -17,14 +17,15 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Sleep;
 
 use crate::bridge::{GufoHttpCancel, GufoHttpResponder, ResponseBody, StreamAbortError};
-use crate::platform::format_peer_addr;
+use crate::forwarded::client_addr;
+use crate::listener::LivenessCallback;
 use crate::{GufoHttpHeaderView, GufoHttpRequestView, GufoHttpSliceView};
 
 /// A request body that stops arriving, or a client that stops reading its
@@ -95,11 +96,11 @@ impl ConnectionTracker {
                 .filter_map(|(&id, c)| c.parked_since.map(|t| (id, t)))
                 .min_by_key(|&(_, t)| t)
                 .map(|(id, _)| id);
-            if let Some(id) = oldest_id {
-                if let Some(entry) = guard.get_mut(&id) {
-                    entry.parked_since = None;
-                    entry.evict.notify_one();
-                }
+            if let Some(id) = oldest_id
+                && let Some(entry) = guard.get_mut(&id)
+            {
+                entry.parked_since = None;
+                entry.evict.notify_one();
             }
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -117,21 +118,21 @@ impl ConnectionTracker {
     }
 
     fn set_state(&self, id: usize, serving: bool, parked: bool) {
-        if let Ok(mut guard) = self.conns.lock() {
-            if let Some(entry) = guard.get_mut(&id) {
-                entry.serving = serving;
-                entry.parked_since = parked.then(Instant::now);
-                entry.waiting_since = None;
-            }
+        if let Ok(mut guard) = self.conns.lock()
+            && let Some(entry) = guard.get_mut(&id)
+        {
+            entry.serving = serving;
+            entry.parked_since = parked.then(Instant::now);
+            entry.waiting_since = None;
         }
     }
 
     /// The connection holds its slot while the next request head arrives.
     fn set_waiting(&self, id: usize) {
-        if let Ok(mut guard) = self.conns.lock() {
-            if let Some(entry) = guard.get_mut(&id) {
-                entry.waiting_since = Some(Instant::now());
-            }
+        if let Ok(mut guard) = self.conns.lock()
+            && let Some(entry) = guard.get_mut(&id)
+        {
+            entry.waiting_since = Some(Instant::now());
         }
     }
 
@@ -280,7 +281,9 @@ impl Body for ConnectionBody {
 }
 
 /// Writes an immediate 503 overloaded response and closes the socket when
-/// `max_connections` is reached.
+/// `max_connections` is reached. The only answer this file still composes: a
+/// health poll is answered by the application, through `LivenessCallback`, so
+/// its headers cannot drift from the dispatched route's.
 pub(crate) async fn reject_overloaded(mut stream: TcpStream) {
     let body = r#"{"error":{"message":"connection limit reached","type":"server_error","code":"overloaded"}}"#;
     let resp = format!(
@@ -290,6 +293,183 @@ pub(crate) async fn reject_overloaded(mut stream: TcpStream) {
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.shutdown().await;
+}
+
+/// The routes a supervisor polls to decide whether the process is alive, and
+/// the only ones answerable outside the request pipeline: readiness reads C++
+/// service state that only the handler can see.
+const LIVENESS_PATHS: [&str; 4] = ["/", "/health", "/v1/health", "/healthz"];
+
+/// A request line that has not begun within this long marks a connection that
+/// is not going to ask anything, so it is refused and closed like any other
+/// overflow. The bound covers only the wait for that line. Writing the answer
+/// cannot hang the way a long response could: it is at most
+/// `LIVENESS_REPLY_MAX` bytes, so it lands in the socket buffer even for a
+/// client that never reads, and `write_all` returns.
+const LIVENESS_HEAD_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bytes read while looking for the request line. A health poll's is far
+/// shorter; a connection that needs more is not one we answer here.
+const LIVENESS_HEAD_LIMIT: usize = 1024;
+
+/// Bytes offered to the application for one health answer, mirroring
+/// `GUFO_HTTP_LIVENESS_REPLY_MAX` in `include/gufo/http_server.h` - the two
+/// numbers move together. Today's largest reply, the device-lost 503 with its
+/// CORS headers, is near 390 bytes, so "it did not fit" is unreachable in
+/// practice; were it ever to happen the poll is closed unanswered rather than
+/// sent a truncated answer.
+const LIVENESS_REPLY_MAX: usize = 1024;
+
+/// How many connections the accept loop may hold outside the tracker while it
+/// decides which of them are health polls. Bounded so that connections which
+/// arrive and go nowhere cannot pin sockets, and so `run` still drains
+/// promptly at shutdown.
+const MAX_LIVENESS_PROBES: usize = 8;
+
+/// Counts the connections being answered outside the tracker, so an
+/// unadmitted flood stays bounded. Kept apart from `ConnectionTracker`: a
+/// probe never occupies a request lane, which is the whole point.
+#[derive(Default)]
+pub(crate) struct LivenessProbes {
+    held: Mutex<usize>,
+}
+
+/// A held probe slot, released once its connection has been answered.
+pub(crate) struct LivenessProbeSlot {
+    probes: Arc<LivenessProbes>,
+}
+
+impl LivenessProbes {
+    /// Takes a probe slot, or `None` when they are all held; a connection that
+    /// finds none gets the ordinary overloaded refusal. Only the accept loop
+    /// acquires, so the count it publishes can only be lowered concurrently.
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<LivenessProbeSlot> {
+        let mut held = self.held.lock().ok()?;
+        if *held >= MAX_LIVENESS_PROBES {
+            return None;
+        }
+        *held += 1;
+        Some(LivenessProbeSlot { probes: Arc::clone(self) })
+    }
+
+    /// Whether every probe has been answered, so shutdown waits for them the
+    /// way it waits for tracked connections: no device-loss hook may outlive
+    /// `run`.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.held.lock().is_ok_and(|held| *held == 0)
+    }
+}
+
+impl Drop for LivenessProbeSlot {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.probes.held.lock() {
+            *held -= 1;
+        }
+    }
+}
+
+/// Answers a connection the tracker refused. Liveness is settled outside the
+/// request lanes because a poller that reads the 503 as "down" restarts a
+/// server that is serving correctly, which is the same reason `loading.rs`
+/// answers pollers during a model load. Anything that is not a health poll
+/// keeps the refusal it gets today. `_slot` is held for the whole exchange,
+/// which is what bounds how many connections are answered here at once.
+#[allow(unsafe_code)]
+pub(crate) async fn serve_liveness_probe(
+    mut stream: TcpStream,
+    liveness: Option<Arc<LivenessCallback>>,
+    _slot: LivenessProbeSlot,
+) {
+    // With no callback there is no answer to ask for, so this is an ordinary
+    // overflow: refuse without reading anything, exactly as before liveness
+    // had a path of its own, and never invent an answer here.
+    let Some(liveness) = liveness else {
+        reject_overloaded(stream).await;
+        return;
+    };
+    // A head that never arrives is a refusal, not a silence: falling through
+    // keeps the byte-identical 503 a client that connects and says nothing
+    // gets today.
+    let head = tokio::time::timeout(LIVENESS_HEAD_TIMEOUT, read_head(&mut stream))
+        .await
+        .unwrap_or_default();
+    if !is_liveness_head(&head) {
+        reject_overloaded(stream).await;
+        return;
+    }
+    // The application composes the whole reply in the one function the
+    // dispatched `/health` route uses, headers included, and these bytes are
+    // what reaches the poller: a saturated server cannot then answer a poller
+    // differently from an idle one. Loss is still consulted, inside that
+    // function, by the call that fires the shutdown hook. An answer of none -
+    // or a length that cannot fit the buffer - closes the poll unanswered,
+    // because the overloaded refusal on `/health` is the failure this path
+    // exists to prevent.
+    let mut reply = [0u8; LIVENESS_REPLY_MAX];
+    // SAFETY: the callee is `gufo::server`'s health answer, which writes at
+    // most the `buf_len` it is handed and retains no pointer to it - the
+    // buffer is stack-local here and lives for the whole call, which ends
+    // before the bytes are written out below.
+    if let Some(answer) = unsafe { liveness.answer(&mut reply) } {
+        let _ = stream.write_all(answer).await;
+    }
+    let _ = stream.shutdown().await;
+}
+
+/// The request line, once it has arrived whole. One empty line ahead of it is
+/// skipped, which is all the pipeline skips (RFC 9112, and
+/// `docs/internal/server.md`); a head leading with a second one yields an empty
+/// line, which matches no health path and so keeps the refusal - the same
+/// reading `src/protocol/http/src/request.rs` gives it.
+fn request_line(head: &[u8]) -> Option<&[u8]> {
+    let head = match head {
+        [b'\r', b'\n', rest @ ..] | [b'\n', rest @ ..] => rest,
+        rest => rest,
+    };
+    let end = head.iter().position(|byte| *byte == b'\n')?;
+    Some(&head[..end])
+}
+
+/// Reads until the request line is whole: it may arrive split across segments,
+/// which is how the loading responder's test sends a head during a model load.
+async fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 256];
+    while request_line(&head).is_none() && head.len() < LIVENESS_HEAD_LIMIT {
+        let Ok(read) = stream.read(&mut buf).await else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..read]);
+    }
+    head
+}
+
+/// Whether the request line is a health poll, with no tolerance the C++ handler
+/// does not also show: GET, origin-form path, query ignored, version required.
+/// Origin form is pinned by the path list itself, every entry of which begins
+/// with `/`, so an absolute-form target - which the parser refuses - matches
+/// none of them and this lane cannot become an alternative router.
+/// Reading no further than this line is what keeps an unread body out of the
+/// connection, and a poll misread here still gets the refusal it gets today.
+fn is_liveness_head(head: &[u8]) -> bool {
+    let Some(raw) = request_line(head) else {
+        return false;
+    };
+    let Ok(line) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let mut fields = line.split(' ');
+    if fields.next() != Some("GET") {
+        return false;
+    }
+    let (Some(target), Some(version)) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    let path = target.split('?').next().unwrap_or("");
+    version.starts_with("HTTP/") && LIVENESS_PATHS.contains(&path)
 }
 
 pub(crate) struct ConnectionContext {
@@ -342,10 +522,10 @@ impl AsyncRead for TrackedStream {
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &res {
             let newly_read = &buf.filled()[before..];
-            if let Some(pos) = newly_read.windows(4).position(|w| w == b"\r\n\r\n") {
-                if pos + 4 < newly_read.len() {
-                    self.pipelined.store(true, Ordering::Release);
-                }
+            if let Some(pos) = newly_read.windows(4).position(|w| w == b"\r\n\r\n")
+                && pos + 4 < newly_read.len()
+            {
+                self.pipelined.store(true, Ordering::Release);
             }
         }
         res
@@ -391,7 +571,8 @@ pub(crate) async fn serve_connection(
 ) {
     let ConnectionContext { slot, evict, mut shutdown, options, runtime } = ctx;
     let _ = stream.set_nodelay(true);
-    let peer_str = peer_addr.map(format_peer_addr).unwrap_or_else(|| "anonymous".to_string());
+    // The client is chosen per request: a local proxy names each one it serves.
+    let peer_ip = peer_addr.map(|addr| addr.ip());
     let served_count = Arc::new(AtomicUsize::new(0));
     let pipelined = Arc::new(AtomicBool::new(false));
 
@@ -417,7 +598,6 @@ pub(crate) async fn serve_connection(
     let runtime_svc = runtime.clone();
     let shutdown_svc = shutdown.clone();
     let served_svc = Arc::clone(&served_count);
-    let peer_svc = Arc::new(peer_str);
     let pipelined_svc = Arc::clone(&pipelined);
 
     let service = service_fn(move |req: Request<Incoming>| {
@@ -426,7 +606,6 @@ pub(crate) async fn serve_connection(
         let runtime = runtime_svc.clone();
         let shutdown = shutdown_svc.clone();
         let served = Arc::clone(&served_svc);
-        let peer = Arc::clone(&peer_svc);
         let pipelined = Arc::clone(&pipelined_svc);
         async move {
             slot.mark_serving();
@@ -439,7 +618,7 @@ pub(crate) async fn serve_connection(
                 || req.headers().contains_key(http::header::TRANSFER_ENCODING);
             let resp = handle_hyper_request(
                 req,
-                &peer,
+                peer_ip,
                 force_close,
                 &options,
                 &runtime,
@@ -494,14 +673,14 @@ pub(crate) async fn serve_connection(
 }
 
 struct CancelOnDrop {
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<GufoHttpCancel>,
     armed: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::Release);
+            self.cancel.cancel();
         }
     }
 }
@@ -576,7 +755,7 @@ async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, u16> {
 
 async fn handle_hyper_request(
     mut req: Request<Incoming>,
-    peer_addr: &str,
+    peer_ip: Option<std::net::IpAddr>,
     force_close: bool,
     options: &ConnectionOptions,
     runtime: &Handle,
@@ -603,6 +782,8 @@ async fn handle_hyper_request(
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
         .collect();
+    let client = peer_ip
+        .map_or_else(|| "anonymous".to_string(), |ip| client_addr(ip, req.headers()).to_string());
 
     let body_bytes = if rejection.is_some() || is_upgrade {
         Bytes::new()
@@ -618,11 +799,10 @@ async fn handle_hyper_request(
     // Unread or partial body bytes cannot be followed by another request.
     let force_close = force_close || rejection.is_some();
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(GufoHttpCancel::default());
     let mut cancel_guard = CancelOnDrop { cancel: Arc::clone(&cancel), armed: true };
     let (resp_tx, resp_rx) = oneshot::channel();
     let handler = Arc::clone(&options.handler);
-    let peer = peer_addr.to_string();
     let rt_handle = runtime.clone();
     let sse_interval = options.sse_heartbeat_interval;
     let cancel_for_handler = Arc::clone(&cancel);
@@ -643,7 +823,6 @@ async fn handle_hyper_request(
                 },
             })
             .collect();
-        let mut cancel_token = GufoHttpCancel::new(Arc::clone(&cancel_for_handler));
         let req_view = GufoHttpRequestView {
             method: GufoHttpSliceView {
                 data: method.as_ptr(),
@@ -667,12 +846,12 @@ async fn handle_hyper_request(
                 header_views.as_ptr()
             },
             headers_len: header_views.len(),
-            peer_addr: GufoHttpSliceView {
-                data: peer.as_ptr(),
-                len: peer.len(),
+            client_addr: GufoHttpSliceView {
+                data: client.as_ptr(),
+                len: client.len(),
             },
             http11: i32::from(http11),
-            cancel: &mut cancel_token as *mut GufoHttpCancel,
+            cancel: Arc::as_ptr(&cancel_for_handler),
             rejection: rejection.map_or(0, i32::from),
         };
         let mut responder = GufoHttpResponder::new(
@@ -758,5 +937,118 @@ mod tests {
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         drop(client);
+    }
+
+    /// Stands in for the application: `context` selects whether it composes an
+    /// answer or reports none.
+    #[allow(unsafe_code)]
+    extern "C" fn compose(context: *mut c_void, buf: *mut u8, buf_len: usize) -> usize {
+        if context as usize != 0 {
+            return 0;
+        }
+        let answer: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        if answer.len() > buf_len {
+            return 0;
+        }
+        // SAFETY: the caller guarantees `buf` addresses `buf_len` writable
+        // bytes, and `answer.len()` was just checked against `buf_len`.
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), buf, answer.len()) };
+        answer.len()
+    }
+
+    /// Polls a probe connection that sent `request`, with the given callback,
+    /// and returns every byte the transport wrote before it closed.
+    async fn probe_sent(request: &[u8], liveness: Option<LivenessCallback>) -> Vec<u8> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mut client =
+            TcpStream::connect(listener.local_addr().expect("address")).await.expect("connect");
+        client.write_all(request).await.expect("send head");
+        let (server, _) = listener.accept().await.expect("accept");
+        let probes = Arc::new(LivenessProbes::default());
+        let slot = probes.try_acquire().expect("a probe slot");
+        serve_liveness_probe(server, liveness.map(Arc::new), slot).await;
+        let mut written = Vec::new();
+        client.read_to_end(&mut written).await.expect("read the answer");
+        written
+    }
+
+    /// The health poll every other case here stands in for.
+    const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\n\r\n";
+
+    /// Asserts the bytes are the ordinary overloaded refusal, unchanged.
+    fn assert_refusal(written: &[u8]) {
+        let refusal = String::from_utf8_lossy(written);
+        assert!(refusal.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(refusal.contains("Retry-After: 1\r\n"));
+        assert!(refusal.ends_with("\"code\":\"overloaded\"}}"));
+    }
+
+    #[tokio::test]
+    async fn the_probe_writes_the_answer_it_was_given_and_nothing_else() {
+        let written = probe_sent(HEALTH, Some(LivenessCallback { func: compose, ctx: 0 })).await;
+        assert_eq!(written, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".as_slice());
+    }
+
+    #[tokio::test]
+    async fn a_probe_with_no_answer_is_closed_unanswered() {
+        // Not the overloaded refusal: that is the very reading of "down" this
+        // path exists to remove.
+        let written = probe_sent(HEALTH, Some(LivenessCallback { func: compose, ctx: 1 })).await;
+        assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_probe_with_no_callback_keeps_the_overloaded_refusal() {
+        let written = probe_sent(HEALTH, None).await;
+        assert_refusal(&written);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_sends_nothing_is_refused_after_the_head_timeout() {
+        // The wait for a request line is the one thing this lane adds to an
+        // overflow connection, so its expiry is pinned: same bytes, up to 500
+        // ms later, and the call returns rather than hanging.
+        let started = std::time::Instant::now();
+        let written = probe_sent(b"", Some(LivenessCallback { func: compose, ctx: 0 })).await;
+        assert_refusal(&written);
+        assert!(started.elapsed() >= LIVENESS_HEAD_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_not_a_health_poll_is_refused_even_with_a_callback() {
+        // The assertion that nothing but a health poll is answerable off this
+        // lane: a callback configured is not permission to answer anything else.
+        let written = probe_sent(
+            b"GET /v1/models HTTP/1.1\r\n\r\n",
+            Some(LivenessCallback { func: compose, ctx: 0 }),
+        )
+        .await;
+        assert_refusal(&written);
+    }
+
+    #[tokio::test]
+    async fn a_head_the_parser_refuses_is_refused_here_too() {
+        // Two empty lines ahead of the request line, and an absolute-form
+        // target: `src/protocol/http/src/request.rs` declares both malformed,
+        // so a saturated server must not answer either one 200.
+        let blanks = probe_sent(
+            b"\r\n\r\nGET /health HTTP/1.1\r\n\r\n",
+            Some(LivenessCallback { func: compose, ctx: 0 }),
+        )
+        .await;
+        assert_refusal(&blanks);
+        let absolute = probe_sent(
+            b"GET http://h/health HTTP/1.1\r\n\r\n",
+            Some(LivenessCallback { func: compose, ctx: 0 }),
+        )
+        .await;
+        assert_refusal(&absolute);
+        // One empty line stays acceptable, because the pipeline accepts it.
+        let one_blank = probe_sent(
+            b"\r\nGET /health HTTP/1.1\r\n\r\n",
+            Some(LivenessCallback { func: compose, ctx: 0 }),
+        )
+        .await;
+        assert!(one_blank.starts_with(b"HTTP/1.1 200 OK\r\n"));
     }
 }

@@ -52,7 +52,6 @@ fn decode(api: i32, body: &[u8]) -> GufoChatDecode {
     };
     let defaults = GufoChatDefaults {
         model_id: GufoChatBytes { data: b"m".as_ptr(), len: 1 },
-        require_model: 1,
         reasoning: GufoChatReasoning {
             enabled: -1,
             effort: -1,
@@ -63,6 +62,7 @@ fn decode(api: i32, body: &[u8]) -> GufoChatDecode {
         tool_names: std::ptr::null(),
         tool_name_count: 0,
         tool_choice: 0,
+        lora_count: 0,
     };
     // SAFETY: every pointer is valid for the call; the callbacks ignore the
     // null context.

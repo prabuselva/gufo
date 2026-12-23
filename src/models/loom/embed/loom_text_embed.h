@@ -26,7 +26,7 @@ extern "C" {
 // packages must be built for it (their llm_config.json "sdk": {"hrx_loom":
 // ...}). ../runtime.cmake (which checks this) and
 // .devops/nix/hrx/loom-runtime.nix pin the same release.
-#define LOOM_TEXT_EMBED_HRX_LOOM "0.2.0"
+#define LOOM_TEXT_EMBED_HRX_LOOM "0.3.0"
 
 typedef struct loom_text_embed_t loom_text_embed_t;
 typedef struct loom_text_embed_request_t loom_text_embed_request_t;
@@ -101,6 +101,10 @@ int loom_text_embed_row_prefill_request(loom_text_embed_t* embed, uint32_t row,
 // and closes reasoning. tools then parses the withheld tool calls into a JSON
 // array of {"id","type":"function","function":{"name","arguments"}}
 // (truncated: the output hit its token limit; an unfinished call is dropped).
+// The parse runs once: when *out_size exceeds capacity nothing was copied,
+// and a call with room returns the same array. A parse the package's program
+// rejects fails (the error says why) and returns no calls; withheld then
+// returns the text the output reader kept back, as its own size query.
 int loom_text_embed_output_feed(loom_text_embed_request_t* request,
                                 const char* text, size_t text_size, int final,
                                 char* out, size_t capacity, size_t* out_size);
@@ -113,6 +117,9 @@ int loom_text_embed_output_close(loom_text_embed_request_t* request, char* out,
 int loom_text_embed_output_tools(loom_text_embed_request_t* request,
                                  int truncated, char* json, size_t capacity,
                                  size_t* out_size);
+int loom_text_embed_output_withheld(loom_text_embed_request_t* request,
+                                    char* out, size_t capacity,
+                                    size_t* out_size);
 
 // Tokenizes raw text; special-token spellings become special tokens when
 // match_special is nonzero. Tokens may be NULL to count only.
@@ -178,6 +185,15 @@ int loom_text_embed_verify_batch(loom_text_embed_t* embed, const uint32_t* rows,
                                  size_t count, const uint32_t* limits,
                                  int32_t* tokens, uint32_t* counts,
                                  uint32_t* consumed);
+// verify_batch where a row may bring its own proposals (copied from its
+// context): a drafted row (limits[i] > 0) with draft_counts[i] > 0 verifies
+// drafts[16 * i ...] (at most draft_depth of them) instead of the device
+// drafter's, accepting at most min(limits[i], draft_counts[i] + 1) new
+// selections. NULL drafts and draft_counts are verify_batch.
+int loom_text_embed_verify_batch_drafts(
+    loom_text_embed_t* embed, const uint32_t* rows, size_t count,
+    const uint32_t* limits, const int32_t* drafts, const uint32_t* draft_counts,
+    int32_t* tokens, uint32_t* counts, uint32_t* consumed);
 
 // Row checkpoints: the exact consumed state of a row, sharing its device
 // pages (copy-on-write) until released. Restoring replaces a row's state.
@@ -260,6 +276,9 @@ typedef struct loom_text_embed_options_ex_t {
   // the package's), so each row can reach it at once. Zero keeps memory_bytes'
   // share of an elastic pool, else one native context shared by all rows.
   uint64_t row_context;
+  // Nonzero: the spans one epoch holds (at least rows, at most the package's
+  // prefill capacity). Zero: one span per row.
+  uint32_t span_capacity;
 } loom_text_embed_options_ex_t;
 
 int loom_text_embed_open_ex(const loom_text_embed_options_ex_t* options,

@@ -74,14 +74,8 @@ struct ParsedChatRequest {
   bool include_usage{false};
 };
 
-constexpr std::array<std::string_view, 7> kToolMarkers{
+constexpr std::array<std::string_view, 1> kToolMarkers{
     tokenization::QwenToolSyntax::kCallOpen,
-    "<｜DSML｜tool_calls｜>",
-    "<｜DSML｜tool_calls>",
-    "<DSML｜tool_calls｜>",
-    "<DSML｜tool_calls>",
-    "<tool_calls｜>",
-    "<tool_calls>",
 };
 using ReasoningMarkup = ext::ReasoningMarkup;
 using ToolMarkerSet = std::span<const std::string_view>;
@@ -96,7 +90,7 @@ constexpr std::array<std::string_view, 4> kQwenClosers{
     // The client's envelope, whose block rules already strip it whole.
     "</invoke>",
 };
-constexpr std::array<std::string_view, 9> kToolClosers{
+constexpr std::array<std::string_view, 6> kToolClosers{
     // Qwen family.
     tokenization::QwenToolSyntax::kParameterClose,
     tokenization::QwenToolSyntax::kFunctionClose,
@@ -106,10 +100,6 @@ constexpr std::array<std::string_view, 9> kToolClosers{
     "</invoke>",
     "</function_results>",
     "</tool_calls>",
-    // Model-native dialects, which this fallback admits like any other opener.
-    "</｜DSML｜parameter>",
-    "</｜DSML｜invoke>",
-    "</｜DSML｜tool_calls>",
 };
 
 // The call markup of one admitted request's tool dialect.
@@ -135,8 +125,8 @@ struct ToolMarkup {
 ToolMarkup SelectToolMarkup(const std::optional<std::string>& id) {
   using Format = sampling::JsonConstraint::ToolFormat;
   // The JSON fallback has no native counterpart in llama.cpp. Its grammar
-  // leaves text before <tool_call> unconstrained, where models still write
-  // their native call syntax; keep recognizing every opener there.
+  // leaves text before <tool_call> unconstrained, where Qwen models still
+  // write their native call syntax; keep recognizing it there.
   if (!id || *id == ext::BuiltinToolDialectId(Format::kJson))
     return {
         .markers = kToolMarkers,
@@ -145,7 +135,6 @@ ToolMarkup SelectToolMarkup(const std::optional<std::string>& id) {
         // and every one of them parses.
         .closers =
             id ? ToolCloserSet(kQwenClosers) : ToolCloserSet(kToolClosers),
-        .dialect = ext::FindToolDialect(Format::kDeepSeek),
         .qwen_calls = true,
     };
   if (*id == ext::BuiltinToolDialectId(Format::kQwen)) {
@@ -334,12 +323,12 @@ const char* StatusReason(int status) noexcept {
 // src/serving/text/chat_request.cpp.
 std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                                          TextGenerationBackend& backend,
-                                         ParsedChatRequest* output,
-                                         bool require_model = true) {
+                                         ParsedChatRequest* output) {
   DecodedChatRequest decoded;
-  if (auto error =
-          DecodeChatRequest(ChatApi::kChat, request.body,
-                            ChatEnvironment(backend), require_model, &decoded))
+  auto environment = ChatEnvironment(backend);
+  environment.image_budget_bytes = request.image_budget_bytes;
+  if (auto error = DecodeChatRequest(ChatApi::kChat, request.body, environment,
+                                     &decoded))
     return error;
   output->chat = std::move(decoded.chat);
   output->chat.client_id = request.client_id;
@@ -368,6 +357,20 @@ GenerationMarkup SelectGenerationMarkup(const std::optional<std::string>& id) {
 }
 
 namespace {
+
+// The markup of the dialect `generation` was admitted with.
+GenerationMarkup RequestMarkup(
+    const TextGenerationBackend::GenerationRequest& generation) {
+  auto markup = SelectGenerationMarkup(generation.ToolDialectId());
+  markup.qwen_verbatim_values = generation.QwenVerbatimValues();
+  // The runner's grammar ends reasoning only at its compact header, so the
+  // parser must end it there, or the call stays in the reasoning.
+  static constexpr std::array<std::string_view, 1> compact_header{
+      tokenization::QwenToolSyntax::kCompactCallOpen};
+  if (markup.qwen_calls && markup.native && generation.QwenCompactCallHeader())
+    markup.reasoning_markers = compact_header;
+  return markup;
+}
 
 // The request fields the generation parser reads.
 GenerationSetup ParseSetup(const ChatRequest& chat,
@@ -520,8 +523,7 @@ HttpResponse NonStreamingResponse(
   const auto result = generation->Wait();
   const auto generated = ParseGeneratedText(
       ParseSetup(request.chat, initial_output_state,
-                 generation->ReasoningDelimiters(),
-                 SelectGenerationMarkup(generation->ToolDialectId())),
+                 generation->ReasoningDelimiters(), RequestMarkup(*generation)),
       result.text,
       result.finish_reason == TextGenerationBackend::FinishReason::kStop);
 
@@ -581,7 +583,7 @@ HttpResponse StreamingResponse(
   const std::string id = RandomId("chatcmpl-");
   const long long created = Now();
   const std::string model = request.model;
-  const auto markup = SelectGenerationMarkup(generation->ToolDialectId());
+  const auto markup = RequestMarkup(*generation);
   const auto reasoning = generation->ReasoningDelimiters();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   return {
@@ -865,7 +867,7 @@ HttpResponse CreateCompatibilityResponse(
       std::is_same_v<Output, ResponsesOutput> && sampling.logprobs.has_value();
   auto generation = backend.start_chat(chat, max_tokens, sampling,
                                        request.is_cancelled, stream || observe);
-  const auto markup = SelectGenerationMarkup(generation->ToolDialectId());
+  const auto markup = RequestMarkup(*generation);
   const auto reasoning = generation->ReasoningDelimiters();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
@@ -1118,9 +1120,7 @@ HttpResponse HandleOpenAiChatInputTokens(const HttpRequest& request,
 HttpResponse HandleApplyTemplate(const HttpRequest& request,
                                  TextGenerationBackend& backend) {
   ParsedChatRequest parsed;
-  if (auto error = ParseRequest(request, backend, &parsed,
-                                /*require_model=*/false);
-      error.has_value()) {
+  if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
     return std::move(*error);
   }
   // As in llama-server, `stream` is ignored: the prompt is one JSON response.

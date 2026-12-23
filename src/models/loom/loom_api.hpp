@@ -44,6 +44,7 @@
   X(loom_text_embed_output_close)        \
   X(loom_text_embed_output_feed)         \
   X(loom_text_embed_output_tools)        \
+  X(loom_text_embed_output_withheld)     \
   X(loom_text_embed_query_gpu)           \
   X(loom_text_embed_request_free)        \
   X(loom_text_embed_request_logits)      \
@@ -67,6 +68,7 @@
   X(loom_text_embed_row_token)           \
   X(loom_text_embed_tokenize)            \
   X(loom_text_embed_verify_batch)        \
+  X(loom_text_embed_verify_batch_drafts) \
   X(loom_text_embed_vocabulary_size)
 
 namespace gufo::loom {
@@ -176,6 +178,7 @@ inline const Api& LoadApi() {
 #define loom_text_embed_output_close (::gufo::loom::LoadApi().loom_text_embed_output_close)
 #define loom_text_embed_output_feed (::gufo::loom::LoadApi().loom_text_embed_output_feed)
 #define loom_text_embed_output_tools (::gufo::loom::LoadApi().loom_text_embed_output_tools)
+#define loom_text_embed_output_withheld (::gufo::loom::LoadApi().loom_text_embed_output_withheld)
 #define loom_text_embed_query_gpu (::gufo::loom::LoadApi().loom_text_embed_query_gpu)
 #define loom_text_embed_request_free (::gufo::loom::LoadApi().loom_text_embed_request_free)
 #define loom_text_embed_request_logits (::gufo::loom::LoadApi().loom_text_embed_request_logits)
@@ -199,6 +202,7 @@ inline const Api& LoadApi() {
 #define loom_text_embed_row_token (::gufo::loom::LoadApi().loom_text_embed_row_token)
 #define loom_text_embed_tokenize (::gufo::loom::LoadApi().loom_text_embed_tokenize)
 #define loom_text_embed_verify_batch (::gufo::loom::LoadApi().loom_text_embed_verify_batch)
+#define loom_text_embed_verify_batch_drafts (::gufo::loom::LoadApi().loom_text_embed_verify_batch_drafts)
 #define loom_text_embed_vocabulary_size (::gufo::loom::LoadApi().loom_text_embed_vocabulary_size)
 // clang-format on
 

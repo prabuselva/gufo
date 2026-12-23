@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "gufo/ext/text.hpp"
-#include "src/cli/arg_parser.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/formats/image/image.hpp"
 #include "src/runtime/model/reasoning.hpp"
@@ -99,6 +98,10 @@ void AttachImages(const ext::TextPromptOptions& options,
   }
 }
 
+#if defined(ENGINE_ENABLE_HIP)
+// Building a vision prompt needs the GPU `qwen::vision::Encoder` tower, so
+// this helper exists only in HIP builds (qwen36_a3b's CLI runner, the sole
+// caller, is itself HIP-only). A CPU build rejects image input earlier.
 std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
     const ext::TextPromptOptions& opt,
     const tokenization::QwenTokenizer& tokenizer,
@@ -115,6 +118,7 @@ std::shared_ptr<const models::qwen::vision::Prompt> PrepareVision(
           tokenization::ResolveQwenChatOptions(reasoning, opt.add_vision_id),
           encoder->identity(), kDefaultContext));
 }
+#endif  // defined(ENGINE_ENABLE_HIP)
 
 #if !defined(ENGINE_ENABLE_HIP)
 int RejectOnCpu(std::string_view name,
@@ -243,16 +247,10 @@ std::optional<int> StagingRunBenchmark(
   return std::nullopt;
 }
 
-void RegisterStagingTextOptions(ArgParser& parser,
-                                ext::TextPromptOptions& opt) {
-  parser.AddOption("", "--attn-window", "N",
-                   "Qwen3.6-35B-A3B prefill attention: sliding-window tokens "
-                   "(0 = dense, default)",
-                   "Model", &opt.attn_window);
-  parser.AddOption("", "--attn-sink", "N",
-                   "Qwen3.6-35B-A3B prefill attention: always-attended "
-                   "initial tokens when --attn-window is set (default 0)",
-                   "Model", &opt.attn_sink);
-}
+// Staging-model-only CLI options (--attn-window/--attn-sink) were registered
+// here through the fork CLI parser. Upstream 0.44 replaced that parser with
+// the Rust dispatcher + ext provider registry, so these options return when
+// staging models are exposed as ext text providers. StagingRunPrompt/Chat/
+// Benchmark above remain the run-time fallback.
 
 }  // namespace gufo::cli

@@ -77,7 +77,7 @@ impl<H: Host> Session<H> {
             && self.prompt.is_empty()
             && config::english(&self.language)
         {
-            self.live = Some(self.host.live_open()?);
+            self.live = Some(self.host.live_open(&self.language)?);
         }
         let Some(live) = self.live else {
             self.audio.try_reserve(bytes.len()).map_err(|_| "out of memory")?;
@@ -117,7 +117,9 @@ impl<H: Host> Session<H> {
 /// Mono floats of little-endian PCM16.
 fn samples(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
         .collect()
 }

@@ -125,7 +125,11 @@ std::string ChatBody(const std::string& model, const ext::ChatRequest& request,
     messages.push_back(std::move(out));
   }
   body["messages"] = std::move(messages);
-  if (!request.tools.empty()) {
+  // tool_choice "none" renders no tools, as Gufo's own runners do: the
+  // packages' chat programs (checked on hrx-system v0.3.0 packages) render
+  // the tools whatever tool_choice says, so the model would still call them.
+  if (!request.tools.empty() &&
+      request.tool_choice != ext::ChatRequest::ToolChoice::kNone) {
     json::Value tools = json::Value::array();
     for (const auto& tool : request.tools) {
       auto definition = ParseOr(tool.definition_json, json::Value());
@@ -141,9 +145,10 @@ std::string ChatBody(const std::string& model, const ext::ChatRequest& request,
         definition["function"] = std::move(function);
       }
       // "strict" is Gufo's to enforce (the host grammar over the returned
-      // logits); Loom's chat parser (hrx-system v0.1.0) refuses strict=true
-      // outright ("strict constrained tool sampling is not implemented"), so
-      // the rendered prompt carries it off.
+      // logits). Chat programs of hrx-system v0.1.0 packages refused
+      // strict=true outright ("strict constrained tool sampling is not
+      // implemented"); v0.3.0 ones accept and ignore it. It is sent off so
+      // that older packages render too.
       if (definition.is_object() && definition.contains("function") &&
           definition["function"].is_object() &&
           definition["function"].contains("strict"))
@@ -151,13 +156,10 @@ std::string ChatBody(const std::string& model, const ext::ChatRequest& request,
       tools.push_back(std::move(definition));
     }
     body["tools"] = std::move(tools);
-    if (request.tool_choice == ext::ChatRequest::ToolChoice::kNone) {
-      body["tool_choice"] = "none";
-    }
     // Required and named tool calls are enforced on the host (the grammar over
-    // the returned logits); Loom's chat parser (hrx-system v0.1.0) accepts only
-    // "auto" and "none" for tool_choice, so the prompt is rendered with the
-    // default (auto).
+    // the returned logits). Chat programs of hrx-system v0.1.0 packages accept
+    // only "auto" and "none" for tool_choice, and v0.3.0 ones render every
+    // value as "auto", so it is left at the default.
   }
   if (request.reasoning.enabled.has_value()) {
     json::Value kwargs = json::Value::object();
@@ -196,8 +198,9 @@ std::string SamplingBody(const std::string& model,
   return body.dump();
 }
 
-// Tool calls as Gufo's JSON dialect reads them.
-std::string ToolMarkup(std::string_view calls_json) {
+// Tool calls as Gufo's JSON dialect reads them, or with `qwen` its Qwen
+// dialect: string values raw, others as JSON.
+std::string ToolMarkup(std::string_view calls_json, bool qwen) {
   if (calls_json.empty())
     return {};
   std::string markup;
@@ -207,11 +210,33 @@ std::string ToolMarkup(std::string_view calls_json) {
       const auto* function = call.find("function");
       if (function == nullptr)
         continue;
-      json::Value block = json::Value::object();
-      block["name"] = function->member_str("name");
-      const auto arguments = function->member_str("arguments");
-      block["arguments"] = ParseOr(arguments, json::Value(arguments));
-      markup += "<tool_call>\n" + block.dump() + "\n</tool_call>";
+      const auto name = function->member_str("name");
+      const auto text = function->member_str("arguments");
+      const auto arguments = ParseOr(text, json::Value(text));
+      // Qwen's parser also reads a JSON body: used for arguments its tags
+      // cannot carry (not an object, a name or key that would end a tag, a
+      // value holding the closing delimiter).
+      const auto tag = [](std::string_view text) {
+        return !text.empty() && text.find_first_of("<>\n") == text.npos;
+      };
+      bool spellable = arguments.is_object() && tag(name);
+      for (const auto& [key, value] : arguments.members())
+        spellable = spellable && tag(key) &&
+                    !(value.is_string() &&
+                      value.str().find("\n</parameter>") != std::string::npos);
+      if (!qwen || !spellable) {
+        json::Value block = json::Value::object();
+        block["name"] = name;
+        block["arguments"] = arguments;
+        markup += "<tool_call>\n" + block.dump() + "\n</tool_call>";
+        continue;
+      }
+      markup += "<tool_call>\n<function=" + name + ">\n";
+      for (const auto& [key, value] : arguments.members())
+        markup += "<parameter=" + key + ">\n" +
+                  (value.is_string() ? value.str() : value.dump()) +
+                  "\n</parameter>\n";
+      markup += "</function>\n</tool_call>";
     }
   } catch (const std::exception& error) {
     // Loom writes this JSON itself; a parse failure is a bug, not input.

@@ -36,6 +36,7 @@ gufo_extension_target(
     hip/speech_decoder_runtime.cpp
     hip/synthesis_runtime.cpp
     hip/talker_runtime.cpp
+    npu/predictor_cpu.cpp
     npu/speaker_encoder_npu.cpp
     npu/speech_decoder_npu.cpp
     npu/speech_encoder_npu.cpp
@@ -44,6 +45,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_qwen3_tts
     gufo_qwen_kernels
+    gufo_qwen_eager
     gufo_qwen_npu
     hip::host
     roc::hipblas
@@ -55,7 +57,6 @@ if(TARGET gufo_qwen3_tts_hip)
     SOURCES
       hip/encoder_ops.hip
       hip/speech_decoder_ops.hip
-      hip/talker_ops.hip
   )
   target_compile_definitions(gufo_qwen3_tts_hip PUBLIC ENGINE_ENABLE_HIP=1)
   # The NPU runtimes' CPU operators: AVX2 + FMA, as src/platform/npu/host_ops.
@@ -67,6 +68,13 @@ if(TARGET gufo_qwen3_tts_hip)
     TARGET_DIRECTORY gufo_qwen3_tts_hip
     PROPERTIES COMPILE_OPTIONS
       "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-O3>")
+  # AVX-512, checked at run time; x86-64 Linux only (a stub elsewhere).
+  if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/npu/predictor_cpu.cpp
+      TARGET_DIRECTORY gufo_qwen3_tts_hip
+      PROPERTIES COMPILE_OPTIONS
+        "-mavx2;-mfma;-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-O3")
+  endif()
   target_include_directories(gufo_qwen3_tts_hip PUBLIC
     ${PROJECT_SOURCE_DIR}
     ${GUFO_EXTENSION_BUILD_ROOT}

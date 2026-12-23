@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/formats/image/image.hpp"
 #include "src/serving/text/generation_metrics.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
 
@@ -31,6 +32,7 @@ class ImageService;
 class EmbeddingService;
 struct DecisionService;
 class RerankService;
+class MediaService;
 class WebSocket;
 
 /// Whether a comma-separated header value lists the lowercase token.
@@ -44,8 +46,12 @@ struct HttpRequest {
   std::vector<std::pair<std::string, std::string>> headers;
   TextGenerationBackend::CancellationCheck is_cancelled;
   std::string request_id{};
-  /// Transport-derived peer address, never read from client headers.
+  /// Client address: the socket peer, or for a loopback peer the client a
+  /// local proxy named in X-Forwarded-For (src/protocol/http_server).
   std::string client_id{"anonymous"};
+  /// Encoded bytes all of this request's images may read; the server sets
+  /// RequestImageBudgetBytes of its body limit.
+  std::size_t image_budget_bytes{core::kMaxEncodedImageBytes};
 
   /// URL-decoded value of a query param, or "" if absent.
   std::string query_param(const std::string& key) const;
@@ -79,10 +85,10 @@ struct HttpResponse {
 
   int status = 200;
   std::string reason = "OK";
-  std::string body;
-  std::vector<std::pair<std::string, std::string>> headers;
-  StreamingBody streaming_body;
-  std::string log_details;
+  std::string body{};
+  std::vector<std::pair<std::string, std::string>> headers{};
+  StreamingBody streaming_body{};
+  std::string log_details{};
   struct StreamLog {
     std::string details;
     std::string error_code;
@@ -100,8 +106,17 @@ struct HttpResponse {
 using Handler =
     std::function<HttpResponse(const HttpRequest&, TextGenerationBackend&)>;
 
+/// Encoded bytes all images of one request may read under a request body
+/// limit of `max_body_bytes`: what the body can carry as base64, and at least
+/// core::kMaxEncodedImageBytes, which also bounds each image.
+[[nodiscard]] constexpr std::size_t RequestImageBudgetBytes(
+    std::size_t max_body_bytes) noexcept {
+  return std::max(core::kMaxEncodedImageBytes, max_body_bytes / 4 * 3);
+}
+
 struct HttpServerOptions {
-  std::size_t max_request_body_bytes{static_cast<std::size_t>(8) * 1024 * 1024};
+  std::size_t max_request_body_bytes{static_cast<std::size_t>(128) * 1024 *
+                                     1024};
   std::size_t max_connections{16};
   std::chrono::milliseconds sse_heartbeat_interval{std::chrono::seconds(15)};
   /// Reuse HTTP/1.1 connections for sequential requests. The CLI enables it;
@@ -124,6 +139,10 @@ struct HttpServerOptions {
 /// are not resolved; IPv6 link-local literals may carry a `%<interface>` scope.
 bool IsListenAddress(const std::string& host);
 
+/// True once SIGINT or SIGTERM asked a running `HttpServer` (with
+/// `handle_signals`) to stop: its graceful shutdown has started.
+[[nodiscard]] bool ShutdownRequested() noexcept;
+
 /// Minimal bounded HTTP/1.1 server for trusted-LAN model serving.
 class HttpServer {
 public:
@@ -136,7 +155,8 @@ public:
              std::shared_ptr<ImageService> images = nullptr,
              std::shared_ptr<EmbeddingService> embeddings = nullptr,
              std::shared_ptr<DecisionService> decisions = nullptr,
-             std::shared_ptr<RerankService> rerank = nullptr);
+             std::shared_ptr<RerankService> rerank = nullptr,
+             std::shared_ptr<MediaService> media = nullptr);
   ~HttpServer();
 
   HttpServer(const HttpServer&) = delete;
@@ -159,6 +179,12 @@ public:
 
 private:
   HttpResponse handle_request(const HttpRequest& req);
+  /// The whole health answer - status, headers and body - computed in the one
+  /// place. The dispatch path calls it through `handle_request`; the transport
+  /// calls it through the `liveness` config callback when the connection budget
+  /// is spent and no request slot exists, so an idle and a saturated server
+  /// cannot give a poller different answers.
+  HttpResponse health_answer();
   bool device_lost();
   void dispatch_request(const GufoHttpRequestView& view,
                         GufoHttpResponder* responder);
@@ -174,6 +200,7 @@ private:
   std::shared_ptr<EmbeddingService> embeddings_;
   std::shared_ptr<DecisionService> decisions_;
   std::shared_ptr<RerankService> rerank_;
+  std::shared_ptr<MediaService> media_;
   HttpServerOptions options_;
   std::function<HttpResponse()> metrics_;
   GufoHttpServer* server_ = nullptr;
@@ -238,6 +265,9 @@ inline void RecordServerMetrics(const TextGenerationBackend::Result& result) {
                 std::min(result.prompt_tokens, result.cached_prompt_tokens);
   Metrics().prompt_tokens.Add(prompt_tokens);
   Metrics().gen_tokens.Add(result.completion_tokens);
+  RecordDraftMetrics(result.draft_rounds, result.draft_tokens,
+                     result.draft_accepted_tokens, result.lookup_tokens,
+                     result.lookup_accepted_tokens);
   RecordRequestMetrics(result);
 }
 

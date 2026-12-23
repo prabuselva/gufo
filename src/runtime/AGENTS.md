@@ -8,13 +8,14 @@ diagnostics and logging.
 | Directory | Holds |
 | --- | --- |
 | `model/` | `ModelConfig`, session modes, reasoning and prompt-length types |
-| `sampling/`, `constraint/` | Token sampling; JSON constraints and schemas (`constraint/json_schema/` crate) |
+| `sampling/`, `constraint/` | Token sampling (`sampling/logit_sampler/` crate for the numeric core); JSON constraints and schemas (`constraint/json_schema/` crate) |
 | `speculative/`, `lora/`, `quant/` | Draft verification, adapters, GGML quantization and GEMM |
 | `cache/` | Component cache (`gufo_cache`) and the `cache_manifest` crate |
 | `mem/` | Memory accounting and lending (`gufo_mem`) |
 | `sched/` | Scheduling policy and `cancellable_gate.hpp` |
 | `hip/` | HIP allocations, session state, scratch arenas, copy engines, expert streaming |
 | `diagnostics/`, `logging/` | `gufo diagnose` probes; logging and traces |
+| `distributed/` | TP=2 tensor transport: RDMA communicator, exchange protocol, GID choice (`gufo_distributed_host`, `gufo_distributed_hip`) |
 
 ## Boundaries
 
@@ -27,6 +28,6 @@ diagnostics and logging.
   (`*_boundary_test`).
 
 ```sh
-ctest --preset cpu-test -R '^(cache_boundary_test|mem_boundary_test|sched_boundary_test|json_constraint_test|gguf_reader_test)$' --output-on-failure
+ctest --preset cpu-test -R '^(cache_boundary_test|mem_boundary_test|sched_boundary_test|json_constraint_test|gguf_reader_test)([.].+)?$' --output-on-failure
 python3 tools/ci/check-extension-isolation.py --fail-on-layer-rules
 ```

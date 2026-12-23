@@ -26,7 +26,7 @@ class ReviewRiskTest(unittest.TestCase):
     def test_component_of_a_path(self):
         self.assertEqual(RISK.component("src/runtime/cache/store.cpp"), "src/runtime/cache")
         self.assertEqual(RISK.component("src/cli/serve/serve.cpp"), "src/cli/serve")
-        self.assertEqual(RISK.component("src/cli/arg_parser.hpp"), "src/cli")
+        self.assertEqual(RISK.component("src/cli/main.cpp"), "src/cli")
         self.assertEqual(RISK.component("src/models/qwen/hip/x.hip"), "src/models/qwen")
         self.assertEqual(RISK.component("include/gufo/ext/registry.hpp"), "include/gufo/ext")
         self.assertIsNone(RISK.component("tests/runtime/cache/store_test.cpp"))
@@ -36,7 +36,7 @@ class ReviewRiskTest(unittest.TestCase):
         self.assertFalse(RISK.is_code("CMakeLists.txt"))
         self.assertFalse(RISK.is_code("tests/runtime/cache/store_test.cpp"))
         self.assertFalse(RISK.is_code("src/models/inkling2/tests/cache/cache_test.cpp"))
-        self.assertFalse(RISK.is_code("docs/install.md"))
+        self.assertFalse(RISK.is_code("docs/install/README.md"))
 
     def test_auc(self):
         self.assertEqual(RISK.auc([3, 2, 1], [True, False, False]), 1.0)
@@ -65,6 +65,15 @@ class ReviewRiskTest(unittest.TestCase):
         found = RISK.component_tests(["src/runtime/cache", "src/formats/json"], tests)
         self.assertIn("cache_ledger_test", found["src/runtime/cache"])
         self.assertIn("json_test", found["src/formats/json"])
+
+    def test_model_tests_are_found(self):
+        # A model's tests live in src/models/<model>/tests/, registered by the
+        # root CMakeLists (host libraries) or by the model's extension.cmake.
+        tests = RISK.cmake_tests(ROOT)
+        found = RISK.component_tests(["src/models/minimax_h3", "src/models/inkling2"], tests)
+        self.assertIn("minimax_h3_runtime_test", found["src/models/minimax_h3"])
+        self.assertIn("inkling2.text_lora", found["src/models/inkling2"])
+        self.assertIn("inkling2.probe", found["src/models/inkling2"])
 
     def test_crates_of_changed_paths(self):
         crates = RISK.touched_crates(["src/protocol/chat_request/src/lib.rs",

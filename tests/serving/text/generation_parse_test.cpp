@@ -1,8 +1,8 @@
 // Expected results of the generation parser (src/serving/text/generation_parse,
 // through the C ABI and
 // src/serving/text/generation_parse/cpp/generation_parse.hpp) over the corpus
-// in tests/fixtures/generation_parse, with the real Qwen and DeepSeek
-// scanners and tool grammar and a registered extension dialect.
+// in tests/fixtures/generation_parse, with the real Qwen scanner and tool
+// grammar and a registered extension dialect.
 //
 // Each case's events at its recorded token boundaries, buffered, and from
 // the whole-response parse must equal tests/fixtures/generation_parse/
@@ -30,6 +30,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -39,10 +40,7 @@
 
 #include "src/formats/json/cpp/json.hpp"
 #include "src/runtime/constraint/json_constraint.hpp"
-
-namespace gufo::models::deepseek_v4_flash {
-void RegisterToolDialect();
-}
+#include "tests/support/ledger_tool_dialect.hpp"
 
 namespace {
 
@@ -57,226 +55,157 @@ void Expect(bool condition, std::string_view message) {
   }
 }
 
-// An invented provider dialect, absent from ToolFormat and distinct from the
-// Qwen, DeepSeek and Gemma framings, with non-JSON value framing:
-// `<<invoke:NAME>>{key:«text»,n:1,o:{k:true},a:[1]}<</invoke>>`.
-constexpr std::string_view kLedgerOpen = "<<invoke:";
-constexpr std::string_view kLedgerClose = "<</invoke>>";
+using gufo::test::kLedgerClose;
+using gufo::test::kLedgerOpen;
+using gufo::test::LedgerSyntax;
+using gufo::test::RegisterLedgerToolDialect;
 
-// Reads ledger values into JSON. kShort: the text ends inside the value.
-class LedgerReader {
-public:
-  enum class Read { kOk, kBad, kShort };
-  explicit LedgerReader(std::string_view text, std::size_t pos)
-      : text_(text), pos_(pos) {}
-  [[nodiscard]] std::size_t pos() const { return pos_; }
-  [[nodiscard]] bool AtEnd() const { return pos_ >= text_.size(); }
-  [[nodiscard]] char Peek() const { return text_[pos_]; }
-  void Skip() { ++pos_; }
-  [[nodiscard]] std::string_view Rest() const { return text_.substr(pos_); }
+// A tagged dialect whose values carry no type, as MiniMax-M3.1's
+// `<days>3</days>`: <<tag:NAME>><KEY>VALUE</KEY>...<</tag>>, with nested
+// values as elements (`<item>`). Its scanner guesses as such an extension
+// does: nested elements and a value that parses whole as JSON are JSON,
+// anything else a string. The declared schema then decides.
+constexpr std::string_view kTagOpen = "<<tag:";
+constexpr std::string_view kTagClose = "<</tag>>";
 
-  // A string's text, or its prefix so far when it is still open.
-  Read String(std::string* out) {
-    constexpr std::string_view open = "«", close = "»";
-    if (!Rest().starts_with(open))
-      return Read::kBad;
-    const auto end = text_.find(close, pos_ + open.size());
-    *out = std::string(
-        text_.substr(pos_ + open.size(), end == std::string_view::npos
-                                             ? std::string_view::npos
-                                             : end - pos_ - open.size()));
-    if (end == std::string_view::npos)
-      return Read::kShort;
-    pos_ = end + close.size();
-    return Read::kOk;
+bool ParsesAsJson(std::string_view text) {
+  try {
+    (void)gufo::json::parse(std::string(text));
+    return true;
+  } catch (const std::exception&) {
+    return false;
   }
-  Read Key(std::string* out) {
-    if (AtEnd())
-      return Read::kShort;
-    if (Rest().starts_with("«"))
-      return String(out);
-    const auto end = text_.find(':', pos_);
-    if (end == std::string_view::npos)
-      return Read::kShort;
-    *out = std::string(text_.substr(pos_, end - pos_));
-    if (out->empty() || out->find_first_of("{}[],") != std::string::npos)
-      return Read::kBad;
-    pos_ = end;
-    return Read::kOk;
-  }
-  Read Value(gufo::json::Value* out, int depth = 0) {
-    if (AtEnd())
-      return Read::kShort;
-    if (depth > 16)
-      return Read::kBad;
-    if (Rest().starts_with("«")) {
-      std::string text;
-      const auto read = String(&text);
-      *out = gufo::json::Value(std::move(text));
-      return read;
-    }
-    if (Peek() == '{' || Peek() == '[') {
-      const bool object = Peek() == '{';
-      const char end = object ? '}' : ']';
-      *out = object ? gufo::json::Value::object() : gufo::json::Value::array();
-      Skip();
-      if (AtEnd())
-        return Read::kShort;
-      if (Peek() == end) {
-        Skip();
-        return Read::kOk;
-      }
-      while (true) {
-        std::string key;
-        if (object) {
-          if (const auto read = Key(&key); read != Read::kOk)
-            return read;
-          if (AtEnd())
-            return Read::kShort;
-          if (Peek() != ':')
-            return Read::kBad;
-          Skip();
-        }
-        gufo::json::Value item;
-        if (const auto read = Value(&item, depth + 1); read != Read::kOk)
-          return read;
-        if (object)
-          (*out)[key] = std::move(item);
-        else
-          out->push_back(std::move(item));
-        if (AtEnd())
-          return Read::kShort;
-        if (Peek() == end) {
-          Skip();
-          return Read::kOk;
-        }
-        if (Peek() != ',')
-          return Read::kBad;
-        Skip();
-      }
-    }
-    // A scalar ends at the next structural byte.
-    const auto end = text_.find_first_of(",}]", pos_);
-    if (end == std::string_view::npos)
-      return Read::kShort;
-    try {
-      *out = gufo::json::parse(text_.substr(pos_, end - pos_));
-    } catch (...) {
-      return Read::kBad;
-    }
-    if (out->is_string() || out->is_object() || out->is_array())
-      return Read::kBad;
-    pos_ = end;
-    return Read::kOk;
-  }
+}
 
-private:
-  std::string_view text_;
-  std::size_t pos_;
-};
+// Nested elements, `<KEY>VALUE</KEY>` separated by whitespace, read back as
+// JSON: `<item>` children are an array, others an object's members, and a
+// leaf is JSON when it parses as JSON. Repeated tags of one name do not nest.
+bool ReadTaggedElements(std::string_view text, gufo::json::Value* out) {
+  const auto skip = [&](std::size_t at) {
+    while (at < text.size() &&
+           std::string_view(" \t\r\n").find(text[at]) != std::string_view::npos)
+      ++at;
+    return at;
+  };
+  std::vector<std::pair<std::string, gufo::json::Value>> elements;
+  for (auto at = skip(0); at < text.size(); at = skip(at)) {
+    const auto key_end = text.find('>', at);
+    if (text[at] != '<' || key_end == std::string_view::npos ||
+        text[at + 1] == '/')
+      return false;
+    const auto key = std::string(text.substr(at + 1, key_end - at - 1));
+    const auto closer = "</" + key + ">";
+    const auto end = text.find(closer, key_end + 1);
+    if (end == std::string_view::npos)
+      return false;
+    const auto inner = text.substr(key_end + 1, end - key_end - 1);
+    gufo::json::Value value;
+    if (!ReadTaggedElements(inner, &value))
+      value = ParsesAsJson(inner) ? gufo::json::parse(std::string(inner))
+                                  : gufo::json::Value(std::string(inner));
+    elements.emplace_back(key, std::move(value));
+    at = end + closer.size();
+  }
+  if (elements.empty())
+    return false;
+  const bool items = std::ranges::all_of(
+      elements, [](const auto& element) { return element.first == "item"; });
+  *out = items ? gufo::json::Value::array() : gufo::json::Value::object();
+  for (auto& [key, value] : elements) {
+    if (items)
+      out->push_back(std::move(value));
+    else
+      out->append_member(key, std::move(value));
+  }
+  return true;
+}
 
-void ScanLedgerToolCalls(
+void ScanTaggedToolCalls(
     std::string_view text, std::span<const std::string_view> markers,
     std::vector<gufo::ext::ScannedToolCall>* calls,
     std::vector<std::pair<std::size_t, std::size_t>>* spans, bool partial) {
-  Expect(markers.size() == 1 && markers.front() == kLedgerOpen,
+  Expect(markers.size() == 1 && markers.front() == kTagOpen,
          "the scanner receives its own markers");
-  using Read = LedgerReader::Read;
+  const auto guess = [](std::string name, std::string value) {
+    gufo::json::Value nested;
+    if (ReadTaggedElements(value, &nested))
+      return gufo::ext::ScannedToolArgument{
+          .name = std::move(name), .value = nested.dump(), .is_string = false};
+    return gufo::ext::ScannedToolArgument{.name = std::move(name),
+                                          .value = value,
+                                          .is_string = !ParsesAsJson(value)};
+  };
   std::size_t cursor = 0;
-  while ((cursor = text.find(kLedgerOpen, cursor)) != std::string_view::npos) {
+  while ((cursor = text.find(kTagOpen, cursor)) != std::string_view::npos) {
     const auto begin = cursor;
-    gufo::ext::ScannedToolCall call;
-    const auto name_end = text.find(">>", begin + kLedgerOpen.size());
+    const auto name_end = text.find(">>", begin + kTagOpen.size());
     if (name_end == std::string_view::npos)
-      return;  // Nothing is known until the name ends.
-    call.name = std::string(text.substr(begin + kLedgerOpen.size(),
-                                        name_end - begin - kLedgerOpen.size()));
-    LedgerReader reader(text, name_end + 2);
-    // Top-level members are read one at a time so a partial call reports the
-    // members already closed and a string still open.
-    const auto members = [&]() -> Read {
-      if (reader.AtEnd())
-        return Read::kShort;
-      if (reader.Peek() != '{')
-        return Read::kBad;
-      reader.Skip();
-      if (!reader.AtEnd() && reader.Peek() == '}') {
-        reader.Skip();
-        return Read::kOk;
-      }
-      while (true) {
-        std::string key;
-        if (const auto read = reader.Key(&key); read != Read::kOk)
-          return read;
-        if (reader.AtEnd())
-          return Read::kShort;
-        if (reader.Peek() != ':')
-          return Read::kBad;
-        reader.Skip();
-        gufo::json::Value value;
-        const auto read = reader.Value(&value);
-        if (read == Read::kShort && value.is_string() && partial)
-          call.unfinished = gufo::ext::ScannedToolArgument{
-              .name = key, .value = value.get_str(), .is_string = true};
-        if (read != Read::kOk)
-          return read;
-        if (reader.AtEnd())
-          return Read::kShort;
-        if (reader.Peek() != ',' && reader.Peek() != '}')
-          return Read::kBad;
-        call.arguments.push_back(
-            {.name = key,
-             .value = value.is_string() ? value.get_str() : value.dump(),
-             .is_string = value.is_string()});
-        reader.Skip();
-        if (text[reader.pos() - 1] == '}')
-          return Read::kOk;
-      }
-    };
-    auto read = members();
-    if (read == Read::kOk) {
-      const auto rest = reader.Rest();
-      if (rest.starts_with(kLedgerClose)) {
+      return;
+    gufo::ext::ScannedToolCall call;
+    call.name = std::string(text.substr(begin + kTagOpen.size(),
+                                        name_end - begin - kTagOpen.size()));
+    auto at = name_end + 2;
+    while (true) {
+      const auto rest = text.substr(at);
+      if (rest.starts_with(kTagClose)) {
         call.valid = call.complete = true;
-        cursor = reader.pos() + kLedgerClose.size();
+        cursor = at + kTagClose.size();
         if (spans)
           spans->emplace_back(begin, cursor);
         calls->push_back(std::move(call));
-        continue;
+        break;
       }
-      read = kLedgerClose.starts_with(rest) ? Read::kShort : Read::kBad;
+      const auto key_end = rest.find('>');
+      if (rest.empty() || kTagClose.starts_with(rest) || rest.front() != '<' ||
+          key_end == std::string_view::npos) {
+        // A call later text could still complete is reported unfinished.
+        if (partial && (rest.empty() || rest.front() == '<'))
+          calls->push_back(std::move(call));
+        return;
+      }
+      const auto key = std::string(rest.substr(1, key_end - 1));
+      const auto closer = "</" + key + ">";
+      const auto value_end = rest.find(closer, key_end + 1);
+      if (value_end == std::string_view::npos) {
+        if (partial) {
+          // Hold back a closer that may be arriving, so the value only grows.
+          auto value = rest.substr(key_end + 1);
+          value = value.substr(0, value.find('<'));
+          call.unfinished = gufo::ext::ScannedToolArgument{
+              .name = key, .value = std::string(value), .is_string = true};
+          calls->push_back(std::move(call));
+        }
+        return;
+      }
+      call.arguments.push_back(guess(
+          key, std::string(rest.substr(key_end + 1, value_end - key_end - 1))));
+      at += value_end + closer.size();
     }
-    // Only a call later text could still complete is reported unfinished; a
-    // malformed one is rejected outright.
-    if (read == Read::kShort && partial)
-      calls->push_back(std::move(call));
-    return;
   }
 }
 
-gufo::sampling::JsonConstraint::ToolSyntax LedgerSyntax() {
-  return {
-      .open = std::string(kLedgerOpen),
-      .name_suffix = ">>",
-      .close = std::string(kLedgerClose),
-      .name_delimiters = ">",
-      .values = {.string_open = "«",
-                 .string_close = "»",
-                 .bare_keys = true,
-                 .whitespace = false,
-                 .sorted_keys = true},
-      .reasoning_header = true,
-  };
-}
-
-void RegisterLedgerToolDialect() {
+void RegisterTaggedToolDialect() {
   gufo::ext::RegisterToolDialect({
-      .markers = {kLedgerOpen},
-      .reasoning_markers = {kLedgerOpen},
-      .closers = {kLedgerClose},
-      .scan_tool_calls = &ScanLedgerToolCalls,
-      .id = "ledger",
-      .syntax = LedgerSyntax(),
+      .markers = {kTagOpen},
+      .closers = {kTagClose},
+      .scan_tool_calls = &ScanTaggedToolCalls,
+      .id = "tagged",
+      .syntax =
+          gufo::sampling::JsonConstraint::ToolSyntax{
+              .open = std::string(kTagOpen),
+              .name_suffix = ">>",
+              .close = std::string(kTagClose),
+              .name_delimiters = ">",
+              .tagged =
+                  gufo::sampling::JsonConstraint::TaggedArguments{
+                      .parameter_open = "<",
+                      .raw_value_open = ">",
+                      .typed_value_open = ">",
+                      .value_close_prefix = "</",
+                      .value_close_suffix = ">",
+                      .xml_item = "item",
+                  },
+          },
   });
 }
 
@@ -553,18 +482,8 @@ Run Parse(const Setup& setup, std::string_view text, bool enforce_required) {
 // What Assembled leaves out, for the explanations below.
 struct Leave {
   bool reasoning_whitespace{false};
-  bool content{false};
   std::set<std::size_t> tools;
 };
-
-// The content deltas joined.
-std::string StreamedContent(const Run& run) {
-  std::string content;
-  for (const auto& event : run.events)
-    if (event.kind == EventKind::kContentDelta)
-      content += event.text;
-  return content;
-}
 
 // What a client assembles from a stream: the joined deltas and the final
 // events. Equal across splits of one response.
@@ -605,8 +524,7 @@ std::string Assembled(const Run& run, const Leave& leave = {}) {
   if (leave.reasoning_whitespace)
     reasoning.erase(reasoning.find_last_not_of(" \t\r\n") + 1);
   out << "reasoning " << Text(reasoning).dump() << "\n";
-  if (!leave.content)
-    out << "content " << Text(content).dump() << "\n";
+  out << "content " << Text(content).dump() << "\n";
   for (const auto& [index, tool] : tools)
     if (!leave.tools.contains(index))
       out << "tool #" << index << " " << Text(tool.name).dump() << " "
@@ -641,8 +559,8 @@ struct Totals {
 
 // Why a stream assembles differently from the whole response, when that is
 // by design; nothing when it is unexplained.
-std::optional<std::string> Explained(const Case& item, std::string_view variant,
-                                     const Run& whole, const Run& run) {
+std::optional<std::string> Explained(const Case& item, const Run& whole,
+                                     const Run& run) {
   // Partial calls stream only from multi-piece input; one the final parse
   // rejects ends the stream with an error.
   if (run.outcome == Outcome::kUnsafeStream &&
@@ -681,33 +599,6 @@ std::optional<std::string> Explained(const Case& item, std::string_view variant,
   if (Assembled(run, {.reasoning_whitespace = true}) ==
       Assembled(whole, {.reasoning_whitespace = true}))
     return "streamed reasoning lost trailing whitespace";
-  // A provisional inline quote (the defect in issue-backtick.md): a backtick
-  // run that ends a piece closes the span around the call markup before it,
-  // which then streams as content; later backticks reopen the span and the
-  // final parse accepts the call. Everything else agrees, the streamed
-  // content is P + X + T with X running from the first call marker to the
-  // last '>', and the whole stream's content is P + T': T and T' only
-  // backticks.
-  if (variant.starts_with("inline") &&
-      Assembled(run, {.content = true}) ==
-          Assembled(whole, {.content = true})) {
-    const auto streamed = StreamedContent(run);
-    const auto expected = StreamedContent(whole);
-    const auto markup =
-        gufo::server::SelectGenerationMarkup(item.setup.dialect);
-    auto first = std::string::npos;
-    for (const auto marker : markup.markers)
-      first = std::min(first, streamed.find(marker));
-    const auto last = streamed.rfind('>');
-    const auto ticks = [](std::string_view text) {
-      return text.find_first_not_of('`') == std::string_view::npos;
-    };
-    if (first != std::string::npos && last != std::string::npos &&
-        first < last && expected.starts_with(streamed.substr(0, first)) &&
-        ticks(std::string_view(expected).substr(first)) &&
-        ticks(std::string_view(streamed).substr(last + 1)))
-      return "a provisional inline quote streamed call markup";
-  }
   return std::nullopt;
 }
 
@@ -768,7 +659,7 @@ void Splits(const Case& item, const std::string& prefix,
     const auto assembled = Assembled(run);
     if (assembled == reference)
       continue;
-    if (const auto reason = Explained(item, prefix, whole, run)) {
+    if (const auto reason = Explained(item, whole, run)) {
       ++explained[*reason];
       continue;
     }
@@ -971,8 +862,8 @@ void Check(const gufo::json::Value& results, const gufo::json::Value* expected,
 int main(int argc, char** argv) {
   Expect(argc >= 2,
          "usage: generation_parse_test CORPUS [--exhaustive | --write]");
-  gufo::models::deepseek_v4_flash::RegisterToolDialect();
   RegisterLedgerToolDialect();
+  RegisterTaggedToolDialect();
   const std::string_view mode = argc > 2 ? argv[2] : "";
   exhaustive = mode == "--exhaustive";
   const bool write = mode == "--write";

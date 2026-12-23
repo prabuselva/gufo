@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,12 @@
 namespace gufo::sampling {
 
 using TokenId = std::uint32_t;
+
+// Recoverable for a single sequence in a packed target evaluation.
+class NonfiniteLogits : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
 
 /// A reasoning token budget, enforced like llama.cpp's reasoning-budget
 /// sampler (#266). Tokens are counted after the reasoning start, including
@@ -124,12 +132,6 @@ private:
     std::span<const TokenId> prompt_tokens = {},
     std::span<const TokenId> generated_tokens = {});
 
-/// Buffers the full-row sampler reuses across tokens; not part of the API.
-struct LogitRowScratch {
-  std::vector<std::uint32_t> histogram;
-  std::vector<double> block_maxima;
-};
-
 /// Request-owned controls, repetition window, full generated counts and RNG.
 ///
 /// Call Accept only for committed tokens. The type is copyable so speculative
@@ -139,8 +141,8 @@ public:
   explicit SamplerState(SamplingConfig config = {},
                         std::span<const TokenId> initial_history = {});
   ~SamplerState() = default;
-  SamplerState(const SamplerState& other);
-  SamplerState& operator=(const SamplerState& other);
+  SamplerState(const SamplerState&) = default;
+  SamplerState& operator=(const SamplerState&) = default;
   SamplerState(SamplerState&&) noexcept = default;
   SamplerState& operator=(SamplerState&&) noexcept = default;
 
@@ -167,6 +169,12 @@ public:
   /// without a constraint, while a token is forced or before it is built.
   [[nodiscard]] std::shared_ptr<const TokenBitmask> CachedConstraintBitmask()
       const;
+  /// Lossless speculative draft tokens implied by the active constraint grammar
+  /// (forced literals, enum/boolean suffixes, schema keys and tool tags).
+  /// Returns empty when unconstrained, forcing a reasoning end, inside
+  /// reasoning, or when the grammar offers an immediate choice.
+  [[nodiscard]] std::vector<TokenId> DraftGrammarTokens(
+      std::size_t max_tokens) const;
   [[nodiscard]] std::span<const TokenId> history() const noexcept;
   /// The token every sampling path returns next, if any: an exhausted
   /// reasoning budget forces its end sequence.
@@ -240,23 +248,32 @@ private:
       std::span<const float> logits) const;
   [[nodiscard]] SamplingDistribution LinearDistribution(
       std::span<const float> logits) const;
-  void PrepareSelected(std::span<const float> logits);
-  void FilterSelected(std::optional<std::size_t> top_p_keep = std::nullopt);
-  [[nodiscard]] SamplingDistribution SelectedDistribution();
   [[nodiscard]] SamplingDistribution DistributionConstrainedTopK(
       std::span<const float> logits) const;
   void StartReasoning();
   void OpenReasoning();
   void AdvanceReasoning(TokenId token);
+  void ObserveGrammarBytes(std::string_view bytes) noexcept;
+  [[nodiscard]] JsonConstraint::WhitespaceStyle CurrentWhitespaceStyle() const;
+
+  struct GrammarStyle {
+    char last_byte{'\0'};
+    char ws_anchor{'\0'};
+    std::uint8_t ws_indent{0};
+    std::uint8_t brace_depth{0};
+    std::uint8_t open_indent{0};
+    std::uint8_t indent_step{0};
+    std::uint8_t comma_indent{0};
+    std::uint16_t flags{0};
+  };
 
   SamplingConfig config_;
   JsonConstraint::State constraint_state_;
+  GrammarStyle grammar_style_;
   mutable std::shared_ptr<const std::vector<std::uint8_t>> constraint_mask_;
   mutable bool constraint_restricts_{false};
   std::vector<TokenId> history_;
   std::vector<TokenPenalty> penalty_counts_;
-  std::vector<Probability> candidate_scratch_;
-  LogitRowScratch row_scratch_;
   std::uint64_t rng_state_{0};
   std::optional<TokenId> pending_sample_;
   enum class ReasoningPhase : std::uint8_t {

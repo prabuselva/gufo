@@ -22,9 +22,13 @@
 #include "src/platform/crypto/sha256.hpp"
 #include "src/platform/os/os_info.hpp"
 #include "src/runtime/cache/disk_catalog.hpp"
+#include "src/runtime/cache/disk_observers.hpp"
 #include "src/runtime/cache/retention.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/mem/ledger.hpp"
+#include "src/serving/text/component_cache_support.hpp"
+#include "src/serving/text/frontier_text.hpp"
+#include "src/serving/text/selection_partitions.hpp"
 #include "src/serving/text/text_model_runner.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/runtime/hip/expert_stream/store.hpp"
@@ -32,307 +36,15 @@
 
 namespace gufo::server {
 namespace {
-using Clock = std::chrono::steady_clock;
-long long MillisecondsSince(Clock::time_point start) {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
-                                                               start)
-      .count();
-}
-std::size_t SaturatingAdd(std::size_t a, std::size_t b) {
-  return a + std::min(b, std::numeric_limits<std::size_t>::max() - a);
-}
-class SettledSignal final : public cache::CompletionSignal {
-public:
-  bool Ready() const noexcept override { return true; }
-  cache::TransferResult Wait() noexcept override {
-    return cache::TransferResult::kSucceeded;
-  }
-};
-cache::InputIdentity Inputs(std::size_t count,
-                            const TextPromptContext* context) {
-  std::vector<cache::InputPrefix> prefixes;
-  if (context)
-    for (const auto& p : context->cache_prefixes)
-      prefixes.push_back({p.token_count, p.identity});
-  return cache::InputIdentity(
-      count, context ? context->cache_identity : cache::Identity{},
-      std::move(prefixes));
-}
-cache::Identity At(const cache::InputIdentity& input, std::size_t boundary) {
-  const auto bytes = input.At(boundary);
-  return {bytes.begin(), bytes.end()};
-}
-// How long a restore of `bytes` stops the thread that runs it: RAM restores
-// copy ~55 GB/s, disk restores read ~13 GB/s from the page cache (Flash-Next
-// and Qwen 27B, November 2026).
-std::chrono::microseconds RestoreEstimate(std::size_t bytes, bool disk) {
-  return std::chrono::microseconds(bytes / (disk ? 13'000 : 55'000));
-}
-
-std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
-  std::size_t bytes = 0;
-  for (const auto& component : manifest.components) {
-    for (const auto& chunk : component.chunks)
-      bytes += chunk.bytes;
-    if (component.tail)
-      bytes += component.tail->bytes;
-    if (component.private_state)
-      bytes += component.private_state->bytes;
-  }
-  return bytes;
-}
-// Disk eviction for admission or for the metadata allowance decides which
-// conversations survive a restart; name every retired entry so retention
-// losses can be traced.
-bool LogDiskEviction(const cache::DiskEviction& eviction,
-                     std::string_view reason) {
-  if (!eviction)
-    return false;
-  const auto& manifest = eviction.description->Manifest();
-  Logger::Info(
-      "cache",
-      "schema=component-cache-v1 event=disk_entry_evicted reason=" +
-          std::string(reason) +
-          " tokens=" + std::to_string(eviction.description->TokenCount()) +
-          " checkpoint_id=" + std::to_string(manifest.checkpoint.value) +
-          " purpose=" +
-          std::to_string(static_cast<unsigned>(manifest.purpose)) +
-          " superseded=" + std::to_string(eviction.superseded) +
-          " reused=" + std::to_string(eviction.reused) +
-          " payload_bytes=" + std::to_string(PayloadBytes(manifest)));
-  return true;
-}
+using namespace component_cache_detail;
+using Partition = SelectionPartitions::Partition;
 thread_local const ComponentTextCache::DiskMetadataTesting*
     disk_metadata_testing{};
 thread_local const ComponentTextCache::WriteWaitTesting* write_wait_testing{};
+thread_local const ComponentTextCache::DiskClockTesting* disk_clock_testing{};
 // The checkpoint DiscardRetiredWrites is discarding on this thread: its
 // completion runs inside DiscardPending, here, only when it was discarded.
 thread_local std::uint64_t discarding_checkpoint{};
-class FrontierHeadroomRefused final : public std::runtime_error {
-public:
-  FrontierHeadroomRefused() : std::runtime_error("frontier capture headroom") {}
-};
-// Where the disk-only capture stopped for lack of room, with the bytes that
-// step asked for (zero when it asked for none). what() is the logged site.
-class DurableCaptureRefused final : public cache::ResourceExhausted {
-public:
-  DurableCaptureRefused(const char* site, std::size_t requested) noexcept
-      : site_(site), requested_(requested) {}
-  [[nodiscard]] const char* what() const noexcept override { return site_; }
-  [[nodiscard]] std::size_t Requested() const noexcept { return requested_; }
-
-private:
-  const char* site_;
-  std::size_t requested_;
-};
-// A capture the cache refused for lack of room, as `capture_refused` logged
-// it. what() is the reason; Site() names where the capture stopped.
-class CaptureRefused final : public cache::ResourceExhausted {
-public:
-  CaptureRefused(const char* reason, const char* site) noexcept
-      : reason_(reason), site_(site) {}
-  [[nodiscard]] const char* what() const noexcept override { return reason_; }
-  [[nodiscard]] const char* Site() const noexcept { return site_; }
-
-private:
-  const char* reason_;
-  const char* site_;
-};
-// The reason and site of a refused frontier capture, appended to its event.
-std::string FrontierRefusal(const std::exception& error) {
-  auto text = std::string("reason=") + error.what();
-  if (const auto* refused = dynamic_cast<const CaptureRefused*>(&error))
-    text += std::string(" site=") + refused->Site();
-  return text;
-}
-// RAM a checkpoint holds at any depth: each private state, plus at most a
-// window and the partial chunk before it for each window component.
-std::size_t FixedCheckpointBytes(
-    std::span<const cache::ComponentDescriptor> components) {
-  std::size_t bytes = 0;
-  for (const auto& d : components)
-    if (d.kind == cache::ComponentKind::kPrivateState)
-      bytes += d.state_bytes;
-    else if (d.kind == cache::ComponentKind::kWindowRows)
-      bytes += (d.window_rows + d.rows_per_chunk - 1) * d.row_bytes;
-  return bytes;
-}
-// Keeps published chunks on disk for the captures that inherit them: pins on
-// published checkpoints, and the coverage of a still-queued capture they
-// inherit from. Under the serving mutex.
-//
-// `provides` lists every shared chunk the capture owning a coverage hands to
-// its descendants (its sources' and dependencies'), sorted by file; it is
-// set before the capture is queued and fixed after. When the queue moves
-// those sources to another write, that write's publication pins itself here.
-struct ChunkCoverage {
-  std::vector<cache::DiskReadPin> pins;
-  std::shared_ptr<ChunkCoverage> pending;
-  std::vector<cache::PersistenceDependency> provides;
-};
-struct DurableCapture {
-  cache::ResourceCharge metadata;
-  std::shared_ptr<const void> branch;
-  // What keeps the chunks this capture inherits on disk: a pin on its
-  // published ancestor, or the queued capture's `coverage` it inherits from.
-  // `coverage` covers this capture's own chunks for its descendants: through
-  // `inherits` until it publishes, then a pin on itself alone. The
-  // completion lets go of both, so a capture held on for RAM pins nothing it
-  // does not inherit. Under the serving mutex.
-  std::shared_ptr<ChunkCoverage> inherits, coverage;
-  // Shared chunks inherited from a still-queued capture's write.
-  std::vector<cache::PersistenceDependency> dependencies;
-  // DiscardUnusedFrontierWrites chose this write: no capture inherits from
-  // it any more. Under the serving mutex.
-  bool discarding{};
-  cache::DiskManifest manifest;
-  std::vector<cache::PersistenceSource> sources;
-  // When the queue took the write, in submission order (Impl::queued_sequence);
-  // 0 before. Under the serving mutex.
-  std::uint64_t queued{};
-};
-class ComponentSnapshot final : public ContinuationSnapshot {
-public:
-  std::shared_ptr<const cache::Checkpoint> checkpoint;
-  std::shared_ptr<DurableCapture> durable;
-  std::size_t bytes{};
-  std::size_t PayloadBytes() const noexcept override { return bytes; }
-};
-cache::RetentionPurpose Purpose(SnapshotPurpose purpose) {
-  switch (purpose) {
-    case SnapshotPurpose::kRetry:
-      return cache::RetentionPurpose::kRetry;
-    case SnapshotPurpose::kHistory:
-      return cache::RetentionPurpose::kHistory;
-    case SnapshotPurpose::kBranchPoint:
-      return cache::RetentionPurpose::kBranchPoint;
-    case SnapshotPurpose::kContinuation:
-      return cache::RetentionPurpose::kContinuation;
-  }
-  throw std::logic_error("unknown retention purpose");
-}
-void Check(cache::Completion completion) {
-  if (completion.Wait() != cache::TransferResult::kSucceeded)
-    throw std::runtime_error("component cache transfer failed");
-}
-// A published checkpoint that is still resident restores from RAM, so its
-// candidate carries no disk description; its availability still marks every
-// component durable.
-bool Published(const cache::PrefixCandidate& candidate) {
-  if (candidate.durable)
-    return true;
-  return candidate.availability &&
-         !candidate.availability->components.empty() &&
-         std::ranges::all_of(candidate.availability->components,
-                             &cache::ComponentAvailability::durable);
-}
-// Only prompt checkpoints space later disk writes on the same prefix.
-bool Spaced(cache::CheckpointPurpose purpose) {
-  return purpose == cache::CheckpointPurpose::kPrompt;
-}
-bool SpacedCheckpoint(const cache::PrefixCandidate& candidate) {
-  if (candidate.checkpoint && !Spaced(candidate.checkpoint->Purpose()))
-    return false;
-  if (candidate.durable && !Spaced(candidate.durable->Manifest().purpose))
-    return false;
-  return true;
-}
-bool SameOwner(const std::shared_ptr<const void>& a,
-               const std::shared_ptr<const void>& b) {
-  return !a.owner_before(b) && !b.owner_before(a);
-}
-class TransferBatch {
-public:
-  explicit TransferBatch(std::size_t capacity) : capacity_(capacity) {
-    if (!capacity || capacity > jobs_.size())
-      throw std::invalid_argument("invalid cache transfer batch size");
-  }
-  // Acquire returns null when the shared pool is momentarily exhausted. Settle
-  // this batch's own leases before retrying, so a wide batch never fails a
-  // transfer that a narrower one would have completed.
-  template<class Acquire, class Submit>
-  void Add(Acquire acquire, Submit submit) {
-    if (size_ == capacity_)
-      Finish();
-    auto stream = acquire();
-    if (!stream && size_) {
-      Finish();
-      stream = acquire();
-    }
-    if (!stream)
-      throw std::runtime_error("component cache transfer pool exhausted");
-    auto completion = submit(*stream);
-    jobs_[size_++].emplace(Job{std::move(stream), std::move(completion)});
-  }
-  void Finish() {
-    // Jobs keep their streams and completions together. On any exception,
-    // destruction drains every remaining transfer before buffers unwind.
-    for (std::size_t i = 0; i < size_; ++i) {
-      Check(std::move(jobs_[i]->completion));
-      jobs_[i].reset();
-    }
-    size_ = 0;
-  }
-
-private:
-  struct Job {
-    std::unique_ptr<cache::Stream> stream;
-    cache::Completion completion;
-  };
-  std::array<std::optional<Job>, 16> jobs_;
-  std::size_t capacity_, size_{};
-};
-class Events final : public cache::RetentionEventSink {
-public:
-  void Emit(const cache::RetentionEvent& e) noexcept override {
-    try {
-      Logger::Info(
-          "cache",
-          "schema=component-cache-v1 event=retention action=" +
-              std::to_string(static_cast<unsigned>(e.action)) +
-              " reason=" + std::to_string(static_cast<unsigned>(e.reason)) +
-              " tokens=" + std::to_string(e.boundary) +
-              " purpose=" + std::to_string(static_cast<unsigned>(e.purpose)) +
-              " rank=" + std::to_string(e.rank) +
-              " unique_bytes_freed=" + std::to_string(e.unique_bytes_freed) +
-              " ledger_bytes=" + std::to_string(e.ledger_bytes));
-    } catch (...) {
-    }
-  }
-};
-
-std::string HostReserveMessage(std::size_t sessions, std::size_t requested,
-                               std::size_t available) {
-  constexpr std::size_t kMiB = std::size_t{1} << 20;
-  return std::to_string(sessions) +
-         (sessions == 1 ? " session leaves " : " sessions leave ") +
-         std::to_string(available / kMiB) +
-         " MiB for the RAM cache above the " +
-         std::to_string(kHostSnapshotHeadroomBytes / kMiB) +
-         " MiB host reserve" +
-         (requested
-              ? " (" + std::to_string(requested / kMiB) + " MiB requested)"
-              : std::string()) +
-         ". Use fewer --sessions, a smaller --context, or --cache-ram-bytes "
-         "off to serve without RAM checkpoints";
-}
-// A failed restore falls back to a shallower candidate or a cold prefill;
-// say why, or the miss is unexplained (#1432).
-void LogRestoreFailure(std::size_t tokens, std::exception_ptr error) noexcept {
-  try {
-    std::string reason = "unknown";
-    try {
-      std::rethrow_exception(error);
-    } catch (const std::exception& e) {
-      reason = e.what();
-    } catch (...) {
-    }
-    Logger::Info("cache",
-                 "schema=component-cache-v1 event=restore_failed tokens=" +
-                     std::to_string(tokens) + " reason=" + reason);
-  } catch (...) {
-  }
-}
 }  // namespace
 struct ComponentTextCache::Impl {
   struct Entry {
@@ -349,6 +61,8 @@ struct ComponentTextCache::Impl {
     // The live frontier's prompt, to tell whether any checkpoint covers it.
     std::vector<cache::Token> live_tokens;
     cache::Identity live_input;
+    // The adapter selection its latest lease ran; null for stock.
+    std::shared_ptr<const Partition> adapted;
     // Edges of replies within live_tokens, where a chat template trims
     // whitespace from message content: where a reply begins, and where it
     // ends or its final token begins. Kept across live continuations.
@@ -356,6 +70,9 @@ struct ComponentTextCache::Impl {
     // Acquisition order; cold assignment replaces the oldest live frontier.
     std::uint64_t used{};
     bool busy{};
+    // Pinned by ReserveState for a request about to continue this slot's live
+    // frontier, until Acquire takes it or the ticket is destroyed.
+    bool reserved{};
     bool frontier_active{};
     std::thread frontier_worker;
     // The session's shared-state account, when sessions share their
@@ -409,7 +126,7 @@ struct ComponentTextCache::Impl {
     if (!e.live || e.live_tokens.size() <= kUncoveredTokens)
       return false;
     return !index.HasCheckpoint(
-        {identity, e.live_tokens,
+        {Compatibility(e.adapted.get()), e.live_tokens,
          cache::InputIdentity(e.live_tokens.size(), e.live_input)},
         e.live_tokens.size() - kUncoveredTokens);
   }
@@ -446,16 +163,19 @@ struct ComponentTextCache::Impl {
     cache::PrefixQuery query;
     std::uint64_t waited{};
   };
+  auto DigestOf(const cache::Identity& tree) const {  // Reads no registry.
+    return SelectionPartitions::DigestOf(identity, digest, tree);
+  }
   // A disk-only capture reads its rows in place from the slot, so assigning
   // `e` to another prompt fails its queued write. A write is worth waiting
   // for when the prefill it saves exceeds the cost of restoring it from
-  // disk. A prefix of the prompt saves the request's prefill from its best
-  // restorable boundary in `found`; any other write saves its own
-  // conversation's prefill past what is published or shared with the
-  // prompt. Skips `waited`, a write the caller already waited for (the
-  // scheduler's publication wait), which decided that waiting longer is not
-  // worth it. One candidate per checkpoint, among `only` when given.
-  // Requires mutex.
+  // disk. A prefix of the prompt in its selection saves the request's
+  // prefill from its best restorable boundary in `found`; any other write
+  // saves its own conversation's prefill past what is published or, in the
+  // prompt's selection only, shared with the prompt. Skips `waited`, a write
+  // the caller already waited for (the scheduler's publication wait), which
+  // decided that waiting longer is not worth it. One candidate per
+  // checkpoint, among `only` when given. Requires mutex.
   std::vector<WriteCandidate> WorthyWrites(
       Entry& e, const cache::PrefixQuery& query,
       const cache::PrefixLookup& found, std::uint64_t waited,
@@ -498,21 +218,25 @@ struct ComponentTextCache::Impl {
         continue;
       const auto& manifest = (*capture)->manifest;
       const auto& tokens = manifest.tokens;
+      const bool same = manifest.compatibility == DigestOf(query.compatibility);
       const std::size_t common =
-          std::ranges::mismatch(tokens, prompt).in1 - tokens.begin();
-      // Acquire skips an unaligned checkpoint below the prompt end.
+          same ? std::ranges::mismatch(tokens, prompt).in1 - tokens.begin() : 0;
+      // No prefix across selections; Acquire skips unaligned interior ones.
       const bool own =
-          query.reuse && common == tokens.size() &&
+          query.reuse && same && common == tokens.size() &&
           manifest.input == At(query.input, tokens.size()) &&
           (manifest.purpose == cache::CheckpointPurpose::kGenerated ||
            capabilities.prompt_tail_reuse || tokens.size() % alignment == 0 ||
            tokens.size() == prompt.size());
+      const auto* compatibility = IdentityOf(manifest.compatibility);
       const std::size_t from =
           own ? best
-              : restorable(index.Lookup({identity, tokens,
+          : compatibility
+              ? restorable(index.Lookup({*compatibility, tokens,
                                          cache::InputIdentity(tokens.size(),
                                                               manifest.input)}),
-                           common);
+                           common)
+              : common;
       if (from >= tokens.size())
         continue;
       const double saved =
@@ -531,11 +255,10 @@ struct ComponentTextCache::Impl {
     return queue ? queue->WritesAhead(id) : SIZE_MAX;
   }
   // How long `candidate` alone is worth waiting for: its saving, within
-  // kWriteWaitCap for a prefix of the prompt and other_write_wait_cap for
-  // another conversation's write.
+  // own_write_wait_cap for a prefix of the prompt, else other_write_wait_cap.
   double WaitSeconds(const WriteCandidate& candidate) const {
     const auto cap = candidate.own
-                         ? std::chrono::duration<double>(kWriteWaitCap)
+                         ? std::chrono::duration<double>(own_write_wait_cap)
                          : std::chrono::duration<double>(other_write_wait_cap);
     return std::min(candidate.saved, cap.count());
   }
@@ -664,9 +387,8 @@ struct ComponentTextCache::Impl {
         const auto now = Clock::now();
         auto until = now;
         for (const auto& candidate : worthy) {
-          const auto cap = candidate.own
-                               ? std::chrono::milliseconds(kWriteWaitCap)
-                               : other_write_wait_cap;
+          const auto cap =
+              candidate.own ? own_write_wait_cap : other_write_wait_cap;
           until = std::max(
               until,
               std::min(
@@ -787,8 +509,42 @@ struct ComponentTextCache::Impl {
   std::unique_ptr<ComponentCacheResources> resources;
   cache::Identity identity;
   cache::CompatibilityDigest digest;
+  // Adapter selections' partitions; stock needs none. Under mutex.
+  std::unique_ptr<SelectionPartitions> selections;
+  const cache::Identity& Compatibility(const Partition* partition) const {
+    return partition ? partition->identity : identity;
+  }
+  const cache::CompatibilityDigest& Digest(const Partition* partition) const {
+    return partition ? partition->digest : digest;
+  }
+  // Stock's or a registered selection's tree; null for any other digest.
+  const cache::Identity* IdentityOf(
+      const cache::CompatibilityDigest& compatibility) const {
+    if (compatibility == digest)
+      return &identity;
+    return selections ? selections->Find(compatibility) : nullptr;
+  }
+  // A selection's tree: stock's for none, null for an unregistered one.
+  const cache::Identity* TreeOf(std::span<const std::uint8_t> selection) const {
+    return IdentityOf(SelectionPartitions::DigestFor(digest, selection));
+  }
+  // A selection's partition, registered if new: an Acquire's, or a recovered
+  // or published checkpoint's (Join), even if pruned while it was queued.
+  std::shared_ptr<const Partition> Register(
+      const cache::CompatibilityDigest& compatibility) {
+    if (!selections)
+      selections = std::make_unique<SelectionPartitions>(ledger, identity);
+    return selections->Register(compatibility, index,
+                                resources->adapter->Components());
+  }
+  const cache::Identity* Join(const cache::CompatibilityDigest& compatibility) {
+    return compatibility == digest ? &identity
+           : SelectionPartitions::Adapted(digest, compatibility)
+               ? &Register(compatibility)->identity
+               : nullptr;
+  }
   cache::DiskFileId nonce{};
-  Events events;
+  Events events{identity, digest};
   // Durable descriptions in the index retain a Store facade until index and
   // retention teardown have finished using its publication pins.
   std::unique_ptr<cache::DiskStore> disk;
@@ -838,9 +594,14 @@ struct ComponentTextCache::Impl {
   // writing at about 0.4 GB/s published 2 s in, and the 5 s cap timed out
   // on the two queued behind it.
   static constexpr std::chrono::milliseconds kOtherWriteWaitCap{1500};
-  // kOtherWriteWaitCap, or a test's WriteWaitTesting at construction.
-  std::chrono::milliseconds other_write_wait_cap{
-      write_wait_testing ? write_wait_testing->other_cap : kOtherWriteWaitCap};
+  // kOtherWriteWaitCap and kWriteWaitCap, or a test's WriteWaitTesting at
+  // construction; 32-bit, so sizeof(Impl), which is charged, stays the same.
+  using WaitCap = std::chrono::duration<std::int32_t, std::milli>;
+  WaitCap other_write_wait_cap{std::chrono::duration_cast<WaitCap>(
+      write_wait_testing ? write_wait_testing->other_cap : kOtherWriteWaitCap)};
+  WaitCap own_write_wait_cap{std::chrono::duration_cast<WaitCap>(
+      write_wait_testing ? write_wait_testing->own_cap.value_or(kWriteWaitCap)
+                         : kWriteWaitCap)};
   // After this many consecutive timeouts a slot's acquires wait at most
   // once in 2^kWriteWaitBackoffSteps (AwaitWrites): at most 5 s per 16
   // turns for a write that cannot finish in time. The count is per slot, not
@@ -872,11 +633,43 @@ struct ComponentTextCache::Impl {
   // writes in the queue's order. Taken before mutex, never under it:
   // TrySubmit runs superseded writes' completions, which take mutex.
   std::mutex submission_mutex;
+  // Guarded back-pointer for RAII slot pins held in StateClaim::pinned_slot.
+  struct LiveSelf {
+    std::mutex mutex;
+    Impl* impl{nullptr};
+    explicit LiveSelf(Impl* p) noexcept : impl(p) {}
+  };
+  struct SlotPin {
+    std::shared_ptr<LiveSelf> target;
+    std::size_t slot{0};
+    bool active{false};
+    SlotPin(std::shared_ptr<LiveSelf> t, std::size_t s) noexcept
+        : target(std::move(t)), slot(s), active(true) {}
+    ~SlotPin() {
+      if (!active || !target)
+        return;
+      const std::lock_guard outer(target->mutex);
+      if (Impl* cache = target->impl) {
+        const std::lock_guard lock(cache->mutex);
+        cache->entries.at(slot)->reserved = false;
+      }
+    }
+    SlotPin(const SlotPin&) = delete;
+    SlotPin& operator=(const SlotPin&) = delete;
+    void Disarm() noexcept { active = false; }
+  };
+  std::shared_ptr<LiveSelf> live_self{std::make_shared<LiveSelf>(this)};
+  std::shared_ptr<SlotPin> PinSlotLocked(std::size_t slot) {
+    entries.at(slot)->reserved = true;
+    return std::make_shared<SlotPin>(live_self, slot);
+  }
   // At most one pressure demotion may hold payload beyond logical removal.
   // A full queue or this occupied slot drops further victims immediately.
   std::shared_ptr<const cache::Checkpoint> demotion;
   cache::CheckpointId demotion_id{};
   std::size_t disk_capacity{}, disk_step{};
+  // --cache-disk-max-age; zero keeps disk checkpoints until space is needed.
+  std::chrono::seconds disk_max_age{};
   // RAM that disk checkpoint metadata may hold (cache::DiskMetadataAllowance).
   std::size_t disk_metadata_allowance{SIZE_MAX};
   // The cache's own RAM budget. The ledger limit adds what the slots pinned.
@@ -885,6 +678,8 @@ struct ComponentTextCache::Impl {
   // RAM backing committed only to copy captures on their way to disk.
   std::size_t disk_backing{};
   bool ram_enabled{true};
+  // A host-pressure episode was logged; cleared when the shortfall ends.
+  bool host_pressure_reported{};  // Packed: sizeof(Impl) is charged.
   // This cache's own share of the state pages it may hold (see budget).
   std::size_t lender_grant{};
   // Checkpoints evicted so sessions could borrow their pages back.
@@ -893,16 +688,13 @@ struct ComponentTextCache::Impl {
   // the pages, so evicting them frees nothing, and the restored session needs
   // their records (#1432). Sheds leave them alone.
   std::vector<cache::CheckpointId> restoring;
-  // A host-pressure episode was logged; cleared when the shortfall ends.
-  bool host_pressure_reported{};
   cache::ResourceCharge metadata;
 
   // Sizes a streamed model's expert cache once the sessions exist and the
-  // prompt cache committed its backing: what the cache holds plus the host
-  // memory available now, less the runner's headroom and the prompt-cache
-  // budget still to commit (`backing_bytes` beyond what was prepared). The
-  // backing may hold less than it prepares: the log reports what it
-  // committed.
+  // prompt cache committed its backing: what the cache holds plus the memory it
+  // may grow into (Store::AvailableBytes), less the runner's headroom and, in
+  // host memory, the prompt-cache budget still to commit (`pending`, logged
+  // with what the backing committed, which may be less than it prepared).
   void FitExpertCache(const TextRunnerExpertCacheClaim& claim,
                       std::size_t backing_bytes) const {
     if (!claim.store)
@@ -930,8 +722,9 @@ struct ComponentTextCache::Impl {
                                         ? resources->committed_backing_bytes()
                                         : prepared;
     const std::uint64_t cached = claim.store->GetStats().cache_bytes;
-    const std::uint64_t available = ext::HostAvailableBytes();
-    const std::uint64_t keep = claim.headroom_bytes + pending;
+    const std::uint64_t available = claim.store->AvailableBytes();
+    const std::uint64_t keep =
+        claim.headroom_bytes + (claim.store->InDeviceMemory() ? 0 : pending);
     const std::uint64_t grant =
         available > keep ? cached + (available - keep)
                          : cached - std::min(cached, keep - available);
@@ -959,7 +752,8 @@ struct ComponentTextCache::Impl {
   Impl(std::shared_ptr<TextModelRunner> runner, std::size_t count,
        std::size_t ram, std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
-       bool automatic_ram, bool ram_on, TextRunnerExpertCacheClaim experts)
+       bool automatic_ram, bool ram_on, TextRunnerExpertCacheClaim experts,
+       std::function<std::size_t()> automatic_ram_limit)
       : runner(std::move(runner)),
         // Disk transfers lease one fixed pinned staging buffer: one piece for
         // writes, whose speed a larger piece does not change (#562), and
@@ -977,7 +771,7 @@ struct ComponentTextCache::Impl {
         }()),
         resources(this->runner->CreateComponentCacheResourcesForSessions(
             ledger, ram, count)),
-        identity(resources->adapter->CompatibilityIdentity()),
+        identity(OnThisDevice(*resources->adapter)),
         index(ledger),
         retention(ledger, index, &events),
         ram_enabled(ram_on) {
@@ -1049,6 +843,7 @@ struct ComponentTextCache::Impl {
     // RAM cache limit for a runner that pins its slots; computed before the
     // branch below so a short host refuses the load before anything commits.
     std::size_t pinned{}, limit{}, borrowable{}, own_grant{};
+    mem::UsableBorrow usable{};
     if (ram_enabled && resources->commit_backing) {
       const auto claim = this->runner->ResourceClaim();
       // This observation is after slots and disk recovery allocated. Pinned
@@ -1067,22 +862,40 @@ struct ComponentTextCache::Impl {
       // Promised but unwritten session state the cache may borrow; its
       // pages go back to the sessions on demand. Zero without lending.
       borrowable = mem::StateLedger::Process().BorrowableBytes();
+      usable = mem::UsableBorrowForHost(borrowable);
       const auto automatic =
           SaturatingAdd(SaturatingAdd(measured, owned / 2), borrowable);
       const auto host_ceiling =
           claim.retained_snapshot_ceiling_bytes.value_or(measured);
       const auto ceiling =
           SaturatingAdd(SaturatingAdd(host_ceiling, owned), borrowable);
+      // A configured host reserve replaces the automatic cap: the cache
+      // takes what the reserve leaves.
       automatic_bytes =
-          std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes, automatic);
+          mem::HostReserveConfigured()
+              ? automatic
+              : std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes,
+                         automatic);
       // Staging is pinned host memory too, so the host keeps its reserve
       // only if both fit under the ceiling.
       const auto staging = ledger.Limits().staging_bytes;
       const auto requested = ram;
       max_bytes = ceiling > staging ? ceiling - staging : 0;
       ram = std::min(ram, max_bytes);
-      if (automatic_ram)
-        ram = std::min(ram, automatic);
+      // A bound from outside this host, asked now that the slots exist: a
+      // TP2 rank 0 waits here for what rank 1's store can hold.
+      const auto outside = automatic_ram && automatic_ram_limit
+                               ? automatic_ram_limit()
+                               : std::numeric_limits<std::size_t>::max();
+      if (automatic_ram) {
+        if (outside < std::min(ram, automatic))
+          Logger::Info("cache",
+                       "schema=component-cache-v1 event=ram_cache_limited "
+                       "automatic_bytes=" +
+                           std::to_string(std::min(ram, automatic)) +
+                           " limit_bytes=" + std::to_string(outside));
+        ram = std::min({ram, automatic, outside});
+      }
       // Within the host ceiling and the limit the slots allocated under. Other
       // charges above the budget are refused here, as without pins.
       limit = std::min(
@@ -1095,7 +908,7 @@ struct ComponentTextCache::Impl {
             max_bytes > borrowable ? max_bytes - borrowable : 0;
         auto own = std::min(requested, own_max);
         if (automatic_ram)
-          own = std::min(own, automatic - borrowable);
+          own = std::min({own, automatic - borrowable, outside});
         const auto own_limit = std::min(
             {SaturatingAdd(own, pinned), own_max, ledger.Limits().ram_bytes});
         own_grant = std::min(own, own_limit > pinned ? own_limit - pinned : 0);
@@ -1106,13 +919,13 @@ struct ComponentTextCache::Impl {
           "requested_bytes=" +
               std::to_string(requested) +
               " host_ceiling_bytes=" + std::to_string(host_ceiling) +
+              CeilingTermsText(claim.retained_snapshot_ceiling_bytes) +
               " owned_manifest_bytes=" + std::to_string(owned_manifest_bytes) +
               " slot_pinned_bytes=" + std::to_string(pinned) +
               " staging_capacity_bytes=" + std::to_string(staging) +
               " ledger_ram_bytes=" + std::to_string(charged) +
-              " borrowable_bytes=" + std::to_string(borrowable) +
-              " proposed_grant_bytes=" + std::to_string(granted) +
-              " additional_bytes=" +
+              BorrowFields(borrowable, usable) + " proposed_grant_bytes=" +
+              std::to_string(granted) + " additional_bytes=" +
               std::to_string(SaturatingAdd(
                   granted - std::min(granted, owned_manifest_bytes), staging)));
       // The ceiling is measured after the slots allocated. When they leave
@@ -1121,21 +934,24 @@ struct ComponentTextCache::Impl {
       // (#1053). An explicit budget below the other charges is the
       // operator's setting, not the host's state.
       const bool host_bound = automatic_ram || ram < requested;
-      if (max_bytes < charged || !granted || (limit < charged && host_bound)) {
-        Logger::Warn("cache",
-                     "schema=component-cache-v1 event=ram_cache_refused "
-                     "sessions=" +
-                         std::to_string(count) + " " +
-                         ext::DescribeHostMemory(ext::SampleHostMemory()));
-        throw std::runtime_error(HostReserveMessage(
-            count, requested, max_bytes > pinned ? max_bytes - pinned : 0));
-      }
+      const bool outside_bound = automatic_ram && outside < automatic;
+      if (outside_bound && (!granted || limit < charged))
+        throw std::runtime_error(
+            "the TP peer can hold " + std::to_string(outside) +
+            " bytes of prompt cache, below the " + std::to_string(charged) +
+            " bytes this cache already holds for its sessions and metadata: "
+            "free host memory on the peer, or run both ranks with "
+            "--cache-ram-bytes off");
+      if (max_bytes < charged || !granted || (limit < charged && host_bound))
+        RefuseRamAdmission(count, requested,
+                           max_bytes > pinned ? max_bytes - pinned : 0, usable);
       if (limit < charged)
         throw std::runtime_error(
             "--cache-ram-bytes " + std::to_string(requested) +
             " is below the " + std::to_string(charged) +
             " bytes the cache already holds for its sessions and metadata");
     }
+    LenderGrantGuard lender_guard;
     if (!ram_enabled) {
       // Only disk captures copy through backing, so without a disk cache no
       // pool exists.
@@ -1148,7 +964,7 @@ struct ComponentTextCache::Impl {
           // The staging backing is all the cache's own: no part of it stands
           // for promised session state, and it lends no pages (#1260).
           lender_grant = ram;
-          mem::StateLedger::Process().AddLenderGrant(lender_grant);
+          lender_guard.Add(lender_grant);
           resources->commit_backing(ram);
         } else {
           // No pool exists, so a payload allocation must fail, not crash.
@@ -1170,8 +986,9 @@ struct ComponentTextCache::Impl {
       // its own; only those beyond it stand for promised session state. The
       // backing reads it while committing.
       lender_grant = borrowable ? std::min(own_grant, ram) : ram;
-      mem::StateLedger::Process().AddLenderGrant(lender_grant);
+      lender_guard.Add(lender_grant);
       resources->commit_backing(ram);
+      LogDeferredBacking(*resources, ram, borrowable, usable);
       slot_pinned_bytes = pinned;
     } else {
       // Slots allocated under the host ceiling; return to the budget. This
@@ -1187,10 +1004,16 @@ struct ComponentTextCache::Impl {
                                         : cache::DiskMetadataAllowance(budget);
       catalog = std::make_unique<cache::DiskCatalog>(
           ledger, *disk, index, options->capacity_bytes,
-          disk_metadata_allowance, &*recovered_tokens);
+          disk_metadata_allowance, &*recovered_tokens,
+          disk_clock_testing ? disk_clock_testing->clock
+                             : cache::DiskWallClock{});
       recovered_tokens.reset();
       if (testing && testing->recovered)
         testing->recovered(*disk);
+      // What is too old leaves before either trim ranks what is left, and
+      // before indexing, like the metadata trim below.
+      disk_max_age = options->max_age;
+      (void)RetireAgedDisk();
       // Recovered checkpoints over the allowance retire before indexing, so
       // their index records are never charged; orphan reclamation has not
       // started yet, so no wait is needed.
@@ -1215,15 +1038,16 @@ struct ComponentTextCache::Impl {
       for (const auto& durable : disk->Entries()) {
         cache::ExecutionHistory::ObserveDurableId(
             durable.Manifest().checkpoint);
-        if (durable.Manifest().compatibility != digest)
+        const auto* compatibility = Join(durable.Manifest().compatibility);
+        if (!compatibility)
           continue;
-        // The store holds no recovered tokens: rebuild each from the
-        // catalog's trie, one checkpoint at a time.
+        // The store holds no recovered tokens: rebuild each from the trie.
         const auto id = durable.Manifest().checkpoint;
         (void)catalog->VisitTokens(id, [&](std::span<const cache::Token> t) {
-          (void)index.Insert(identity, catalog->Find(id), t);
+          (void)index.Insert(*compatibility, catalog->Find(id), t);
         });
       }
+      events.Observe(*catalog, options->directory);
       streaming = std::make_unique<cache::StreamedStore>(
           ledger, *disk, ledger.Limits().staging_bytes, resources->staging,
           resources->stream);
@@ -1231,6 +1055,13 @@ struct ComponentTextCache::Impl {
                                   resources->restore_stream);
       disk_capacity = options->capacity_bytes;
       disk_step = options->min_checkpoint_step_tokens;
+      // The adapter's disk-tier observers, when it has any.
+      cache::DiskObservers disk_observers;
+      if (const auto* observed = dynamic_cast<const cache::DiskObserved*>(
+              resources->adapter.get()))
+        disk_observers = observed->DiskTierObservers();
+      if (disk_observers.removed)
+        disk->SetRemovalObserver(disk_observers.removed);
       disk->ReclaimOrphans();
       if (disk->Stats().managed_bytes > disk_capacity) {
         // A lowered --cache-disk-bytes keeps its meaning: reclaim orphans and
@@ -1254,6 +1085,8 @@ struct ComponentTextCache::Impl {
               "cache",
               "schema=component-cache-v1 event=disk_over_budget" + fields);
       }
+      if (disk_observers.opened)
+        disk_observers.opened(*disk);
       queue = std::make_unique<cache::PersistenceQueue>(
           ledger, *streaming, kPersistenceDepth, ram,
           // The writer does not yield to a slot that is busy only because
@@ -1274,7 +1107,21 @@ struct ComponentTextCache::Impl {
               return entry->busy && !entry->write_waiting;
             });
           },
-          [this](cache::CheckpointId id, bool success) {
+          [this, published = std::move(disk_observers.published)](
+              cache::CheckpointId id, bool success) {
+            // The job still holds its sources here.
+            if (success && published) {
+              try {
+                published(*disk, id);
+              } catch (const std::exception& exception) {
+                Logger::Warn("cache",
+                             std::string("event=disk_published_observer_failed "
+                                         "reason=") +
+                                 exception.what());
+              } catch (...) {
+                Logger::Warn("cache", "event=disk_published_observer_failed");
+              }
+            }
             // The job releases its staged backing as it completes; waiting
             // captures also poll, so this only shortens their wait.
             staging_released.notify_all();
@@ -1291,9 +1138,11 @@ struct ComponentTextCache::Impl {
             if (was_demoted)
               demotion_id = {};
             std::size_t tokens = 0;
+            std::optional<cache::CompatibilityDigest> partition;
             for (auto& checkpoint : pending)
               if (checkpoint && checkpoint->Id() == id) {
                 tokens = checkpoint->Tokens().size();
+                partition = DigestOf(checkpoint->Compatibility());
                 checkpoint.reset();
               }
             std::shared_ptr<DurableCapture> completed;
@@ -1301,6 +1150,7 @@ struct ComponentTextCache::Impl {
               if (capture && capture->manifest.checkpoint == id) {
                 completed = capture;
                 tokens = capture->manifest.tokens.size();
+                partition = capture->manifest.compatibility;
                 capture.reset();
               }
             // Its descendants hold what they need of its coverage.
@@ -1344,6 +1194,11 @@ struct ComponentTextCache::Impl {
                                                          : ""));
               return;
             }
+            // Rejoin its selection's partition before tracking: one pruned
+            // while the write was queued registers again. When that does not
+            // fit, the publication stays untracked, as after a failed Track,
+            // and restart recovers it.
+            const auto* compatibility = partition ? Join(*partition) : nullptr;
             // Over the metadata allowance, older checkpoints retire first.
             catalog->Track(id, [](const auto& eviction) {
               (void)LogDiskEviction(eviction, "metadata");
@@ -1395,9 +1250,13 @@ struct ComponentTextCache::Impl {
                   if (entry->branch == completed->branch &&
                       (!entry->durable || entry->durable->TokenCount() < count))
                     entry->durable = description;
-              auto found = index.Lookup(
-                  {identity, description->Tokens(),
-                   cache::InputIdentity(count, description->Manifest().input)});
+              auto found =
+                  compatibility
+                      ? index.Lookup(
+                            {*compatibility, description->Tokens(),
+                             cache::InputIdentity(
+                                 count, description->Manifest().input)})
+                      : cache::PrefixLookup{};
               bool attached = false;
               for (const auto& candidate : found.candidates) {
                 if (candidate.checkpoint && candidate.checkpoint->Id() == id) {
@@ -1405,8 +1264,8 @@ struct ComponentTextCache::Impl {
                   attached = true;
                 }
               }
-              if (!attached)
-                (void)index.Insert(identity, description);
+              if (!attached && compatibility)
+                (void)index.Insert(*compatibility, description);
               std::size_t prior = 0;
               for (const auto& candidate : found.candidates)
                 if (candidate.boundary < count && Published(candidate) &&
@@ -1472,6 +1331,7 @@ struct ComponentTextCache::Impl {
             " ram_cache=" + (ram_enabled ? "on" : "off") +
             " disk_backing_bytes=" + std::to_string(disk_backing) +
             " borrowable_bytes=" + std::to_string(borrowable) +
+            " usable_borrow_bytes=" + std::to_string(usable.bytes) +
             " own_grant_bytes=" + std::to_string(lender_grant));
     // Sessions that need pages back while the host is at its floor evict
     // checkpoints here, as capture pressure does: the state pool's thread
@@ -1491,8 +1351,13 @@ struct ComponentTextCache::Impl {
           ++state_sheds;
         return reclaimed;
       });
+    lender_guard.Disarm();
   }
   ~Impl() {
+    {
+      const std::lock_guard outer(live_self->mutex);
+      live_self->impl = nullptr;
+    }
     {
       decltype(warmups) stopped;
       {
@@ -1530,6 +1395,23 @@ struct ComponentTextCache::Impl {
   // The store reports a failed startup reclamation to every waiter: warn
   // once.
   std::atomic<bool> reclamation_failure_logged{};
+  std::size_t RetireAgedDisk() {
+    if (!catalog || disk_max_age.count() <= 0)
+      return 0;
+    WaitForDiskReclamation();
+    const std::lock_guard lock(mutex);
+    const auto retired =
+        catalog->RetireUnusedFor(disk_max_age, [](const auto& eviction) {
+          (void)LogDiskEviction(eviction, "max_age");
+        });
+    if (retired)
+      Logger::Info("cache",
+                   "schema=component-cache-v1 event=disk_evicted "
+                   "reason=max_age entries=" +
+                       std::to_string(retired) +
+                       " max_age_s=" + std::to_string(disk_max_age.count()));
+    return retired;
+  }
   void WaitForDiskReclamation() {
     if (!disk)
       return;
@@ -1570,7 +1452,8 @@ struct ComponentTextCache::Impl {
     // and learned boundaries, plus the one grid a lease selects to keep a
     // long document's prefix on disk (Lease::PersistGrid). Grids never count
     // as spacing priors, so they cannot consume the allowance of a turn.
-    if (!queue ||
+    const auto compatibility = DigestOf(checkpoint->Compatibility());
+    if (!queue || !compatibility ||
         (checkpoint->Purpose() == cache::CheckpointPurpose::kGrid && !grid))
       return 0;
     {
@@ -1584,27 +1467,29 @@ struct ComponentTextCache::Impl {
       if (!demoting &&
           checkpoint->Purpose() != cache::CheckpointPurpose::kLearned &&
           checkpoint->Purpose() != cache::CheckpointPurpose::kGenerated) {
-        auto found = index.Lookup({identity, checkpoint->Tokens(),
-                                   cache::InputIdentity(checkpoint->Boundary(),
-                                                        checkpoint->Input())});
+        auto found =
+            index.Lookup({checkpoint->Compatibility(), checkpoint->Tokens(),
+                          cache::InputIdentity(checkpoint->Boundary(),
+                                               checkpoint->Input())});
         std::size_t prior = 0;
         for (const auto& candidate : found.candidates)
           if (Published(candidate) && SpacedCheckpoint(candidate))
             prior =
                 std::max(prior, static_cast<std::size_t>(candidate.boundary));
         for (const auto& queued : pending)
-          if (queued && compatible_prefix(queued->Tokens(), queued->Input()) &&
+          if (queued && DigestOf(queued->Compatibility()) == compatibility &&
+              compatible_prefix(queued->Tokens(), queued->Input()) &&
               Spaced(queued->Purpose()))
             prior =
                 std::max(prior, static_cast<std::size_t>(queued->Boundary()));
         for (const auto& queued : pending_durable)
-          if (queued &&
+          if (queued && queued->manifest.compatibility == compatibility &&
               compatible_prefix(queued->manifest.tokens,
                                 queued->manifest.input) &&
               Spaced(queued->manifest.purpose))
             prior = std::max(prior, queued->manifest.tokens.size());
         if (prior && checkpoint->Boundary() - prior < disk_step) {
-          Logger::Info(
+          Logger::Debug(
               "cache",
               "schema=component-cache-v1 event=persistence_refused "
               "reason=min_step tokens=" +
@@ -1617,7 +1502,7 @@ struct ComponentTextCache::Impl {
     cache::DiskManifest manifest{
         .checkpoint = checkpoint->Id(),
         .lineage = checkpoint->Lineage(),
-        .compatibility = digest,
+        .compatibility = *compatibility,
         .input = checkpoint->Input(),
         .tokens = {checkpoint->Tokens().begin(), checkpoint->Tokens().end()},
         .purpose = checkpoint->Purpose(),
@@ -1888,10 +1773,14 @@ struct ComponentTextCache::Impl {
     }
   }
   bool WithinDiskStep(std::span<const cache::Token> tokens,
-                      const cache::Identity& input) {
+                      const cache::Identity& input,
+                      const cache::CompatibilityDigest& own) {
     const std::lock_guard lock(mutex);
-    auto found = index.Lookup(
-        {identity, tokens, cache::InputIdentity(tokens.size(), input)});
+    const auto* registered = IdentityOf(own);
+    auto found =
+        registered ? index.Lookup({*registered, tokens,
+                                   cache::InputIdentity(tokens.size(), input)})
+                   : cache::PrefixLookup{};
     std::size_t prior = 0;
     for (const auto& candidate : found.candidates)
       if (Published(candidate) && SpacedCheckpoint(candidate))
@@ -1901,12 +1790,13 @@ struct ComponentTextCache::Impl {
              std::equal(prefix.begin(), prefix.end(), tokens.begin());
     };
     for (const auto& checkpoint : pending)
-      if (checkpoint && compatible(checkpoint->Tokens(), checkpoint->Input()) &&
+      if (checkpoint && DigestOf(checkpoint->Compatibility()) == own &&
+          compatible(checkpoint->Tokens(), checkpoint->Input()) &&
           Spaced(checkpoint->Purpose()))
         prior =
             std::max(prior, static_cast<std::size_t>(checkpoint->Boundary()));
     for (const auto& capture : pending_durable)
-      if (capture &&
+      if (capture && capture->manifest.compatibility == own &&
           compatible(capture->manifest.tokens, capture->manifest.input) &&
           Spaced(capture->manifest.purpose))
         prior = std::max(prior, capture->manifest.tokens.size());
@@ -1942,18 +1832,17 @@ struct ComponentTextCache::Impl {
       }
       return std::size_t{0};
     };
-    // A refused capture lets go of its sources at once: rows it observes
-    // in place would otherwise read as a pending write.
-    if (WithinDiskStep(capture->manifest.tokens, capture->manifest.input) &&
-        capture->manifest.purpose != cache::CheckpointPurpose::kLearned &&
-        capture->manifest.purpose != cache::CheckpointPurpose::kGenerated) {
-      capture->sources.clear();
-      return skipped("disk_step");
-    }
-    // The job's metadata is optional too: a full ledger refuses the write,
-    // not the request that captured it.
+    // Both the prefix lookup and the job reserve metadata. If either
+    // fails, release the observed rows and ancestor pins immediately.
     std::optional<cache::PersistenceJob> job;
     try {
+      if (WithinDiskStep(capture->manifest.tokens, capture->manifest.input,
+                         capture->manifest.compatibility) &&
+          capture->manifest.purpose != cache::CheckpointPurpose::kLearned &&
+          capture->manifest.purpose != cache::CheckpointPurpose::kGenerated) {
+        capture->sources.clear();
+        return skipped("disk_step");
+      }
       job.emplace(ledger, File(1, capture->manifest.checkpoint.value),
                   capture->manifest, std::move(capture->sources),
                   capture->dependencies);
@@ -2034,6 +1923,8 @@ struct ComponentTextCache::Lease::Impl {
   cache::SlotLease slot;
   std::unique_ptr<TextRunnerState> state;
   cache::InputIdentity input;
+  // The request's adapter selection; null for stock.
+  std::shared_ptr<const Partition> adapted;
   std::vector<cache::Token> prompt;
   std::size_t cached{}, restored{}, stable{}, capture_boundary{};
   // Restored bytes that took no copy: rows whose pages the slot now shares.
@@ -2044,6 +1935,8 @@ struct ComponentTextCache::Lease::Impl {
   bool disk_hit{}, active{true}, preserve_source{};
   // False keeps every checkpoint this lease captures in RAM only.
   bool persist{true};
+  // False skips all RAM, disk, and live-frontier retention for this lease.
+  bool capture{true};
   bool generated_frontier{false};
   cache::CheckpointId source{};
   std::array<cache::CheckpointId, cache::RetentionPolicy::kRecordLimit>
@@ -2074,10 +1967,12 @@ struct ComponentTextCache::Lease::Impl {
   }
   Impl(ComponentTextCache::Impl* cache, ComponentTextCache::Impl::Entry* entry,
        cache::SlotLease&& slot, std::span<const cache::Token> prompt,
-       cache::InputIdentity input, std::size_t stable)
+       cache::InputIdentity input, std::shared_ptr<const Partition> adapted,
+       std::size_t stable)
       : cache(cache),
         entry(entry),
         input(std::move(input)),
+        adapted(std::move(adapted)),
         prompt(prompt.begin(), prompt.end()),
         stable(stable),
         edit_metadata(cache->ledger
@@ -2094,7 +1989,7 @@ struct ComponentTextCache::Lease::Impl {
       std::optional<std::size_t> new_payload_bytes = {}) const {
     return {
         .tokens = tokens,
-        .compatibility = cache->identity,
+        .compatibility = cache->Compatibility(adapted.get()),
         .input = At(input, std::min(tokens.size(), prompt.size())),
         .purpose = Purpose(purpose),
         .stable = std::min(stable, tokens.size()),
@@ -2148,7 +2043,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   const auto capture_input =
       At(input, std::min(capture_tokens.size(), prompt.size()));
   if (!generated_frontier && purpose != SnapshotPurpose::kBranchPoint &&
-      cache->WithinDiskStep(capture_tokens, capture_input))
+      cache->WithinDiskStep(capture_tokens, capture_input,
+                            cache->Digest(adapted.get())))
     return {};
   const auto positions = cache->resources->adapter->Positions(slot.Execution());
   const auto descriptors = cache->resources->adapter->Components();
@@ -2269,7 +2165,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   manifest.lineage = pending_ancestor ? pending_ancestor->manifest.lineage
                      : ancestor       ? ancestor->Manifest().lineage
                                       : entry->history->Lineage();
-  manifest.compatibility = cache->digest;
+  manifest.compatibility = cache->Digest(adapted.get());
   manifest.input = capture_input;
   manifest.tokens = capture_tokens;
   manifest.purpose = generated_frontier ? cache::CheckpointPurpose::kGenerated
@@ -2525,10 +2421,12 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
 ComponentTextCache::ComponentTextCache(
     std::shared_ptr<TextModelRunner> runner, std::size_t count, std::size_t ram,
     const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts)
+    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts,
+    std::function<std::size_t()> automatic_ram_limit)
     : impl_(std::make_unique<Impl>(std::move(runner), count, ram,
                                    std::max(ram, ceiling), disk, automatic_ram,
-                                   ram_enabled, experts)) {}
+                                   ram_enabled, experts,
+                                   std::move(automatic_ram_limit))) {}
 ComponentTextCache::DiskMetadataTesting::DiskMetadataTesting(
     std::size_t allowance, std::function<void(cache::DiskStore&)> hook)
     : allowance_bytes(allowance),
@@ -2539,9 +2437,16 @@ ComponentTextCache::DiskMetadataTesting::DiskMetadataTesting(
 ComponentTextCache::DiskMetadataTesting::~DiskMetadataTesting() {
   disk_metadata_testing = previous_;
 }
+ComponentTextCache::DiskClockTesting::DiskClockTesting(Clock wall)
+    : clock(std::move(wall)), previous_(disk_clock_testing) {
+  disk_clock_testing = this;
+}
+ComponentTextCache::DiskClockTesting::~DiskClockTesting() {
+  disk_clock_testing = previous_;
+}
 ComponentTextCache::WriteWaitTesting::WriteWaitTesting(
-    std::chrono::milliseconds cap)
-    : other_cap(cap), previous_(write_wait_testing) {
+    std::chrono::milliseconds cap, std::optional<std::chrono::milliseconds> own)
+    : other_cap(cap), own_cap(own), previous_(write_wait_testing) {
   write_wait_testing = this;
 }
 ComponentTextCache::WriteWaitTesting::~WriteWaitTesting() {
@@ -2561,14 +2466,19 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::shared_ptr<const TextPromptContext> context, bool reuse,
     std::size_t stable, bool stop_at_eos, bool persist,
     std::size_t state_tokens, mem::StateReservation* reservation,
-    const RestoreRunner& run_copies, std::uint64_t waited_checkpoint) {
+    const RestoreRunner& run_copies, std::uint64_t waited_checkpoint,
+    std::shared_ptr<void>* pinned_slot, bool capture, RequestLora lora) {
   if (cancelled && cancelled())
     return {};
+  auto* const pin = pinned_slot && *pinned_slot
+                        ? static_cast<Impl::SlotPin*>(pinned_slot->get())
+                        : nullptr;
   // Restore copies go beside decoders only on streams decode cannot hold
   // up; a wait for disk writes touches none (AwaitWrites).
   const RestoreRunner restore_copies =
       impl_->resources->restore_beside_decode ? run_copies : RestoreRunner{};
-  auto input = Inputs(prompt.size(), context.get());
+  auto input = Inputs(prompt.size(), lora.Inputs(context.get()));
+  std::shared_ptr<const Partition> adapted;
   cache::PrefixLookup found;
   Impl::Entry* entry = nullptr;
   std::optional<cache::BorrowedLocation> live;
@@ -2576,6 +2486,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
   std::size_t common = 0;
   {
     std::unique_lock lock(impl_->mutex);
+    if (!lora.Selection().empty())
+      adapted = impl_->Register(
+          SelectionPartitions::DigestFor(impl_->digest, lora.Selection()));
+    const auto& compatibility = impl_->Compatibility(adapted.get());
     for (bool awaited = false;;) {
       impl_->frontier_ready.wait(lock, [&] {
         return std::ranges::none_of(
@@ -2586,16 +2500,26 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       if (impl_->catalog)
         impl_->catalog->Reconcile();
       found =
-          impl_->index.Lookup({impl_->identity, prompt, input, stable, reuse});
+          impl_->index.Lookup({compatibility, prompt, input, stable, reuse});
       // A miss reports how far a stored prompt agreed, so an empty cache can
       // be told apart from one holding only incompatible boundaries.
       if (reuse && !found.selected)
         common =
-            impl_->index.CommonPrefixTokens({impl_->identity, prompt, input});
-      if (found.selected && found.selected->live) {
+            impl_->index.CommonPrefixTokens({compatibility, prompt, input});
+      if (pin && pin->active) {
+        auto& pinned_entry = *impl_->entries.at(pin->slot);
+        if (!pinned_entry.busy) {
+          entry = &pinned_entry;
+          if (found.selected && found.selected->live &&
+              found.selected->live->slot.value - 1 == pin->slot)
+            live = *found.selected->live;
+        }
+      } else if (capture && found.selected && found.selected->live) {
+        // A read-only lease keeps no frontier when it ends, so continuing
+        // an idle one in place would discard that session's live state.
         const auto location = *found.selected->live;
         auto& selected_entry = *impl_->entries.at(location.slot.value - 1);
-        if (!selected_entry.busy) {
+        if (!selected_entry.busy && !selected_entry.reserved) {
           entry = &selected_entry;
           live = location;
         }
@@ -2617,7 +2541,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         };
         std::optional<Rank> selected_rank;
         for (auto& candidate : impl_->entries) {
-          if (candidate->busy)
+          if (candidate->busy || candidate->reserved)
             continue;
           if (!entry) {
             entry = candidate.get();
@@ -2641,7 +2565,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           std::optional<Rank> ready_rank;
           for (auto& candidate : impl_->entries) {
             if (candidate.get() == entry || candidate->busy ||
-                !candidate->slot->ExecutionComplete())
+                candidate->reserved || !candidate->slot->ExecutionComplete())
               continue;
             const auto candidate_rank = rank(*candidate);
             // A ready slot must not sacrifice uncovered work or introduce
@@ -2652,7 +2576,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                      std::ranges::any_of(
                          impl_->entries, [&](const auto& other) {
                            return other != candidate && !other->busy &&
-                                  other->live && other->history &&
+                                  !other->reserved && other->live &&
+                                  other->history &&
                                   other->history->Lineage() ==
                                       candidate->history->Lineage() &&
                                   other->live_input == candidate->live_input &&
@@ -2666,7 +2591,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                 (candidate->live &&
                  candidate->live_tokens.size() >= kUncoveredTokens &&
                  !impl_->index.HasCheckpoint(
-                     {impl_->identity, candidate->live_tokens,
+                     {impl_->Compatibility(candidate->adapted.get()),
+                      candidate->live_tokens,
                       cache::InputIdentity(candidate->live_tokens.size(),
                                            candidate->live_input)},
                      candidate->live_tokens.size()) &&
@@ -2680,6 +2606,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           if (ready)
             entry = ready;
         }
+        // A read-only lease that takes the frontier it matches cold would
+        // discard it anyway: continue it in place instead of recomputing.
+        if (!capture && entry && found.selected && found.selected->live &&
+            entry ==
+                impl_->entries.at(found.selected->live->slot.value - 1).get())
+          live = *found.selected->live;
       }
       if (!entry)
         throw cache::SlotBusy();
@@ -2694,7 +2626,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       std::optional<Impl::WriteWait> wait;
       try {
         wait = impl_->AwaitedWrites(
-            *entry, {impl_->identity, prompt, input, stable, reuse}, found,
+            *entry, {compatibility, prompt, input, stable, reuse}, found,
             waited_checkpoint);
       } catch (...) {
         // Waiting is optional: without a lookup or estimate, proceed.
@@ -2707,8 +2639,14 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       entry = nullptr;
       common = 0;
     }
+    if (pin && pin->active) {
+      impl_->entries.at(pin->slot)->reserved = false;
+      pin->Disarm();
+      pinned_slot->reset();
+    }
     entry->busy = true;
     entry->used = ++impl_->clock;
+    entry->adapted = adapted;
     if (!live) {
       entry->branch = std::make_shared<const std::uint8_t>(0);
       entry->durable.reset();
@@ -2733,9 +2671,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     if (!live)
       impl_->DiscardRetiredWrites(*entry);
     lease = std::make_unique<Lease>(std::make_unique<Lease::Impl>(
-        impl_.get(), entry, std::move(slot), prompt, input, stable));
+        impl_.get(), entry, std::move(slot), prompt, input, adapted, stable));
     auto& request = *lease->impl_;
     request.persist = persist;
+    request.capture = capture;
     // Claim the request's tokens before a restore or prefill writes them.
     // An older frontier's need falls to them; its pages past them stay
     // charged until reclaimed.
@@ -2749,6 +2688,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     request.state->SetCancellationCheck(cancelled);
     request.state->SetStopAtEos(stop_at_eos);
     impl_->runner->SetPromptContext(*request.state, context);
+    lora.Install(*impl_->runner, *request.state);
     const auto started = Clock::now();
     // Cold Acquire has already reset the slot. Only an attempted restore (or
     // an unusable live frontier) can require another reset before cold use.
@@ -3050,14 +2990,17 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           // thread while the restore reads, along with the backing of
           // restores not captured yet.
           request.SettleCapture();  // An earlier candidate that failed.
-          request.pending_capture = PayloadBytes(candidate.durable->Manifest());
-          const auto pending =
-              impl_->pending_capture_bytes.fetch_add(request.pending_capture) +
-              request.pending_capture;
-          if (impl_->resources->prepare_capture)
-            impl_->resources->prepare_capture(pending);
+          if (request.capture) {
+            request.pending_capture =
+                PayloadBytes(candidate.durable->Manifest());
+            const auto pending = impl_->pending_capture_bytes.fetch_add(
+                                     request.pending_capture) +
+                                 request.pending_capture;
+            if (impl_->resources->prepare_capture)
+              impl_->resources->prepare_capture(pending);
+          }
           restored = impl_->streaming->Restore(
-              id, impl_->digest, *impl_->resources->adapter,
+              id, impl_->Digest(adapted.get()), *impl_->resources->adapter,
               request.slot.Execution(), timing, {}, {},
               [this](bool private_file, cache::DiskFileId file) {
                 const std::lock_guard lock(impl_->mutex);
@@ -3073,7 +3016,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                           // not in the capture on the serving thread.
                           restore_copies(estimate, [&] {
                             copies();
-                            if (cache::CopyingBesideDecode() &&
+                            if (request.capture &&
+                                cache::CopyingBesideDecode() &&
                                 impl_->resources->await_capture)
                               impl_->resources->await_capture();
                           });
@@ -3099,7 +3043,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
             entry->history = std::make_unique<cache::ExecutionHistory>(
                 cache::ExecutionHistory::RestoredUnshared(
                     impl_->ledger, impl_->resources->adapter->Components(),
-                    impl_->identity));
+                    impl_->Compatibility(adapted.get())));
             const std::lock_guard lock(impl_->mutex);
             impl_->catalog->Touch(id);
           }
@@ -3139,10 +3083,11 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       entry->history = std::make_unique<cache::ExecutionHistory>(
           cache::ExecutionHistory::Cold(impl_->ledger,
                                         impl_->resources->adapter->Components(),
-                                        impl_->identity));
+                                        impl_->Compatibility(adapted.get())));
     }
     // Restore/reset may clear the attachment; install this request again.
     impl_->runner->SetPromptContext(*request.state, context);
+    lora.Install(*impl_->runner, *request.state);
     impl_->runner->ReconcileComponentState(*request.state, request.cached);
     request.restore_time =
         request.restored
@@ -3204,6 +3149,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
   }
 }
 
+std::optional<cache::PersistenceQueueStats>
+ComponentTextCache::PersistenceStats() const {
+  if (!impl_->queue)
+    return std::nullopt;
+  return impl_->queue->Stats();
+}
 std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
     std::span<const ContinuationToken> prompt, const TextPromptContext* context,
     std::uint64_t checkpoint_id) const {
@@ -3212,13 +3163,18 @@ std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
   const auto input = Inputs(prompt.size(), context);
   const std::size_t alignment = std::max<std::size_t>(
       1, impl_->runner->Descriptor().capabilities.prefill_alignment);
+  const auto digest =
+      SelectionPartitions::DigestFor(impl_->digest, SelectionOf(context));
   const std::lock_guard lock(impl_->mutex);
+  const auto* compatibility = impl_->IdentityOf(digest);
   const auto found =
-      impl_->index.Lookup({impl_->identity, prompt, input, 0, true});
+      compatibility
+          ? impl_->index.Lookup({*compatibility, prompt, input, 0, true})
+          : cache::PrefixLookup{};
   const std::size_t best = found.selected ? found.selected->boundary : 0;
   std::optional<TextPendingPublication> selected;
   for (const auto& capture : impl_->pending_durable) {
-    if (!capture)
+    if (!capture || capture->manifest.compatibility != digest)
       continue;
     const auto id = capture->manifest.checkpoint.value;
     if (checkpoint_id && id != checkpoint_id)
@@ -3255,8 +3211,11 @@ std::shared_ptr<const std::atomic<bool>> ComponentTextCache::WarmDisk(
   std::uint64_t bytes{};
   {
     const std::lock_guard lock(impl_->mutex);
+    const auto* compatibility = impl_->TreeOf(SelectionOf(context));
+    if (!compatibility)
+      return nullptr;
     const auto found =
-        impl_->index.Lookup({impl_->identity, prompt, input, stable, true});
+        impl_->index.Lookup({*compatibility, prompt, input, stable, true});
     const auto& selected = found.selected;
     if (!selected || selected->live || selected->checkpoint ||
         !selected->durable)
@@ -3362,167 +3321,50 @@ std::size_t ComponentTextCache::CachedPrefixTokens(
     bool common) const {
   const auto input = Inputs(prompt.size(), context);
   const std::lock_guard lock(impl_->mutex);
-  const cache::PrefixQuery query{impl_->identity, prompt, input};
+  const auto* compatibility = impl_->TreeOf(SelectionOf(context));
+  if (!compatibility)
+    return 0;
+  const cache::PrefixQuery query{*compatibility, prompt, input};
   return common ? impl_->index.CommonPrefixTokens(query)
                 : impl_->index.CachedPrefixTokens(query);
 }
 
-namespace {
-// Unicode White_Space and the separators Python's str.strip also removes:
-// what chat templates trim from the ends of message content.
-bool TrimmedWhitespace(std::string_view text) {
-  if (text.empty())
-    return false;
-  for (std::size_t i = 0; i < text.size();) {
-    const auto lead = static_cast<unsigned char>(text[i]);
-    char32_t cp = lead;
-    std::size_t length = 1;
-    if (lead >= 0x80) {
-      // No whitespace needs four bytes.
-      if ((lead & 0xE0) == 0xC0) {
-        cp = lead & 0x1F;
-        length = 2;
-      } else if ((lead & 0xF0) == 0xE0) {
-        cp = lead & 0x0F;
-        length = 3;
-      } else {
-        return false;
-      }
-      if (i + length > text.size())
-        return false;
-      for (std::size_t k = 1; k < length; ++k) {
-        const auto next = static_cast<unsigned char>(text[i + k]);
-        if ((next & 0xC0) != 0x80)
-          return false;
-        cp = (cp << 6) | (next & 0x3F);
-      }
-    }
-    if (!((cp >= 0x09 && cp <= 0x0D) || cp == 0x20 ||
-          (cp >= 0x1C && cp <= 0x1F) || cp == 0x85 || cp == 0xA0 ||
-          cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
-          cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000))
-      return false;
-    i += length;
-  }
-  return true;
-}
-
-struct FrontierEnd {
-  // Prompt tokens the frontier's text covers.
-  std::size_t prompt{};
-  // Bytes of the last of them past the frontier's end, when it ends inside
-  // one, as a reply cut off by the token limit can.
-  std::string partial;
-  // Frontier tokens whose text the prompt covers: all of them, or fewer when
-  // the whole prompt is byte-identical text ending at a frontier token
-  // boundary (an unchanged retry of a prompt that was itself aligned).
-  std::size_t frontier{};
-};
-
-// Where a chat template may have trimmed whitespace from a reply in
-// `frontier`: at the start of a reply, or at its end or before its final
-// (end-of-turn) token. Without a template nothing was trimmed.
-struct TrimEdges {
-  std::span<const std::size_t> starts, ends;
-};
-
-// Where the text of all of `frontier` ends in `prompt`, or nothing when the
-// texts differ first. A prompt whose whole text exactly equals a longer prefix
-// of the frontier, ending at one of its token boundaries, covers that prefix.
-// Only tokens past an ID mismatch are decoded; equal IDs at a shared boundary
-// are skipped as they are. The template trims whitespace
-// around message content, so frontier whitespace the prompt lacks matches
-// only at the edges of a reply, where the frontier ends or both continue with
-// the same token. Whitespace a client removed elsewhere is an edit.
-std::optional<FrontierEnd> FrontierTextEnd(
-    std::span<const ContinuationToken> frontier,
-    std::span<const ContinuationToken> prompt, std::size_t common,
-    const TextModelRunner& runner, TrimEdges edges) {
-  const auto piece = [&](ContinuationToken token) {
-    return runner.Decode(std::span<const ContinuationToken>(&token, 1));
-  };
-  std::size_t f = common, p = common;
-  // Bytes one side has consumed past the other's last token boundary.
-  std::string ahead;
-  bool frontier_ahead = false;
-  // Whitespace was just dropped at a reply edge. A prompt ending there would
-  // gain whitespace it never had, unless later text follows the edge.
-  bool trimmed = false;
-  for (;;) {
-    if (ahead.empty()) {
-      if (f == frontier.size())
-        return FrontierEnd{p, {}, f};
-      if (p == prompt.size()) {
-        if (trimmed || f == common)
-          return std::nullopt;
-        return FrontierEnd{p, {}, f};
-      }
-      if (frontier[f] == prompt[p]) {
-        ++f;
-        ++p;
-        trimmed = false;
-        continue;
-      }
-      trimmed = false;
-      ahead = piece(frontier[f++]);
-      frontier_ahead = true;
-      if (ahead.empty())
-        return std::nullopt;
-    }
-    const auto lagging = frontier_ahead ? prompt : frontier;
-    auto& at = frontier_ahead ? p : f;
-    if (at == lagging.size()) {
-      if (frontier_ahead)
-        return std::nullopt;
-      return FrontierEnd{p, std::move(ahead), f};
-    }
-    const auto next = piece(lagging[at++]);
-    const auto n = std::min(ahead.size(), next.size());
-    if (next.empty() || ahead.compare(0, n, next, 0, n) != 0) {
-      --at;
-      if (!frontier_ahead || !TrimmedWhitespace(ahead))
-        return std::nullopt;
-      // `ahead` is the rest of frontier token f - 1; all of it when the
-      // whitespace starts at that token.
-      const auto first = f - 1;
-      const bool whole = ahead.size() == piece(frontier[first]).size();
-      while (f < frontier.size() && frontier[f] != prompt[p] &&
-             TrimmedWhitespace(piece(frontier[f])))
-        ++f;
-      if (f < frontier.size() && frontier[f] != prompt[p])
-        return std::nullopt;
-      if (std::ranges::find(edges.ends, f) == edges.ends.end() &&
-          (!whole ||
-           std::ranges::find(edges.starts, first) == edges.starts.end()))
-        return std::nullopt;
-      trimmed = true;
-      ahead.clear();
-      continue;
-    }
-    if (next.size() <= ahead.size()) {
-      ahead.erase(0, n);
-    } else {
-      ahead = next.substr(n);
-      frontier_ahead = !frontier_ahead;
-    }
-  }
-}
-}  // namespace
-
 bool ComponentTextCache::AlignToLiveFrontier(
-    std::vector<ContinuationToken>& prompt, std::size_t& stable,
-    std::size_t max_tokens, bool trimmed) const {
+    std::vector<ContinuationToken>& prompt,
+    std::shared_ptr<const TextPromptContext>& context, std::size_t& stable,
+    std::size_t max_tokens, bool trimmed,
+    const cache::Identity& selection) const {
   const std::lock_guard lock(impl_->mutex);
-  // A copy: VisitGenerated's spans end with each callback.
+  // A context that holds no token positions follows any tokenization; others
+  // move their inputs through Realigned (#1539). An adapter selection's
+  // identity covers the whole prompt, so it needs an independent context.
+  const bool independent =
+      context == nullptr ||
+      (context->TokenizationIndependent() && context->cache_identity.empty());
+  if (!independent && !selection.empty())
+    return false;
+  // Only the prompt's selection's frontiers count, live or retained: other
+  // selections ran other states. An unregistered selection has none.
+  const auto* compatibility = impl_->TreeOf(selection);
+  if (!compatibility)
+    return false;
+  const auto inputs_of = [&](std::size_t count,
+                             const TextPromptContext* moved) {
+    return independent ? cache::InputIdentity(count, selection)
+                       : Inputs(count, moved);
+  };
+  // The rewritten prompt and context of the deepest frontier so far.
   std::vector<ContinuationToken> selected;
-  std::size_t seam = 0, exact_depth = 0, aligned_stable = 0;
+  std::shared_ptr<const TextPromptContext> selected_context;
+  std::size_t depth = 0, seam = 0, split = 0, exact_depth = 0,
+              aligned_stable = 0;
   // The prompt's own tokens already begin a frontier, as an unchanged retry
   // does. Rewriting it to an older frontier's tokens would only change what
   // the identical request samples.
   bool covered = false;
-  // Tokens for the rest of a prompt token the frontier ends inside.
-  std::vector<ContinuationToken> rest;
+  const auto prompt_inputs = inputs_of(prompt.size(), context.get());
   const auto consider = [&](std::span<const ContinuationToken> frontier,
+                            std::span<const std::uint8_t> frontier_input,
                             TrimEdges edges) {
     const auto common = static_cast<std::size_t>(
         std::ranges::mismatch(frontier, prompt).in1 - frontier.begin());
@@ -3531,26 +3373,24 @@ bool ComponentTextCache::AlignToLiveFrontier(
       return;
     }
     if (common == frontier.size()) {
-      exact_depth = std::max(exact_depth, frontier.size());
+      // Image placeholders repeat one token: other images are no continuation.
+      if (std::ranges::equal(prompt_inputs.At(frontier.size()), frontier_input))
+        exact_depth = std::max(exact_depth, frontier.size());
       return;
     }
-    if (common == 0 ||
-        (!selected.empty() && frontier.size() <= selected.size()) ||
+    if (common == 0 || (depth != 0 && frontier.size() <= depth) ||
         frontier.size() <= exact_depth)
       return;
     auto end = FrontierTextEnd(frontier, prompt, common, *impl_->runner, edges);
     if (!end)
       return;
     std::size_t mapped = 0;
-    if (end->frontier < frontier.size()) {
-      // A prompt ending inside the frontier gains only from a checkpoint
-      // exactly at that end: an unchanged retry of an aligned prompt, whose
-      // fresh tokenization would otherwise diverge from the retained one.
+    // A prompt ending inside the frontier gains only from a checkpoint
+    // exactly at that end: an unchanged retry of an aligned prompt, whose
+    // fresh tokenization would otherwise diverge from the retained one.
+    const bool inside = end->frontier < frontier.size();
+    if (inside) {
       frontier = frontier.first(end->frontier);
-      const cache::PrefixQuery query{impl_->identity, frontier,
-                                     Inputs(frontier.size(), nullptr)};
-      if (impl_->index.CachedPrefixTokens(query) != frontier.size())
-        return;
       // The whole prompt is rewritten, so its stable boundary moves to the
       // frontier token boundary ending the same text, if there is one.
       mapped = stable;
@@ -3562,7 +3402,7 @@ bool ComponentTextCache::AlignToLiveFrontier(
           return;
         mapped = at->frontier;
       }
-      if ((!selected.empty() && frontier.size() <= selected.size()) ||
+      if ((depth != 0 && frontier.size() <= depth) ||
           frontier.size() <= exact_depth)
         return;
     } else if (stable != 0 && stable < end->prompt) {
@@ -3582,45 +3422,80 @@ bool ComponentTextCache::AlignToLiveFrontier(
       if (tail.empty() || impl_->runner->Decode(tail) != end->partial)
         return;
     }
-    if (frontier.size() + tail.size() + (prompt.size() - end->prompt) >=
-        max_tokens)
+    const auto aligned_seam = frontier.size() + tail.size();
+    if (aligned_seam + (prompt.size() - end->prompt) >= max_tokens)
       return;
-    selected.assign(frontier.begin(), frontier.end());
+    std::vector<ContinuationToken> aligned;
+    aligned.reserve(aligned_seam + prompt.size() - end->prompt);
+    aligned.assign(frontier.begin(), frontier.end());
+    aligned.insert(aligned.end(), tail.begin(), tail.end());
+    aligned.insert(aligned.end(), prompt.begin() + end->prompt, prompt.end());
+    // Inputs after the seam move with the rewrite, and those before the
+    // frontier's end must be the ones the frontier ran.
+    auto moved = context;
+    if (!independent && !(moved = context->Realigned(
+                              aligned, common, end->prompt, aligned_seam)))
+      return;
+    const auto inputs = inputs_of(aligned.size(), moved.get());
+    if (inside) {
+      // The frontier's own identity covers its uncut end, which may hold a
+      // later image: the checkpoint at the cut checks the inputs reused
+      // (#1725).
+      const cache::PrefixQuery query{*compatibility, frontier,
+                                     inputs.Through(frontier.size())};
+      if (impl_->index.CachedPrefixTokens(query) != frontier.size())
+        return;
+    } else if (!std::ranges::equal(inputs.At(frontier.size()),
+                                   frontier_input)) {
+      return;
+    }
+    selected = std::move(aligned);
+    selected_context = std::move(moved);
+    depth = frontier.size();
     seam = end->prompt;
+    split = tail.size();
     aligned_stable = stable != 0 ? mapped + tail.size() : 0;
-    rest = std::move(tail);
   };
   for (const auto& entry : impl_->entries) {
     const auto& frontier = entry->live_tokens;
-    // Positions of image inputs would move with the rewrite.
     if (!entry->live || entry->busy || frontier.empty() ||
-        !entry->live_input.empty())
+        &impl_->Compatibility(entry->adapted.get()) != compatibility)
       continue;
-    consider(frontier, trimmed
-                           ? TrimEdges{entry->reply_starts, entry->reply_ends}
-                           : TrimEdges{});
+    consider(frontier, entry->live_input,
+             trimmed ? TrimEdges{entry->reply_starts, entry->reply_ends}
+                     : TrimEdges{});
   }
-  impl_->index.VisitGenerated(impl_->identity, [&](auto frontier) {
-    // Retained checkpoints have no template whitespace-edge metadata. Only
-    // byte-identical text may be rewritten after a cold assignment/restart.
-    consider(frontier, {});
+  // Retained checkpoints have no template whitespace-edge metadata of their
+  // own: one that begins a live frontier shares its replies' edges, as when
+  // a cancelled stream continued it. Otherwise only byte-identical text may
+  // be rewritten, as after a cold assignment/restart. A checkpoint carries
+  // its images' identity.
+  impl_->index.VisitGenerated(*compatibility, [&](auto frontier, auto input) {
+    TrimEdges edges;
+    for (const auto& entry : impl_->entries) {
+      if (!trimmed || !entry->live || entry->busy ||
+          &impl_->Compatibility(entry->adapted.get()) != compatibility ||
+          entry->live_tokens.size() < frontier.size() ||
+          !std::ranges::equal(
+              frontier, std::span(entry->live_tokens).first(frontier.size())))
+        continue;
+      edges = {entry->reply_starts, entry->reply_ends};
+      break;
+    }
+    consider(frontier, input, edges);
   });
-  if (covered || selected.empty() || exact_depth >= selected.size())
+  if (covered || depth == 0 || exact_depth >= depth)
     return false;
   if (Logger::Enabled(LogLevel::kDebug))
-    Logger::Debug("cache",
-                  "event=frontier_aligned frontier_tokens=" +
-                      std::to_string(selected.size()) +
-                      " prompt_seam=" + std::to_string(seam) +
-                      " split_tokens=" + std::to_string(rest.size()) +
-                      " prompt_tokens=" + std::to_string(prompt.size()));
+    Logger::Debug(
+        "cache",
+        "event=frontier_aligned frontier_tokens=" + std::to_string(depth) +
+            " prompt_seam=" + std::to_string(seam) +
+            " split_tokens=" + std::to_string(split) +
+            " prompt_tokens=" + std::to_string(prompt.size()));
   stable = aligned_stable;
-  std::vector<ContinuationToken> aligned;
-  aligned.reserve(selected.size() + rest.size() + prompt.size() - seam);
-  aligned.assign(selected.begin(), selected.end());
-  aligned.insert(aligned.end(), rest.begin(), rest.end());
-  aligned.insert(aligned.end(), prompt.begin() + seam, prompt.end());
-  prompt = std::move(aligned);
+  prompt = std::move(selected);
+  context = std::move(selected_context);
   return true;
 }
 ComponentTextCache::Lease::Lease(std::unique_ptr<Impl> impl)
@@ -3630,9 +3505,6 @@ ComponentTextCache::Lease::~Lease() {
 }
 ContinuationState& ComponentTextCache::Lease::state() const {
   return *impl_->state;
-}
-bool ComponentTextCache::Lease::cache_hit() const noexcept {
-  return impl_->cached != 0;
 }
 std::size_t ComponentTextCache::Lease::cached_tokens() const noexcept {
   return impl_->cached;
@@ -3647,6 +3519,9 @@ double ComponentTextCache::Lease::restore_ms() const noexcept {
 bool ComponentTextCache::Lease::restored_from_disk() const noexcept {
   return impl_->disk_hit;
 }
+bool ComponentTextCache::Lease::capturing() const noexcept {
+  return impl_->capture;
+}
 ContinuationLookup ComponentTextCache::Lease::lookup() const noexcept {
   return impl_->lookup_result;
 }
@@ -3654,13 +3529,15 @@ bool ComponentTextCache::Lease::HasSnapshotFor(
     std::span<const ContinuationToken> tokens) const {
   const std::lock_guard lock(impl_->cache->mutex);
   return impl_->cache->index.HasCheckpoint(
-      {impl_->cache->identity, tokens,
+      {impl_->cache->Compatibility(impl_->adapted.get()), tokens,
        cache::InputIdentity(tokens.size(), At(impl_->input, tokens.size()))},
       tokens.size());
 }
 bool ComponentTextCache::Lease::TryReserveSnapshot(
     std::size_t bytes, std::size_t boundary, bool preserve,
     SnapshotPurpose purpose, std::span<const ContinuationToken> tokens) {
+  if (!impl_->capture)
+    return false;
   // Grids stay in RAM, except the one this lease persists.
   const bool ram_only =
       purpose == SnapshotPurpose::kHistory && !impl_->DiskGrid(boundary);
@@ -3674,7 +3551,8 @@ bool ComponentTextCache::Lease::TryReserveSnapshot(
   // A capture within the disk step has nowhere to go when the RAM cache is
   // off. Refuse it here so callers do not log it as a failed capture.
   if (!impl_->cache->ram_enabled && purpose != SnapshotPurpose::kBranchPoint &&
-      impl_->cache->WithinDiskStep(tokens, At(impl_->input, tokens.size())))
+      impl_->cache->WithinDiskStep(tokens, At(impl_->input, tokens.size()),
+                                   impl_->cache->Digest(impl_->adapted.get())))
     return false;
   impl_->capture_boundary = boundary;
   impl_->capture_tokens.assign(tokens.begin(), tokens.end());
@@ -3751,7 +3629,8 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
               std::to_string(cache.budget) + " site=" + site +
               " requested_bytes=" + std::to_string(requested) +
               " ledger_ram_bytes=" +
-              std::to_string(cache.ledger.Snapshot().ram_bytes));
+              std::to_string(cache.ledger.Snapshot().ram_bytes) +
+              BackingFields(*cache.resources));
     } catch (...) {
     }
     return CaptureRefused(reason, site);
@@ -4048,6 +3927,10 @@ std::size_t ComponentTextCache::Lease::Commit(
     std::vector<ContinuationToken> tokens,
     std::shared_ptr<const ContinuationSnapshot> snapshot,
     std::vector<ContinuationToken> live) {
+  if (!impl_->capture) {
+    Invalidate();
+    return 0;
+  }
   const auto bytes =
       snapshot ? PublishSnapshot(std::move(tokens), std::move(snapshot), true)
                : 0;
@@ -4079,7 +3962,8 @@ std::size_t ComponentTextCache::Lease::Commit(
     const std::lock_guard lock(impl_->cache->mutex);
     async_frontier =
         std::ranges::none_of(impl_->cache->entries, [&](const auto& e) {
-          return e.get() != impl_->entry && (e->busy || e->frontier_active);
+          return e.get() != impl_->entry &&
+                 (e->busy || e->reserved || e->frontier_active);
         });
     if (async_frontier) {
       impl_->entry->frontier_active = true;
@@ -4110,9 +3994,10 @@ std::size_t ComponentTextCache::Lease::Commit(
   // leaves the frontier unindexed rather than failing the reply.
   const auto index_live = [&] {
     try {
-      impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
-          location, impl_->entry->live_tokens, impl_->cache->identity,
-          impl_->entry->live_input, positions});
+      impl_->entry->live = impl_->cache->index.Insert(
+          cache::LiveFrontier{location, impl_->entry->live_tokens,
+                              impl_->cache->Compatibility(impl_->adapted.get()),
+                              impl_->entry->live_input, positions});
       return true;
     } catch (const std::bad_alloc&) {
       return false;
@@ -4134,7 +4019,10 @@ std::size_t ComponentTextCache::Lease::Commit(
     // The idle session keeps its frontier's pages.
     if (impl_->account)
       (void)impl_->account->SetNeed(live.size());
-    impl_->entry->live_input = At(impl_->input, impl_->prompt.size());
+    // The inputs the frontier ran: prefill may have stopped before a later
+    // image of the prompt (#1725).
+    impl_->entry->live_input =
+        At(impl_->input, std::min(live.size(), impl_->prompt.size()));
     indexed = index_live();
     if (indexed)
       impl_->entry->busy = false;
@@ -4176,15 +4064,17 @@ std::size_t ComponentTextCache::Lease::Commit(
       // Teardown joins the bounded per-slot task before draining disk jobs.
       entry->frontier_worker =
           std::thread([cache, entry, location, input = impl_->input,
-                       prompt = impl_->prompt, stable = impl_->stable,
-                       cached = impl_->cached, source = impl_->source,
-                       persist = impl_->persist, live = entry->live_tokens] {
+                       adapted = impl_->adapted, prompt = impl_->prompt,
+                       stable = impl_->stable, cached = impl_->cached,
+                       source = impl_->source, persist = impl_->persist,
+                       live = entry->live_tokens] {
             try {
               auto slot = entry->slot->Acquire(location);
               std::unique_ptr<Impl> request;
               try {
-                request = std::make_unique<Impl>(cache, entry, std::move(slot),
-                                                 prompt, input, stable);
+                request =
+                    std::make_unique<Impl>(cache, entry, std::move(slot),
+                                           prompt, input, adapted, stable);
               } catch (...) {
                 slot.Commit();
                 throw;
@@ -4241,15 +4131,18 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
   impl_->active = false;
 }
 
-std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
-    std::size_t stable) const {
-  // Off with no disk cache keeps no checkpoint, so skip the planning.
-  if (!impl_->cache->ram_enabled && !impl_->cache->queue)
+std::vector<ComponentTextCache::Lease::PlannedCapture>
+ComponentTextCache::Lease::PlannedCaptures(
+    std::size_t stable, std::span<const std::size_t> branch_points) const {
+  // Off with no disk cache, or a read-only lease, keeps no checkpoint.
+  if (!impl_->capture || (!impl_->cache->ram_enabled && !impl_->cache->queue))
     return {};
   const auto& adapter = *impl_->cache->resources->adapter;
   // Checkpoints closer than a window share their window rows, so this bound
   // can only plan fewer captures than RAM holds.
   const auto private_bytes = FixedCheckpointBytes(adapter.Components());
+  const std::vector<cache::Rows> branches(branch_points.begin(),
+                                          branch_points.end());
   const auto plan = cache::PlanCaptures(
       adapter, impl_->slot.Execution(),
       {impl_->prompt.size(),
@@ -4259,14 +4152,17 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
        true,
        false,
        {},
-       cache::GridLimit(impl_->cache->budget, private_bytes)});
-  std::vector<std::size_t> boundaries;
+       cache::GridLimit(impl_->cache->budget, private_bytes),
+       branches});
+  std::vector<PlannedCapture> captures;
   for (const auto& capture : plan)
     if (!capture.required &&
         !HasSnapshotFor(std::span<const cache::Token>(impl_->prompt)
                             .first(capture.boundary)))
-      boundaries.push_back(capture.boundary);
-  return boundaries;
+      captures.push_back(
+          {static_cast<std::size_t>(capture.boundary),
+           capture.purpose == cache::CheckpointPurpose::kLearned});
+  return captures;
 }
 void ComponentTextCache::Lease::PersistGrid(
     std::span<const std::size_t> planned, std::size_t boundary) {
@@ -4276,7 +4172,7 @@ void ComponentTextCache::Lease::PersistGrid(
   // The gap leaves the next prompt checkpoint its disk step above the grid
   // even when that question is up to an eighth of the prompt long.
   impl_->disk_grid = 0;
-  if (!impl_->persist || !impl_->cache->queue)
+  if (!impl_->capture || !impl_->persist || !impl_->cache->queue)
     return;
   const auto step = impl_->cache->disk_step;
   const auto gap = std::max(step, boundary / 8) + step;
@@ -4328,10 +4224,100 @@ std::size_t ComponentTextCache::ReclaimableStateBytes() const {
   const std::lock_guard lock(impl_->mutex);
   std::size_t bytes = 0;
   for (const auto& entry : impl_->entries)
-    if (entry->account)
+    if (entry->account && !entry->reserved)
       bytes += entry->busy ? entry->account->tail_bytes()
                            : entry->account->charged_bytes();
   return bytes;
+}
+
+std::optional<ComponentTextCache::StateClaim> ComponentTextCache::ReserveState(
+    std::size_t bytes, std::span<const ContinuationToken> prompt,
+    const TextPromptContext* context, std::chrono::milliseconds write_wait,
+    bool reuse, std::size_t stable, bool capture) {
+  StateClaim claim{.reservation = mem::StateReservation(bytes)};
+  if (claim.reservation.ok())
+    return claim;
+  if (!shared_state())
+    return std::nullopt;
+
+  const std::size_t lookup_stable = std::min(stable, prompt.size());
+  std::size_t continued = 0;
+  {
+    std::unique_lock lock(impl_->mutex);
+    impl_->frontier_ready.wait(lock, [&] {
+      return std::ranges::none_of(
+          impl_->entries, [](const auto& e) { return e->frontier_active; });
+    });
+    if (impl_->catalog)
+      impl_->catalog->Reconcile();
+    const auto* compatibility =
+        reuse ? impl_->TreeOf(SelectionOf(context)) : nullptr;
+    if (compatibility) {
+      const auto input = Inputs(prompt.size(), context);
+      const auto found = impl_->index.Lookup(
+          {*compatibility, prompt, input, lookup_stable, /*reuse=*/true});
+      if (found.selected && found.selected->live) {
+        const std::size_t slot = found.selected->live->slot.value - 1;
+        auto& selected = *impl_->entries.at(slot);
+        if (!selected.busy && !selected.reserved && selected.account) {
+          continued = selected.account->charged_bytes();
+          if (continued != 0)
+            claim.pinned_slot = impl_->PinSlotLocked(slot);
+        }
+      }
+    }
+  }
+
+  // A read-only request keeps no frontier when it ends, so continuing the
+  // pinned one in place would consume another session's live state. While
+  // the pin protects it, fit the whole claim beside it when state no disk
+  // write reads covers it: busy sessions' tails and idle sessions' state.
+  // That reclaim is lossless, so it never waits for or drops a write;
+  // otherwise continue the frontier as a capturing request would. A race
+  // after this estimate (a session committing, another reservation) can
+  // still leave the reclaim short after it freed idle frontiers.
+  if (!capture && claim.pinned_slot) {
+    const auto& ledger = mem::StateLedger::Process();
+    mem::StateReservation beside(bytes);
+    std::size_t ready = 0;
+    if (!beside.ok()) {
+      const std::lock_guard lock(impl_->mutex);
+      for (const auto& entry : impl_->entries) {
+        if (!entry->account || entry->reserved ||
+            Impl::ObservedWrites(*entry).since)
+          continue;
+        ready += entry->busy ? entry->account->tail_bytes()
+                             : entry->account->charged_bytes();
+      }
+    }
+    if (!beside.ok() && ledger.ChargeableBytes() + ready >= bytes &&
+        ReclaimState(bytes, prompt, context, write_wait, reuse, lookup_stable,
+                     /*lossless=*/true))
+      beside = mem::StateReservation(bytes);
+    if (beside.ok()) {
+      claim.pinned_slot.reset();
+      claim.reservation = std::move(beside);
+      return claim;
+    }
+  }
+
+  const std::size_t needed = bytes > continued ? bytes - continued : 0;
+  if (needed == 0) {
+    claim.reservation = mem::StateReservation(0);
+    return claim;
+  }
+  claim.reservation = mem::StateReservation(needed);
+  if (!claim.reservation.ok()) {
+    const auto& ledger = mem::StateLedger::Process();
+    if (ledger.ChargeableBytes() + ReclaimableStateBytes() < needed ||
+        !ReclaimState(needed, prompt, context, write_wait, reuse,
+                      lookup_stable))
+      return std::nullopt;
+    claim.reservation = mem::StateReservation(needed);
+    if (!claim.reservation.ok())
+      return std::nullopt;
+  }
+  return claim;
 }
 
 std::size_t ComponentTextCache::RelieveHostPressure(
@@ -4389,10 +4375,16 @@ std::size_t ComponentTextCache::RelieveHostPressure(
   return released;
 }
 
+std::size_t ComponentTextCache::RetireAgedDisk() {
+  return impl_->RetireAgedDisk();
+}
+
 bool ComponentTextCache::ReclaimState(std::size_t bytes,
                                       std::span<const ContinuationToken> prompt,
                                       const TextPromptContext* context,
-                                      std::chrono::milliseconds write_wait) {
+                                      std::chrono::milliseconds write_wait,
+                                      bool reuse, std::size_t stable,
+                                      bool lossless) {
   auto& ledger = mem::StateLedger::Process();
   if (!shared_state() || ledger.ChargeableBytes() >= bytes)
     return true;
@@ -4438,7 +4430,7 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
   {
     const std::lock_guard lock(impl_->mutex);
     for (auto& entry : impl_->entries)
-      if (entry->account && (entry->busy || entry->live))
+      if (entry->account && !entry->reserved && (entry->busy || entry->live))
         tails.emplace_back(entry.get(), Impl::ObservedWrites(*entry).tokens);
   }
   for (const auto& [entry, written] : tails) {
@@ -4468,16 +4460,20 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
   std::vector<Candidate> order;
   {
     const std::lock_guard lock(impl_->mutex);
-    const auto input = Inputs(prompt.size(), context);
-    const auto found =
-        impl_->index.Lookup({impl_->identity, prompt, input, prompt.size(),
-                             /*reuse=*/true});
-    if (found.selected && found.selected->live)
-      keep = found.selected->live->slot.value - 1;
+    if (reuse) {
+      const auto input = Inputs(prompt.size(), context);
+      if (const auto* compatibility = impl_->TreeOf(SelectionOf(context))) {
+        const auto found = impl_->index.Lookup({*compatibility, prompt, input,
+                                                std::min(stable, prompt.size()),
+                                                /*reuse=*/true});
+        if (found.selected && found.selected->live)
+          keep = found.selected->live->slot.value - 1;
+      }
+    }
     for (std::size_t i = 0; i < impl_->entries.size(); ++i) {
       auto& entry = *impl_->entries[i];
-      if (entry.busy || !entry.account || (keep && *keep == i) ||
-          entry.account->charged_bytes() == 0)
+      if (entry.busy || entry.reserved || !entry.account ||
+          (keep && *keep == i) || entry.account->charged_bytes() == 0)
         continue;
       order.push_back({&entry, Impl::ObservedWrites(entry).since});
     }
@@ -4488,15 +4484,18 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
   }
   const auto now = Clock::now();
   for (const auto& [entry, writing] : order) {
-    if (writing && now - *writing < write_wait) {
+    if (writing && (lossless || now - *writing < write_wait)) {
       ++deferred;
       continue;
     }
     {
       const std::lock_guard lock(impl_->mutex);
-      if (entry->busy)
+      if (entry->busy || entry->reserved)
         continue;
-      if (writing && Impl::ObservedWrites(*entry).since)
+      const bool still_writing = bool(Impl::ObservedWrites(*entry).since);
+      if (lossless && still_writing)
+        continue;
+      if (writing && still_writing)
         ++dropped_writes;
       entry->busy = true;
       if (entry->live) {

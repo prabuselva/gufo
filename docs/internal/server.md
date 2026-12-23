@@ -2,7 +2,7 @@
 
 The complete contract of `gufo serve`: execution and queues, every endpoint and
 field, errors, lifecycle, metrics and logs. The user-facing guide is
-[server](../server.md); this page holds the detail behind it. Supported fields
+[server](../server/README.md); this page holds the detail behind it. Supported fields
 behave as documented here, and unsupported ones return explicit errors. Gufo
 doesn't reproduce OpenAI-hosted storage, billing, organization or account
 behavior.
@@ -24,7 +24,9 @@ connections open for sequential requests, bounded by 5 seconds of idle time and
 response, and embedded callers retain close-per-response by default. A
 connection waiting for its next request does not count toward
 `--max-connections`: at the limit the server closes the one idle longest to
-admit a new client. A stream that ends without its final chunk closes its
+admit a new client. A health poll is the one request answered instead of
+refused at the limit; see the liveness contract under Lifecycle and limits. A
+stream that ends without its final chunk closes its
 connection. Request
 heads are parsed in Rust by httparse as RFC 9112 defines
 them: a token method, single spaces in the request line, an origin-form target
@@ -53,7 +55,7 @@ Python may serve development tools and conformance tests, never requests.
 One `gufo` executable holds every built model graph, tokenizer and HIP kernel;
 `chat` and `prompt` drive the same scheduler without HTTP, `video` runs the H3
 route the video worker uses, and `transcribe` the ASR route. Commands and
-options are in the [command line](../cli.md).
+options are in the [command line](../cli/README.md).
 
 ## Model execution
 
@@ -99,7 +101,7 @@ setting independently, including when changing thinking mode.
 
 | Model / mode | Temperature | Top-p | Top-k | Presence penalty |
 | --- | --- | --- | --- | --- |
-| DeepSeek V4 Flash 0731 (agentic) | 1.0 | 0.95 | 0 | 0 |
+| DeepSeek V4.1 Flash | 1.0 | 1.0 | 0 | 0 |
 | Qwen3.8 27B / Flash-Next, thinking | 1.0 | 0.95 | 20 | 0 |
 | Qwen3.8 27B / Flash-Next, thinking off | 0.7 | 0.8 | 20 | 1.5 |
 
@@ -113,15 +115,13 @@ DeepSeek maps `minimal`/`low` to `low`, `medium`/`high`/`xhigh` to `high`,
 and `max` to `max`.
 The [functional suite](../../tests/functional/README.md) with
 `--suite sampling-defaults --sampling-preset qwen38` (or
-`deepseek4`, or `provider` for a model with its own defaults) compares omitted
+`deepseek41`, or `provider` for a model with its own defaults) compares omitted
 and explicit settings, including C2 replay.
 
 Sources: [Qwen27B](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices),
 [Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next#best-practices),
-[DeepSeek 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731/blob/7872f01b1d1fe23eabc4c98b48bffcef5a386062/README.md),
 [DeepSeek thinking defaults](https://api-docs.deepseek.com/guides/thinking_mode).
-DeepSeek's 0.95 top-p is its agentic recommendation; neutral penalties and
-disabled unspecified filters are Gufo defaults.
+Neutral penalties and disabled unspecified filters are Gufo defaults.
 
 ```sh
 nix build
@@ -153,20 +153,11 @@ and the executed plan. Prompts, generated text, local paths, request IDs, and
 token IDs are excluded. `tools/serving/gufo-interface-bench.py` reads the same
 metrics to separate connection, framing and token-arrival cost from generation.
 
-DeepSeek V4 Flash batches up to eight active requests. Each request owns its
-attention caches, compressor state, position, and sampling state. Dense and
-expert projections share weight reads across the batch; one request uses the
-single-session path.
-
-With `--dspark-model <support.gguf>`, DSpark is selected automatically unless
-`--speculative off` is explicit. Greedy and sampled requests keep independent
-samplers, cache state and draft policies. C1 uses point-mass proposals and
-retains seeded AR token identity; filtered sampled C>1 can use compact
-probabilistic proposals with exact p/q acceptance and residual correction.
-That route preserves the target distribution with its own seeded trace.
-Request decoding leaves EOS and later speculative tokens out of the reusable
-checkpoint. Fixed-length benchmarks may continue through EOS.
-See the [DS4 benchmark and quality contract](models/deepseek-v4-flash/BENCHMARKS.md).
+With `--dspark-model <support.gguf>`, DeepSeek V4.1 Flash selects DSpark
+automatically unless `--speculative off` is explicit. Greedy requests use
+point-mass proposals; sampled requests draw bounded proposals with exact
+rejection and residual correction, which preserves the target distribution.
+See the [DeepSeek V4.1 Flash notes](models/deepseek-v4.1-flash/README.md).
 
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
 indexer, sampling and MTP state per session. Prefix snapshots retain complete
@@ -217,14 +208,26 @@ pixel/encoded bytes, hits, misses and evictions.
 
 `--cache-ram-bytes 0` (the default) selects an automatic snapshot budget capped
 at 32 GiB and half the available host RAM after model/state allocation, respecting
-container limits. Available RAM is `MemAvailable` minus `CmaFree`: free CMA
-pages, such as the kernel's KHO scratch area on Ubuntu 26.04, only hold
-movable pages, not GPU allocations. 27B also checks HIP free memory. A
-positive value sets a byte cap that may exceed the automatic budget, up to
-`MemAvailable` minus the larger of `CmaFree` and a 4 GiB host reserve (within
-a container, its limit minus 4 GiB). The OS keeps its reserve in the free CMA
-pages, which the cache cannot pin, so the two are not subtracted together. The
+container limits. Available RAM is `MemAvailable` minus the memory it counts
+in CMA pages: `CmaFree` and the page cache the rest of the CMA area may hold
+(at most `Active(file)` plus `Inactive(file)`). CMA pages, such as the
+kernel's KHO scratch area on Ubuntu 26.04, only hold movable pages, not GPU
+allocations, and reclaiming their page cache frees only CMA pages. The area is
+`CmaTotal`, but KHO scratch is outside it, so the process takes the most
+`CmaFree` it has seen as the area's size: page cache that fills the scratch
+before Gufo sees it free still counts as available (`gufo-org/gufo#2096`).
+27B also checks HIP free memory. A positive value sets a byte cap that may
+exceed the automatic budget, up to `MemAvailable` minus the larger of those
+CMA pages and a 4 GiB host reserve (within a container, its limit minus
+4 GiB). The OS keeps its reserve in the CMA pages, which the cache cannot pin,
+so the two are not subtracted together. The
 startup line reports both as `automatic_bytes` and `max_bytes`.
+`--cache-ram-reserve-bytes N` replaces the 4 GiB reserve with `N` everywhere it
+applies: the explicit-cap ceiling, the shortfall that makes the cache release
+memory and refuse new work, and the refusal message. With it set, the
+automatic budget is that ceiling instead of half the available RAM, and the
+32 GiB cap does not apply. The free-page growth floor uses the larger of 4 GiB
+and `N`, so a smaller reserve never lets page creation force compaction.
 The pinned disk staging buffer comes out of that ceiling, and `max_bytes`
 excludes it.
 The 128 checkpoint records are independent of `--sessions`; more than one can
@@ -281,6 +284,12 @@ the flag. Streams carry it on the finishing chunk and the usage chunk (Chat and
 text completions) or on the final `response` object (Responses), never on a
 content delta.
 
+`cache_capture: false` on the same endpoints reuses checkpoints without
+capturing any; see [the cache reference](cache.md). `null` keeps the default,
+`true`. A non-boolean returns 400: `invalid_cache_capture` on Chat and
+Responses, `invalid_request` on the text completion endpoints, as for
+`cache_persist`.
+
 Qwen image identity is checked only for images consumed before each checkpoint.
 Appending an image reuses the preceding text/image state in RAM or on disk;
 changing, removing or moving an earlier image invalidates checkpoints after it.
@@ -312,6 +321,9 @@ at startup, after loading its model but before committing its RAM budget, with
 an ownership error naming the directory. The lock does not wait: a restarted
 server fails if its predecessor is still draining disk writes when the new one
 finishes loading its model.
+`--cache-disk-max-age` retires checkpoints not stored or restored within the
+limit, at startup and while idle; see the
+[cache reference](cache.md#component-cache-budgets).
 Do not share a directory with another model server; the component cache removes
 their checkpoint and temporary files too, including writes in progress.
 The server ignores `--cache-disk-staging-bytes` and logs
@@ -536,10 +548,13 @@ and work through llama-swap's image routes. LoRA adapters registered with
 [LoRA adapters](../models/qwen-image-2.1.md#lora-adapters). Flat
 `negative_prompt`, `guidance_scale` and `strength` fields (and a base64 `image`
 start image on generations) select classifier-free guidance and image to image
-on both routes. Below full strength, the first image of an edit is the start
-image and further images stay references; a provider that does not declare the `guidance` or
-`image_to_image` capability refuses them with 400, and a request that does not
-fit into free device memory returns 503. See
+on both routes. A `mask` upload on edits (transparent pixels repaint) selects
+inpainting; it counts toward the uploads' bytes and pixels. Below full strength
+or with a mask, the first image of an edit is the start image and further
+images stay references; a provider that does not
+declare the `guidance`, `image_to_image` or `inpainting` capability refuses
+them with 400, and a request that does not fit into free device memory returns
+503. See
 [Settings](../models/qwen-image-2.1.md#settings).
 
 Qwen3-TTS serving is enabled with a dedicated model process. All three 12Hz
@@ -648,16 +663,96 @@ Qwen3-ASR serving uses its own model process:
 `POST /v1/audio/transcriptions` accepts OpenAI-compatible multipart fields
 `file`, `model`, `language`, `prompt`, `response_format`, `temperature`, and
 `max_tokens`, and `stream`. The native route is deterministic (`temperature=0`)
-and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
+and supports `json`, `text`, `verbose_json` and `diarized_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
-capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
-and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
+capacity; `max_tokens` applies per chunk. A request without `max_tokens`
+(OpenAI clients omit it) gets the provider's `DefaultNewTokens()`, 256 by
+default, as do realtime transcription turns; `max_tokens` is bounded by the provider's `MaximumNewTokens()`, 512 by
+default. A provider whose default is zero or above its maximum fails to load.
+With `response_format=verbose_json`, pass `timestamp_granularities[]=word` or
+`timestamp_granularities[]=segment` to select one kind of timing. Repeat the
+field to request both. Omitting it keeps all available timings. The server
+only returns rows the provider supplies. It still checks all timestamps
+and reports incomplete alignment even when you select just one kind.
+Other response formats reject this option. Logprobs (`include[]`) are
+unsupported. Gufo ignores unknown fields.
 Serve decodes the `file` (WAV, FLAC, MP3, Ogg Vorbis or Opus, WebM Vorbis or
-Opus; up to 8 channels, 192 kHz and 30 minutes) and passes every provider
-16 kHz mono PCM, so extensions take the same formats as Qwen3-ASR. A `file`
+Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and the
+provider's `MaximumAudioSeconds()`, 30 minutes by default) and passes every provider
+mono audio at its `InputSampleRate()`, so extensions take the same formats as
+Qwen3-ASR. The upload is resampled once, straight from its own rate. At the
+default 16 kHz the provider gets `pcm16k`. At any other rate, from 8 to 192 kHz,
+it gets a mono float32 WAV in `wav`. A 48 kHz upload sent to a 24 kHz provider
+thus keeps its 8–12 kHz band, which a 16 kHz step would remove. A `file`
 that cannot be decoded returns 400 `invalid_audio_input` before the provider
-runs; a provider that rejects its audio does too (an `invalid_audio_input`
-error event when streaming). Other failures return 500 `transcription_failed`.
+runs. A provider can report the same error with `invalid_audio`. If it
+rejects a prompt, language or other request field with `invalid_request`,
+the server returns 400 `invalid_transcription_request`. An open stream sends
+the corresponding code in an error event. Other provider failures return
+500 `transcription_failed`.
+A longer `MaximumAudioSeconds()` doesn't raise the request body limit or the
+CLI's 256 MiB file limit.
+
+The default 128 MiB request body limit covers an hour of 16 kHz mono
+PCM16 WAV (about 115 MB) or 128 kbit/s MP3 (about 58 MB). An hour of
+24 kHz mono PCM16 WAV takes about 173 MB. Allow space for the multipart
+fields as well as the recording. Larger requests get 413
+`payload_too_large` before decoding. To raise the limit to 256 MiB, pass
+the server option before the modality.
+
+```sh
+./result/bin/gufo serve --max-request-bytes 268435456 asr --model <model-dir>
+```
+
+Use `response_format=diarized_json` for speaker-labelled segments. Each
+`transcript.text.segment` has a string `id`, a `speaker`, `text` and `start`
+and `end` times in seconds. Overlaps are preserved. When the provider gives
+speaker activity separately from aligned words, each labelled word gets its
+own segment. Unlabelled speech stays in the full transcript. The response
+reports `speaker_count`, the distinct labels on the returned segments.
+This counts attributed speakers only. The `diarization_status` is `complete`
+when all reported speech rows have labels, `partial` for missing labels or
+unaligned words in the word fallback, and `unavailable` when no transcript
+text could be attributed. Silence with no rows has no status. A complete
+set of labels can still accompany an incomplete decoding. Provider
+`alignment_status` and `unaligned_words` are preserved when present.
+Usage measures audio duration in seconds.
+With `stream=true`, the server sends text deltas, then the validated segment
+events after decoding and finally `transcript.text.done` with the full result.
+
+`verbose_json`, the streamed `transcript.text.done` event and
+`gufo transcribe --format json` (schema `gufo.transcription.v1`, whatever the
+provider) carry the provider's typed result:
+
+- `segments` and `words`: start and end seconds from the beginning of the
+  input, the text (`text` for a segment, `word` for a word) and an optional
+  anonymous `speaker`. Overlapping speakers stay separate rows. Each segment
+  also has an integer `id`, its position in `segments`, as in OpenAI's
+  `verbose_json`.
+  `segment_timestamp_source` and `word_timestamp_source` name the origin of
+  the times: `native`, `forced_alignment` or `chunk_bounds`. A provider
+  without timing returns `segments: []` and no `words`.
+- `incomplete`, `alignment_status`, `unaligned_words` and
+  `timestamp_failure_reason` when decoding or alignment did not finish.
+- `inference_provenance`: the provider's evidence of the backend and device
+  that ran the audio encoder and the text decoder, whether that execution was
+  verified, and whether it could have fallen back to the CPU. A selected
+  backend alone is not evidence.
+- `generated_tokens` when the provider reports an exact count without token
+  IDs, and `raw_model_text`, the provider's non-empty
+  `TranscriptionResult::decoded`, only when the provider opts in with
+  `report_raw_model_text`. Qwen3-ASR doesn't: its decoder output holds an
+  internal language prefix.
+
+The host never invents times or speakers. It clamps a bound at most 1 s
+outside the audio to its start or end, which absorbs frame and chunk rounding.
+Any other non-finite, negative, reversed or out-of-range bound, an empty
+speaker or a missing timestamp source keeps the transcript but drops every
+time: `segments` is empty, `words` is absent, `incomplete` is `true` and
+`timestamp_failure_reason` names the first rejected row. When streaming, an
+error event replaces `transcript.text.done` if the final text revises a
+streamed prefix. Deltas stay provisional until the done event. The
+`X-Gufo-ASR-Backend` header, buffered or streamed, and the CLI's `backend` come from the provider's `BackendName()`, `native-hip` by default.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's manual-commit
 transcription WebSocket interface. [ASR streaming examples](../models/qwen3-asr.md#streaming-a-file)
@@ -668,7 +763,11 @@ a five-second socket timeout. Native generation observes close/disconnect;
 no per-server streaming flag or extra model is required.
 
 Models with live transcription stream text deltas while audio is still being
-appended, and `turn_detection: {"type": "server_vad"}` lets the server find
+appended, when the session has no prompt and no language or English; the
+stream receives that language (`LiveTranscriptionOptions`). Other sessions
+transcribe each buffer after its commit. Committed 24 kHz buffers, here and
+in a conversation's input transcription, reach the provider at its
+`InputSampleRate()` as uploads do; live streams get the 24 kHz audio. Also, `turn_detection: {"type": "server_vad"}` lets the server find
 turns (`input_audio_buffer.speech_started`/`speech_stopped`, then the
 commit). Without `intent`, models that hear and speak hold an OpenAI Realtime
 conversation on the same path: audio and text input, streamed text and 24 kHz
@@ -762,15 +861,16 @@ processing defaults; `null` counts as omitted.
 | `prompt` | Required; empty answers `400 {"error": "prompt required"}`. `<lora:...>` tags stay literal text |
 | `negative_prompt` | Default `""`; forwarded |
 | `cfg_scale` | Forwarded as given (A1111 clients send 7), 0 to 100. Omitted uses the model default (1, unguided, for Qwen-Image-2.1 and Turbo, so a negative prompt alone has no effect) |
-| `steps` | 2 to 100; omitted uses the checkpoint default (40; Turbo accepts only 8) |
+| `steps` | 2 to 100; omitted uses `--steps-default`, else the checkpoint default (40; Turbo accepts only 8) |
 | `seed` | Integer; negative or omitted is random. Batch images use consecutive seeds |
 | `width`, `height` | Positive; multiples of 32, at most 4096 per side and 4.5 megapixels. `txt2img` default 1024 × 1024 |
 | `batch_size` | Image count, 1 to 10 (default 1). `n_iter` is ignored |
 | `lora` | Adapter list; see below |
 | `init_images` | `img2img` only, required: the first entry, as base64 or a base64 data URL; URLs are not fetched |
 | `denoising_strength` | `img2img` only: clamped to 0.01–1; omitted or negative is 0.75, as in sd.cpp and A1111. Ignored by `txt2img` |
-| `mask` | `img2img`: refused with 400 (no inpainting) |
-| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, other fields | Ignored |
+| `mask` | `img2img` only: inpainting mask of the init image, as base64 or a base64 data URL, at its size. White (by luma) repaints, the rest is kept; init image and mask share the 32-megapixel budget; 400 if no pixel is repainted or the model does not declare `inpainting` |
+| `inpainting_mask_invert` | `img2img` with `mask`: 1 repaints black instead, 0 (default) white |
+| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, `mask_blur`, `inpainting_fill`, `inpaint_full_res`, other fields | Ignored |
 
 Without `width` and `height`, `img2img` uses the init image's size on the
 32-pixel grid, scaled down to the size limits; one given side keeps its aspect
@@ -786,8 +886,9 @@ The response is `{"images": [base64 PNG, ...], "parameters": <request echo>,
 `all_prompts`, `all_negative_prompts`, `all_seeds` and `generation_info`
 (`seed`, `steps_run`, `loras`, `total_ms`). An omitted `cfg_scale` reports the
 scale the runner applied (`ImageMetrics::guidance_scale`), or `null` if the
-runner does not report it; an omitted `steps` is `null` below full strength,
-where the schedule length is not visible to the host.
+runner does not report it; an omitted `steps` reports `--steps-default` if
+set, else `null` below full strength, where the schedule length is not visible
+to the host.
 
 `lora` follows sd.cpp: `[{"path": ..., "multiplier": 1, "is_high_noise":
 false}]`, where `path` is a `path` from `GET /sdapi/v1/loras`. An array
@@ -815,8 +916,9 @@ preview: `state.job_count` counts generations running or waiting, so clients
 that wait for an idle server do not wait forever.
 
 Deliberate differences from stable-diffusion.cpp: no `sd_cpp_extra_args`,
-`<lora:...>` tags, `mask`, `extra_images`, highres fix, ADetailer, previews or
-interrupt; samplers, schedulers and `clip_skip` are ignored; an omitted
+`<lora:...>` tags, `extra_images`, highres fix, ADetailer, previews or
+interrupt; masks repaint latent blocks (see the model's settings) without
+`mask_blur`; samplers, schedulers and `clip_skip` are ignored; an omitted
 `cfg_scale` is the model's default instead of sd.cpp's engine-wide 7; URL init
 images are never fetched (A1111's `api_enable_requests` setting has no
 equivalent); `img2img` requires `init_images`; wrong field types answer 400
@@ -859,7 +961,7 @@ The response holds one embedding per input in request order:
 ```
 
 - `input` is required.  It is a string or an array of 1 to 2048 strings or typed content objects.  The server rejects empty strings.  Token-array input, meaning integers or arrays of integers, is not supported and returns 400 `unsupported_input`, so send text.
-- `model` is optional.  When present it must equal the served model ID, or the request returns 404 `model_not_found`.
+- `model` is optional, and an empty name selects the served model.  Any other name must equal the served model ID, or the request returns 404 `model_not_found`.
 - `encoding_format` is `float` by default or `base64`.  Base64 carries the little-endian float32 bytes of the vector, as OpenAI's SDKs expect.  The server writes floats with enough digits to round-trip a float32 exactly.
 - `dimensions` is optional and must be 128, 256, 512, or 768, which is the default.  Any other value returns 400 `invalid_dimensions`.  A smaller value keeps the leading components of the normalized vector, which is Matryoshka truncation, and renormalizes them to unit length.
 - `user` is accepted and ignored when it is a string, and a non-string `user` returns 400 `invalid_parameter_type`.
@@ -916,10 +1018,10 @@ Counting does not schedule inference, prefill or generation, and does not
 update the continuation cache or generation metrics. It can count prompts
 larger than the execution context so clients can decide how much to trim.
 Image inputs still undergo the usual image loading and validation and may
-populate the CPU image-preprocessing cache. Generation options are validated as
-usual, but `stream: true` is accepted and still returns
-one JSON count response. Output-token limits are not added to `input_tokens`.
-Malformed requests return 400, a model that is not served returns 404, and a
+populate the CPU image-preprocessing cache. Generation options, including the
+`lora` selection, are validated as usual, but `stream: true` is accepted and
+still returns one JSON count response. Output-token limits are not added to
+`input_tokens`. Malformed requests return 400, a model that is not served returns 404, and a
 backend without prompt-count support returns 501. As with generation, Responses
 clients must supply the complete conversation; server-side history is not
 resolved by these endpoints.
@@ -1074,7 +1176,8 @@ ordinary continuation.
 
 `POST /v1/chat/completions` accepts the common compatibility subset:
 
-- `model`
+- `model`: optional. A missing or empty name selects the primary served ID,
+  as in llama-server; another name returns 404 `model_not_found`
 - `messages`: `system` and `developer` messages may appear at any position.
   Agent clients such as Codex send them mid-conversation after context
   compaction or when session settings change. DeepSeek renders them in place.
@@ -1390,7 +1493,8 @@ modalities report the primary ID, with video aliases acting as the root
 `minimax-h3`. Every `gufo serve` modality accepts the repeated option, so
 llama-swap `aliases:` entries can reach the process unchanged.
 Requests naming another model return 404, except on audio and video routes,
-which answer `400 invalid_model`.
+which answer `400 invalid_model`. On text, embedding and rerank routes, a
+missing or empty `model` selects the primary ID, as in llama-server.
 
 ## Errors
 
@@ -1502,11 +1606,283 @@ Request bodies, prompts and generated text are not logged.
 Tool definitions and generated tool calls are treated as data. `gufo`
 never executes tools, shell commands, URLs, or generated code.
 
-The HTTP transport currently uses a wildcard CORS origin and the same
-listener for inference and metrics.
+The HTTP transport uses a wildcard CORS origin on the answers its request
+pipeline and its health path produce; the two immediate refusals - the
+connection-limit 503 and the loading responder's 503 - carry none, because
+they are written outside the shared header builder. Every `OPTIONS`
+preflight answers 204 and allows the headers its
+`Access-Control-Request-Headers` names when each is a valid token (browser
+OpenAI SDKs send `x-stainless-*`), with `Vary: Access-Control-Request-Headers`;
+otherwise it allows `Content-Type, Authorization, Range`. One listener serves
+inference and metrics.
 
 `gufo eval` sends `OPENAI_API_KEY` as a bearer credential to remote
 endpoints that require one; the Gufo server itself ignores credentials.
+
+## TP=2 across two hosts
+
+`gufo serve llm` can split Qwen3.8-Flash-Next and DeepSeek V4.1 Flash across
+two hosts. **Rank 0** serves HTTP and runs the scheduler and the cache;
+**rank 1** serves nothing, runs each model call rank 0 makes on its own half,
+and keeps its half of rank 0's checkpoints. Other models refuse
+`--tp-world-size 2` at load.
+
+- Qwen3.8-Flash-Next: each host holds half of every split weight block, and
+  the two ranks sum their partial results over an RDMA link after each mixer
+  and MoE block.
+- DeepSeek V4.1 Flash: each host holds its half of the rows of every split
+  tensor, routed experts included, all resident in memory (about 93 GiB per
+  host for `UD-Q2_K_XL`; the Engram tables stay on disk). The ranks exchange
+  their halves of each split output over the link, so each one sees the full
+  result one host computes, and greedy output matches one host's. With
+  `--speculative dspark` the drafter loads on the rank with more memory left,
+  which logs `tp_drafter_placement`; the pair fails to start when it fits
+  neither. With `--mmproj` on both ranks, rank 0 sends each request's
+  expanded prompt (tokens and padded pixels) with the request, and each rank
+  encodes the images with its own encoder; the pair compares the sidecars'
+  digests at load.
+
+```sh
+(umask 077; head -c 32 /dev/urandom > tp.token)
+# Copy the same file to the other host, private there too:
+#   install -m 600 tp.token /etc/gufo/tp.token
+# Host 1 (rank 0):
+gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
+  --tp-world-size 2 --tp-rank 0 --tp-bind 192.0.2.1:29600 \
+  --tp-token-file tp.token --tp-rdma-device rdma0
+# Host 2 (rank 1), with the same model, context, sessions and cache options:
+gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
+  --tp-world-size 2 --tp-rank 1 --tp-peer 192.0.2.1:29600 \
+  --tp-token-file tp.token --tp-rdma-device rdma0
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--tp-world-size 2`, `--tp-rank 0\|1` | This host's place in the pair. |
+| `--tp-bind ADDR:PORT` (rank 0), `--tp-peer HOST:PORT` (rank 1) | Rank 0 accepts rank 1 on PORT (control), PORT+1 (cache notices) and PORT+2 (the RDMA communicator's setup); its `--port` may be none of these on the same address. |
+| `--tp-token-file PATH` | The pair's shared secret, 32 to 4096 random bytes, in a file the serving user owns with mode 0600 or 0400 (a rank refuses another user's file or one with any group or other bit, so a mounted secret needs that owner and mode). Every connection proves it and tags its frames with keys derived from it; frames are not encrypted. |
+| `--tp-transport tcp\|rdma` | How the control and cache connections carry frames after pairing. Rank 1 sends rank 0 its option, its `--tp-rdma-device` and its devices over the proven control connection; rank 0 decides and announces the result, which rank 1 follows. An explicit value on either rank wins, and two that differ fail on both ranks. Without one, `rdma` when the ranks find an RDMA device pair (named or matched by cable, as below), over those devices, otherwise `tcp`, which keeps the frames on the pairing connections. `event=tp_paired` logs the transport with its devices or the reason for `tcp`. |
+| `--tp-rdma-device NAME`, `--tp-rdma-port N`, `--tp-gid-index N` | The RDMA device of the tensor exchanges, its port and GID; `gufo diagnose --section rdma` lists them. The device may differ between the ranks or be left out: the pairing and the communicator's first bootstrap round swap each rank's devices with their `node_desc`, and two active devices whose `l=`/`r=` match on the same lane are used, preferring the named ones. Names given on both ranks are kept when they are on one cable, or when either device names no cable (other drivers). |
+
+### Link
+
+Each host needs an RDMA device on a link the two hosts share; check it as
+[two machines](../two-machines/README.md#hardware) shows.
+
+- **InfiniBand** cards with a direct cable need no further options.
+- **RoCE v2** needs the GID index of the address the hosts reach each other
+  on, usually its IPv4-mapped GID: pass it as `--tp-gid-index`.
+
+**USB4** cables between two Strix Halo hosts work without network cards
+through the out-of-tree thunderbolt-ibverbs driver, which exposes each
+cable's DMA rings as RoCE v2 devices. Use the
+[gufo-org/donnerkeule](https://github.com/gufo-org/donnerkeule) fork of
+[neuhaus/donnerkeule](https://github.com/neuhaus/donnerkeule). On top of it, the
+fork carries:
+
+- **Memory:** a credit filler that sends from one zeroed page. Before, each
+  filler needed up to 1 MiB of contiguous memory, and when that failed on a
+  host with nearly full memory, the driver stopped every rail until it was
+  reloaded.
+- **Tuning:** `dmabuf_poll_us`, `dmabuf_status_retry_us` and
+  `dmabuf_busy_retry_us`, writable at run time.
+- **Diagnostics:** each device's cable identity in `node_desc`, and the
+  `tbv_perf` tracepoint.
+
+The pair results in the model docs were measured with AMD's **USB4 H2H
+Enhancement** applied at boot, before the thunderbolt driver loads (the fork's
+[`tools/usb4-h2h`](https://github.com/gufo-org/donnerkeule/tree/main/tools/usb4-h2h)).
+It lifts a cap of about 10 Gb/s per DMA path. With two cables at Gen3, one
+way rises from about 39 to 61-66 Gb/s; Gufo's bulk exchanges reach the
+7.0-7.2 GB/s per direction quoted below. Pairs weren't measured without
+it. The driver's run-time parameters stay at their defaults
+(`dmabuf_poll_us` 0, `dmabuf_status_retry_us` 100, `dmabuf_busy_retry_us`
+1000): as of December 2026, other values left pair decode within 1-2%.
+
+> **Warning:** the H2H tool writes to the SMU through the BIOS mailbox. A
+> wrong message can hang the machine until a watchdog resets it.
+
+On NixOS, `gufo.nixosModules.usb4-rdma` does the whole setup; see
+[NixOS module](#nixos-module) below. Elsewhere, set it up by hand. The driver
+needs an IPv4 address on a network device (a dummy one will do), and
+`thunderbolt_net` unloaded, since that driver takes the same rings:
+
+```sh
+sudo modprobe -r thunderbolt_net
+sudo ip link add tbv0 type dummy
+sudo ip addr add 10.77.0.1/24 dev tbv0 && sudo ip link set tbv0 up  # .2 on rank 1
+sudo modprobe thunderbolt_ibverbs roce_netdev=tbv0
+gufo diagnose --section rdma   # usb4_rdma0, ...; GID 1 is the IPv4-mapped one
+```
+
+Then pass `--tp-gid-index 1`; the ranks pick their devices by cable, so
+`--tp-rdma-device` is optional. To keep the setup
+across reboots, put `blacklist thunderbolt_net` and the driver's options in
+`/etc/modprobe.d/`. Check `rx_speed` and `rx_lanes` under
+`/sys/bus/thunderbolt/devices/*/`: Strix Halo links often train at Gen2
+(2 × 10 Gb/s) from boot and at Gen3 (2 × 20 Gb/s) after a replug. Reload the
+driver on both hosts after a replug. An `rdma-persistent-naming` udev rule
+that renames the devices breaks their verbs nodes, so exclude `usb4_rdma*`
+from it.
+
+Registering memory pins it, so run each rank with an unlimited locked-memory
+limit: `--ulimit memlock=-1` in a container, `LimitMEMLOCK=infinity` in a
+systemd unit.
+
+As of December 2026, two Strix Halo hosts with two USB4 cables at Gen3 exchange
+a decode step's partial sum (10 KiB) in 24.5 µs and 16 MiB at 7.2 GB/s each
+way (median, `qwen4exp_tp_exchange_bench --rdma`). Decode and prefill rates
+over this link are in the model's
+[benchmarks](models/qwen3.8-flash-next/BENCHMARKS.md#two-hosts-over-rdma).
+
+#### NixOS module
+
+`gufo.nixosModules.usb4-rdma` (`.devops/nix/usb4-rdma/`) imports the
+donnerkeule NixOS module from Gufo's `donnerkeule` flake input and sets
+`hardware.gufo-usb4-rdma`. [Two machines](../two-machines/link.md#on-nixos)
+shows the user-facing setup; the option descriptions in `module.nix` are the
+reference. What it configures, and why:
+
+- **Driver.** thunderbolt_ibverbs built for the host kernel and signed with
+  kmodigest (the upstream package installs the `.ko` by hand, so nixpkgs's
+  module certificate aggregation would miss it). `thunderbolt_net` is
+  blacklisted, so the driver gets all four rails. `moduleOptions` go to
+  modprobe.d and apply at the next boot: the module is never reloaded on a
+  switch. `profiling` and `devParams` select the build with the `tbv_perf_wire`
+  tracepoints or the development parameters. The boot check
+  (`thunderbolt-ibverbs-check`) waits up to 90 s for four ready rails; it cannot
+  see a wedged data path whose rails still report ready.
+- **Kernel patches.** `ringfix.enable` (default on) applies donnerkeule's
+  thunderbolt fixes for AMD NHIs: ring stalls of about 75 ms, an XDomain
+  use-after-free, and stale XDomains after a domain removal. They force a local
+  kernel build. Turn them off once the kernel contains them; the kernel build
+  then fails on them.
+- **RoCE netdev.** A dummy `tbv0` with `address`, through NetworkManager,
+  systemd-networkd or a oneshot unit, whichever the host uses
+  (`netdev.backend`). The address only fills the GID table: it must differ per
+  host and is never dialled.
+- **H2H** (`h2h.enable`). `gufo-usb4-h2h.service` runs before
+  systemd-modules-load and the udev coldplug, with thunderbolt blacklisted for
+  udev and on the kernel command line, so it sends the SMU message and resets
+  both routers before the driver owns them: no XDomain, ring or rail exists
+  yet, and the peer only sees its cable drop as during a reboot. The unit
+  loads thunderbolt when it is done. It runs once per boot and only while the
+  system is booting; a later start, a deploy or a switch never resets a
+  router. It only runs on the `board_name|bios_version` pairs in
+  `h2h.verifiedBoards`, so a BIOS update turns H2H off until the new version is
+  checked and added. It writes `h2h.markerPath` before the SMU message and
+  removes it afterwards; a boot that finds it skips H2H, so one power cycle
+  after a hang gives a clean boot. Keep the marker on storage that survives a
+  reboot and is mounted in the initrd. The module loads `sp5100_tco` in the
+  initrd and defaults `RuntimeWatchdogSec` to 30 s, so a hang resets the board.
+  Upstream's `usb4-h2h.sh` is not installed: it reloads thunderbolt with peers
+  connected.
+- **Link kick** (`linkKick`, one host of the pair). When both hosts reset
+  their routers at nearly the same time, a cable can stay down. Five minutes
+  after boot, once a cable has had no XDomain for 4 min, the timer resets that
+  router alone, up to three times per boot. It never touches a cable that is up,
+  slow or stale, or a domain with any XDomain entry or `usb4_rdma` device: an
+  unbind while the XDomain is being torn down can block with the NHI device
+  lock held.
+- **Tools.** `gufo-usb4-status` is read-only: partners, lane speed and lanes,
+  stale XDomains, port link state and this boot's H2H and link-kick lines.
+  `gufo-usb4-tune` sets the three run-time DMA-BUF parameters (range-checked)
+  and the `tbv_perf` event. `gufo-usb4-reset` refuses while a process holds an
+  RDMA device, then reloads thunderbolt_ibverbs from the current system with
+  its modprobe.d options and waits for an `ACTIVE` device. `tools.users` and
+  `tools.groups` may run the last two without a password, through doas, sudo
+  or sudo-rs (`tools.elevation`, the enabled one by default).
+- **Metrics** (`metrics.enable`). Link, lane, stale-XDomain and rail gauges
+  every 30 s, plus the H2H outcome, for node_exporter's textfile collector.
+  They read only thunderbolt-core sysfs attributes and directory listings,
+  never thunderbolt_ibverbs, whose readers hang in the kernel when it is
+  wedged. For the same reason the module always disables node_exporter's
+  `infiniband` collector.
+- **Firewall.** Unchanged unless `firewall.interfaces` is set; then
+  `firewall.ports` (default TCP 18515, perftest's QP exchange) open on those
+  interfaces. For a pair, add rank 0's `--tp-bind` port and the two after it.
+  perftest's exchange is not authenticated: open the ports to the peer only.
+- **Runtime PM.** A udev rule keeps the Strix Halo NHIs (1022:158d/158e) and
+  host routers out of runtime suspend, or a link may never train.
+
+Never unbind, reset or unload the thunderbolt stack by hand on Linux 7.3:
+unbinding an NHI with a peer connected leaves its XDomain registered, and the
+cable stays down until that host reboots (`gufo-usb4-status` shows
+`STALE XDomain`). `gufo-usb4-reset` only reloads thunderbolt_ibverbs.
+
+### Pairing and shutdown
+
+The ranks pair before either loads, then compare in a handshake after loading:
+context length, prefill chunk, MTP, draft length, sessions, vision, YaRN, the
+disk tier's capacity, and a digest of the model files each loaded (weights,
+MTP or draft model, and `--mmproj`). Give both the same options and files; a
+rank that differs refuses the pair. The first TP start hashes the model and
+MTP files whole for that digest; later starts reuse it while the files keep
+their size and timestamps. Rank 0 waits up to 12 minutes for rank 1 to pair;
+then each rank waits up to 60 minutes for the other's load, the hashing of a
+first start included, so a load over that fails the pair. A peer that dies
+while loading is reported within the link's keepalive. Once its sessions
+exist, rank 1 sends rank 0 the most cache backing it can hold
+(`tp_peer_cache_ceiling` in rank 0's log), and rank 0's automatic RAM cache
+stays within it (`ram_cache_limited` when that is below rank 0's own size).
+Rank 1 then sizes its checkpoint store from the backing rank 0's cache
+committed; only an explicit `--cache-ram-bytes` on rank 0 can exceed what
+rank 1 holds, and rank 1 then refuses to start. Its disk tier
+holds rank 1's half of what rank 0's retains, so both need `--cache-disk` with
+the same `--cache-disk-bytes`, or neither.
+
+A peer that exits or loses the link fails rank 0's open requests, and rank 0
+then exits with status 1. A model call that fails for another reason than the
+request's own constraint (a device or memory error, a lost exchange) breaks
+the pair at once too, since the other rank's half can no longer match it; so
+does such a failure of one member of a batched call. A constraint that cannot
+go on (a structured-output grammar limit, no valid token, a refused token)
+fails only its request on both ranks, when rank 1 holds the same constraint:
+rank 0 sends its source, and a source rank 1 cannot rebuild breaks the pair. A
+constraint without a source (one an extension built) runs one token at a time
+and is applied on rank 0 alone. Run both under a supervisor that restarts
+them; a restarted rank pairs again.
+
+A work request that completes flushed (`IBV_WC_WR_FLUSH_ERR`) or out of
+retries (`IBV_WC_RETRY_EXC_ERR`), or creating, posting to or connecting a TP
+queue pair that fails with `ENOTCONN`, means the driver stopped the link: the
+first one fails the pair at once, and the reason reads `the RDMA link on
+<device> stopped (...)` with the reload of the driver on both hosts that
+brings it back. Retry-exceeded is also what a peer host that crashed or lost
+power leaves, so the message names that case too. The same message ends a pairing that hits a stopped link
+while it sets up. A restart without the reload fails the same way.
+
+Either rank exits at once on SIGINT or SIGTERM while it pairs or loads. Rank 0
+sends no goodbye when its HTTP server fails to start or throws, or a signal
+arrives between its load and serving, so rank 1 then exits with status 1. Once
+serving, on SIGINT or SIGTERM rank 0 shuts down as a single host does,
+releases its model and cache (which finishes the cache's disk writes), sends
+rank 1 its last cache notices and then tells rank 1 it stopped; rank 1 losing
+the link during that shutdown does not change rank 0's exit status. Rank 1
+exits with status 0 after rank 0's goodbye or its own SIGINT or SIGTERM, and
+with status 1 when the pair breaks. When it stops once serving, it drops its
+queued spill writes (copies already on disk stay) and, for up to 10 minutes,
+reads rank 0's last cache notices after a goodbye and finishes the disk writes
+rank 0's disk entries need, logging `tp_peer_store_flushing` progress, and
+closes its store. A graceful stop can thus take up to 10 minutes on rank 0
+(its cache's disk writes) and then up to 10 more on rank 1: give both
+supervisors stop timeouts that long (systemd `TimeoutStopSec`, `docker stop
+-t`), or a restart restores less; another signal during the flush abandons it
+at once, and rank 1 then exits with status 1 even after a goodbye. Since rank
+1 exits with status 0 after a graceful rank 0 stop, supervise the ranks
+together: restart rank 1 whenever rank 0 restarts, or run it with
+`Restart=always`. A restarted rank 1 with a disk tier waits up to 11 minutes
+for the previous one to release the store's directory before it pairs and
+loads its model.
+
+TP=2 refuses LoRA adapters before the ranks pair. The cache does not rewrite a
+replayed answer to the tokens a live frontier sampled for the same text, since
+rank 1 already has the request's prompt as rank 0 submitted it: a client that
+replays answers with a different tokenization reuses less of them than on one
+host.
+
+> **Warning:** the token authenticates the pair, but rank 0's bind address
+> receives model inputs in the clear. Bind it to a link the two hosts own.
 
 ## Lifecycle and limits
 
@@ -1517,11 +1893,31 @@ apply to the submitted history, including base64 images.
 The HTTP transport bounds connection count and request-body size. The scheduler
 bounds admission and output buffering and propagates client cancellation to
 model runners. An in-flight GPU operation may finish before its request retires.
-See the [command line](../cli.md) for supported configuration flags.
+See the [command line](../cli/README.md) for supported configuration flags.
 
-Admission groups text requests by the socket peer's IP address across chat and
-compatibility endpoints. Caller-provided identity headers do not affect quotas;
-clients behind the same proxy or NAT share a peer quota.
+Admission groups text requests by client IP address across chat and
+compatibility endpoints. The client is the socket peer, except that a loopback
+peer is taken to be a reverse proxy on the same host: the client is then the
+rightmost address in `X-Forwarded-For` that is not loopback, so chained local
+proxies are skipped. Each proxy appends the address it received the connection
+from, so entries a client wrote itself stay to the left and cannot select its
+identity. Without the header, with only loopback entries, or when the rightmost
+other entry is not an address, the peer stays the client. For any other peer
+the header is ignored: clients behind a proxy on another host or behind NAT
+share one quota. IPv4-mapped IPv6 addresses count as IPv4, and an IPv6 zone is
+dropped. Local processes can set the header and choose their identity; without
+it they share the loopback quota.
+
+This trusts every loopback forwarder to append the address it received the
+connection from. A forwarder that passes the client's header through unchanged
+lets that client choose its identity: `ssh -L`, socat, stunnel, `kubectl
+port-forward` and other TCP-level tunnels, HAProxy `option forwardfor if-none`,
+and nginx without `proxy_set_header X-Forwarded-For
+$proxy_add_x_forwarded_for;`. Such a client can take a fresh
+`--max-pending-per-client` allowance per request, fill another client's
+allowance by naming its address, and choose the address admission logs record.
+`--max-pending` still bounds the queue. llama-swap and Caddy append the header
+by default.
 
 Cancellation retains the last successfully executed conversation frontier and
 the immutable prompt snapshot. It does not execute a selected but unfinished
@@ -1531,12 +1927,36 @@ positions and speculative state participate in restoration and cache isolation.
 
 `GET /health` reports process liveness. `GET /ready` returns 503 until a model
 service is ready, then reports `status` and the active model. Both read the
-recorded device state without performing GPU work on each poll. HTTP model replacement and persistent Responses
+recorded device state without performing GPU work on each poll. A server with
+a job queue (`gufo serve video` and the media servers) adds `jobs_queued` and
+`jobs_running` to both bodies, so a proxy that stops idle servers can see a job
+that runs after its `POST` answered (#2291). The queues publish the two counts
+as atomics whenever they change, under their own lock; the health answer reads
+them without it, so the liveness lane below never waits on a job queue's sweep
+or persist.
+
+A health poll that arrives with the connection budget spent is answered anyway,
+outside the request pipeline: the transport reads just its request line, and
+the same function the dispatched route calls composes the reply, so a saturated
+server answers a poller like an idle one. A poll is never admitted as a request
+and never waits for a lane. The four aliases `/`, `/health`, `/v1/health` and
+`/healthz` take that lane; `/ready` does not, because readiness reads service
+state only the handler can see. The out-of-pipeline answer carries the shared
+header set - `Content-Type` and the three `Access-Control-*` fields - plus
+`Content-Length` and `Connection: close`; `Date` and `X-Request-Id` are absent
+by design, because the pipeline composes both and the liveness answer is written
+beside the pipeline. Any other request at the limit keeps the byte-identical
+503 refusal, written once its request line has been read or after 500 ms.
+
+HTTP model replacement and persistent Responses
 conversations are not implemented.
 
 While `gufo serve llm` loads its model and walks the disk cache tier, the port
-already answers every request, `/health` included, with 503 and
-`Retry-After: 1`, as llama-server does. The body carries llama-server's error
+already answers every request it admits, `/health` included, with 503 and
+`Retry-After: 1`, as llama-server does. A health poll that arrives while the
+connection budget is spent too takes the liveness lane above, which consults
+device state only, so it answers 200 `{"status":"ok"}` with neither `progress`
+nor `Retry-After`: liveness is not readiness. The body carries llama-server's error
 object plus the load stage as top-level `progress` (0 to 1) and `message`:
 
 ```json
@@ -1588,9 +2008,16 @@ loss permanent for the process:
 A device call that never returns is a different failure: nothing fails, so
 nothing is probed, and the server keeps answering `/health` and sending stream
 heartbeats while generation has stopped. `--stall-timeout-ms MS` bounds that.
-Progress means a request being admitted, a work unit starting, a pending
-checkpoint capture completing or the idle wait returning. When the scheduler has work but none of those
-happens for `MS`, it logs
+Progress means a request being admitted, a work unit starting, a runner
+polling a request's cancellation check, a pending checkpoint capture
+completing, or the idle wait returning. Runners poll that check between the
+device calls of a prompt pass. A pass over a long prompt keeps progressing
+for as long as it runs, and a pass stuck in a device call does not. A runner
+must therefore not poll the check while it waits for the device, or a hung
+kernel would look like progress. Loom runs
+a pass as one call without polling, and the TP=2 runner keeps the check from
+its model. For those two runners, a pass counts only when it starts. When the
+scheduler has work but none of those happens for `MS`, it logs
 `event=device_lost remedy=restart reason=scheduler made no progress for <MS> ms`
 and follows the lost-device path above, including the exit with status 75 and
 the `gufo_device_lost_total` increment. This covers a hang on the scheduler
@@ -1634,6 +2061,104 @@ flushing. The operating system reclaims those resources.
 Run the server under a supervisor that restarts on failure, such as systemd
 `Restart=on-failure` or a container `restart: always`/`on-failure` policy;
 a restart is the only recovery.
+
+## Experimental media routes
+
+`gufo serve audio-generation`, `gufo serve frame-postprocess` and
+`gufo serve object-generation` serve providers of the `audio_generation`,
+`frame_postprocess` and `object_generation` capabilities. Only the capability
+names are stable; the runner contracts live in
+`gufo/ext/experimental/{audio_generation,frame_postprocess,object_generation}.hpp`
+and the routes, fields and job objects may change in any release. The
+launcher (`src/serving/media/media_serve_launch.cpp`) picks the first built,
+available provider of the capability whose probe claims `--model`, and fails
+with exit status 2 when none does. `HandleMediaApiRequest`
+(`src/serving/api/media_api.cpp`) runs before the H3 video routes, so a media
+server answers `/v1/videos/upscale` and `/v1/videos/interpolate` while
+`/v1/videos` and `/v1/videos/{id}` stay with `gufo serve video`.
+
+| Capability | Route | Kind | Result |
+| --- | --- | --- | --- |
+| `audio_generation` | `POST /v1/audio/music` | Job `audio_...`, object `audio.music` | WAV, or MP4 with the input video |
+| `audio_generation` | `POST /v1/audio/sound-effects` | Job `audio_...`, object `audio.sound_effects` | WAV, or MP4 with the input video |
+| `frame_postprocess` | `POST /v1/images/upscale` | Synchronous | `{"data":[{"b64_json": PNG}]}` |
+| `frame_postprocess` | `POST /v1/videos/upscale` | Job `video_...`, object `video.upscale` | MP4 (H.264, source audio copied) |
+| `frame_postprocess` | `POST /v1/videos/interpolate` | Job `video_...`, object `video.interpolation` | MP4 at the target rate |
+| `object_generation` | `POST /v1/3d/generations` | Job `object_...`, object `3d.generation` | GLB (`model/gltf-binary`) or another declared format |
+
+**Requests** are a JSON object or `multipart/form-data`. Media fields (`image`,
+`video`, `reference_audio`) are a `data:` URL in JSON or a file part in
+multipart; Gufo fetches no remote URL. Multipart numbers and booleans are
+parsed from their text, and a `gufo` part holds JSON. `video_id` names a
+completed MP4 job of the same server instead of `video`; giving both is 400.
+Fields:
+
+- Music: `prompt`, `negative_prompt`, `lyrics`, `language`, `bpm`, `key`,
+  `beats_per_bar` (all three or none), `duration` (seconds), `reference_audio`,
+  `video`/`video_id`, `image`, `score`, `score_format` (default the model's
+  first declared format), `plan_only`,
+  `guidance`, `steps`, `seed`, `response_format` (`wav` for PCM16,
+  `wav_float` for 32-bit float, or `mp4`).
+- Sound effects: the music fields without `lyrics`, `language`, `bpm`, `key`,
+  `beats_per_bar`, `score`, `score_format` and `plan_only`.
+- Upscaling: `image` or `video`/`video_id`, `scale` (a declared factor,
+  default the first declared), `response_format` (`b64_json`, images only).
+- Interpolation: `video`/`video_id` and exactly one of `fps` (above the source
+  rate, at most 240) or `multiplier` (above 1, at most 16, for a rate of at
+  most 240).
+- 3D: `prompt`, `image`, `seed`, `steps`, `guidance`, `response_format`.
+- Every route: `model` and `gufo`, an object of the provider's declared request
+  options.
+
+The provider's capabilities mark each field `required`, `optional` or
+unsupported, and `GET /v1/models` lists them under `gufo.fields` with the
+routes, duration control, score formats, scales, input limits, output formats
+and request options. A field the route does not know returns 400
+`unknown_parameter`; a known field the model does not declare returns 400
+`unsupported_parameter`; both name the field in `param`. Missing required
+fields, bad types and values, an undeclared route for the model (`param`
+`model`), undecodable media and the runner's `ValidateRequest` also answer 400
+before any job is queued; when an exact duration is taken from a video, the
+job checks it, and asks `ValidateRequest` again, once the video is decoded. An unknown `model` returns 404 `model_not_found`; a
+route of another capability returns 503 `media_service_unavailable`.
+
+**Jobs** run one at a time on a worker thread, behind a queue of 4 (429
+`queue_full` when full). `POST` answers 202 with the job object and a
+`Location` header; `GET {route}/{id}` returns it with `status` (`queued`,
+`in_progress`, `completed`, `failed`, `cancelled`), `progress` (0-100), the
+runner's `gufo.phase`, `gufo.completed` and `gufo.total`, its result metadata
+(`finish`, `seed`, `telemetry`, sizes) and `gufo.files`.
+`GET {route}/{id}/content` returns the result with its media type, and
+`/score` the score of a music job; both answer 409 `job_not_ready` until the
+job completes. Range requests are not supported. `DELETE {route}/{id}` cancels
+a queued or running job through the runner's cancellation check and removes
+its files; a running FFmpeg step finishes before they go. The `POST` header
+`X-Gufo-Job-ID`, 24 lowercase hex digits, chooses the digits of the job's ID
+(`audio_<digits>` on an audio route; 409 `job_exists` while the server holds
+that ID), so a client can follow or cancel a job whose `POST` it holds. Draw
+new digits for each job. `Prefer: wait` (24
+hours) or `wait=N` (seconds, at most 24 hours) holds the `POST` until the job
+ends and returns the content with `Preference-Applied: wait`, 400 when the job
+found its input invalid (`invalid_input`: an unreadable or oversized video, a
+target rate not above the source or above 240 fps, a duration taken from the
+video that the model refuses), 500 for other failures, 409
+`job_cancelled` when it was cancelled, or the job object with 202 when the
+wait expires. Content downloads stream from the job file.
+
+Job files live under `--root` (default `media-jobs` in the working directory)
+and expire `--ttl` seconds (default 3600, 1 to one year) after the job ends.
+Startup removes job directories a previous process left, so jobs don't survive
+a restart, and a server refuses to start on a root another live server holds:
+give each server its own `--root`. When a job ends, its directory keeps only
+the published result; staged inputs and raw frames go at once.
+Videos are decoded with `ffprobe` and `ffmpeg` from `PATH` into raw RGBA files
+of at most 3,600 frames, 3840x2160 pixels per frame and 2^31 pixels in all,
+at 0.1 to 1,000 fps, resampled to a constant rate (a variable-rate source to
+the average rate its container reports), and encoded the same way; the runner
+sees one frame or one frame pair at a time, except an audio runner, which
+receives the whole decoded clip, at most 2^28 pixels, at the rate and size its
+capabilities ask for. A `duration`, given or taken from the video, is at most the model's
+`max_seconds` and never above an hour.
 
 ## Reranking
 
@@ -1685,7 +2210,7 @@ tokens of every document scored, not only the ones returned. Scores are the mode
 | `return_text` | Read in the TEI form only. |
 | `return_documents` | Read in the Jina form only, default false as in llama-server. Each result then carries `document`: `{"text": ...}` for a string, the object as sent otherwise, as vLLM and Jina return it. |
 | `instruction`, `truncate` | Gufo members passed to the runner in `RerankRequestOptions`. |
-| `model` | Optional; a served ID or alias, else 404 `model_not_found`. The response carries the primary ID. |
+| `model` | Optional; empty, a served ID or alias, else 404 `model_not_found`. The response carries the primary ID. |
 | Any member other than `text`, `image` or `content` (such as `video`) in a query or document | 400 `unsupported_input`. Null members are ignored; `text` or `image` with `content` is a 400. |
 
 The service hands the whole request to the runner in one call, the query and
@@ -1755,11 +2280,13 @@ norm. Tokens count only for calls that end `ok`.
 | `gufo_embedding_inputs_total{modality}` | counter | Input parts received by the service before the runner runs, by `text`, `image`, `audio` or `video`. Parts of a request that is then rejected still count. |
 | `gufo_embedding_input_tokens_total` | counter | Tokens embedded by successful requests, after truncation. |
 | `gufo_embedding_request_seconds` | histogram | Time from admission to the end of a request, in buckets from 5 ms to 30 s. |
+| `gufo_embedding_queue_seconds` | histogram | The runner's `EmbeddingBatch::queue_ms`: time the request spent blocked behind other requests inside the runner, summed over every wait, in buckets from 1 ms to 1,200 s. EmbeddingGemma 2 on HIP counts each batch a split request waits for; time spent in a batch shared with other requests is not a wait. On the NPU it is the wait for the encoder. Observed for every outcome the runner reports it on, and never for a runner that does not, so the count shows how many requests reported. Unlike `gufo_request_queue_seconds`, it can include waits after work has started. |
 | `gufo_embedding_requests_in_flight` | gauge | Requests admitted and not yet finished. |
 | `gufo_device_lost_total` | counter | Confirmed GPU context losses, incremented when the service first reports a lost device. |
 
 Batching happens inside the extension's runner, so the service has no device
-batch to time and exports no per-batch histogram.
+batch to time and exports no per-batch histogram; the runner reports the
+request's queue wait instead.
 
 The ASR service owns its registry the same way, built in `AsrMetrics`
 (`src/serving/audio/asr_metrics.hpp`) when the service is constructed. It records
@@ -1767,7 +2294,8 @@ in `AsrService::Transcribe` and where the service creates realtime sessions, so
 the HTTP and WebSocket paths and extension callers count alike. A `Transcribe`
 call counts once. It ends `ok`, `cancelled` when it fails and the caller's
 cancellation check is true afterwards, `invalid` when it fails with
-`result.invalid_audio` set and was not cancelled, or `error` otherwise,
+`result.invalid_audio` or `result.invalid_request` set without cancellation,
+or `error` otherwise,
 including a service that is not ready. The counters cover calls that reach the
 service. The readiness gate (503) in `HttpServer` and the handlers' 400
 rejections of a malformed request run before the service, so those answers
@@ -1778,7 +2306,8 @@ count nowhere.
 | `gufo_asr_requests_total{status}` | counter | `Transcribe` calls by `ok`, `error`, `cancelled` or `invalid`. |
 | `gufo_asr_audio_seconds_total{kind}` | counter | Seconds of audio transcribed. `batch` adds `audio_samples / sample_rate` from the runner's result for each successful call. `live` adds the samples of each `Push` that succeeds, at the rate the session was created with. Voice conversations add nothing. |
 | `gufo_asr_request_seconds` | histogram | Wall time from admission to the end of a call, in buckets from 50 ms to 120 s. It includes time queued behind other requests. An injected runner waits at the transcription gate. The native runtime takes no gate and waits at its own per-chunk admission. |
-| `gufo_asr_real_time_factor` | histogram | Processing seconds divided by audio seconds for successful calls, in buckets from 0.01 to 2. Processing time is the runner's `timings.total_ms` when it is nonzero and wall time otherwise, so queue and gate waits stay out of it for a runner that reports its own timing. |
+| `gufo_asr_queue_seconds` | histogram | The runner's `timings.queue_ms`: time the call spent blocked behind other requests inside the runner, summed over every wait, in buckets from 1 ms to 1,200 s. Qwen3-ASR counts its frontend admission and every per-chunk GPU turn, so the value includes waits between a request's own chunks, unlike `gufo_request_queue_seconds`. Observed for every outcome the runner reports it on, and never for a runner that does not, so the count shows how many calls reported. |
+| `gufo_asr_real_time_factor` | histogram | Processing seconds divided by audio seconds for successful calls, in buckets from 0.01 to 2. Processing time is the runner's `timings.total_ms` less its `timings.queue_ms` when `total_ms` is nonzero, and wall time otherwise. `total_ms` includes the runner's own waits, so a runner that reports no `queue_ms` counts them as processing. |
 | `gufo_asr_requests_in_flight` | gauge | Calls admitted and not yet finished. |
 | `gufo_asr_live_sessions`, `gufo_asr_voice_sessions` | gauge | Realtime sessions that are open. |
 | `gufo_asr_sessions_total{kind}` | counter | Realtime sessions opened, by `live` or `voice`. |
@@ -1819,19 +2348,33 @@ observes queue time once at admission by a session, including cache preparation
 (state wait and cache restore), which is the `queue_ms` value in the request
 log, and time to first token at the first generated token. Requests that end
 before admission or before a token are not observed.
+
+`gufo_decode_submission_rows` measures how full decode calls are. The runner
+pool records one row for each single-request call (`Advance`, including serial
+fallback, or a multi-token `DecodeStep`) and the number of submitted rows for
+each `AdvanceBatch` or `DecodeBatch` call. A multi-token row can accept several
+tokens. The histogram includes calls that fail. It excludes requests cancelled
+before submission and prefill. A plan may allow more rows, and the runner may
+split a batch internally. Divide the increase in `_sum` by
+the increase in `_count` over the same interval to get mean rows per call.
+
 When the scheduler finishes or cancels a request, whether or not the client
 reads the result, it adds the request's cached prompt tokens
 (`llamacpp:prompt_tokens_cached_total`), prefill and decode seconds
 (`llamacpp:prompt_seconds_total`, `llamacpp:tokens_predicted_seconds_total`),
-speculative verification rounds (`llamacpp:spec_decode_num_drafts_total`),
-proposed and accepted draft tokens
+and raises `llamacpp:n_tokens_max` to its prompt plus generated tokens. A
+request counts even if the client disconnects before reading it; requests that
+fail in the scheduler, such as on a deadline or a runner error, add none of
+these. Speculative verification rounds
+(`llamacpp:spec_decode_num_drafts_total`), proposed and accepted draft tokens
 (`llamacpp:spec_decode_num_draft_tokens_total`,
-`llamacpp:spec_decode_num_accepted_tokens_total`), proposed and accepted
+`llamacpp:spec_decode_num_accepted_tokens_total`) and proposed and accepted
 prompt-lookup copies (`gufo_spec_lookup_tokens_total`,
-`gufo_spec_lookup_accepted_tokens_total`), and raises
-`llamacpp:n_tokens_max` to its prompt plus generated tokens. A request counts
-even if the client disconnects before reading it; requests that fail in the
-scheduler, such as on a deadline or a runner error, add none of these.
+`gufo_spec_lookup_accepted_tokens_total`) instead advance after each decode
+step, like the token counters, so a failed request keeps the steps it ran.
+llama-server adds its `spec_decode` counters only when a request ends; the
+totals are the same once requests have finished. Backends that do not run
+through the scheduler add them when the request ends.
 `llamacpp:kv_cache_usage_ratio` is the in-flight prompt and generated tokens
 over sessions times context; retained cache entries are not counted.
 Each scrape sets `llamacpp:kv_cache_usage_ratio` and the shared-state and
@@ -1858,6 +2401,53 @@ admission.
 `Server-Timing`, generation `timings`, and Chat Completions `usage.gufo`
 provide request-level measurements.
 
+Each scheduled session also has its own counters, labelled `slot` with its
+index in the session pool, the same `id` `/slots` reports:
+
+| Family | Type | Meaning |
+|---|---|---|
+| `gufo_slot_prompt_tokens_total{slot}` | counter | Uncached prompt tokens prefilled by the session's requests. |
+| `gufo_slot_prefill_seconds_total{slot}` | counter | Timed prefill work of the session's requests. |
+| `gufo_slot_generated_tokens_total{slot}` | counter | Tokens generated by the session's requests. |
+| `gufo_slot_decode_seconds_total{slot}` | counter | Timed decode work of the session's requests. |
+| `gufo_slot_draft_tokens_total{slot}` | counter | Draft tokens the session's requests proposed. |
+| `gufo_slot_draft_accepted_tokens_total{slot}` | counter | Draft tokens the session's requests accepted. |
+
+`rate(gufo_slot_generated_tokens_total[1m]) /
+rate(gufo_slot_decode_seconds_total[1m])` is each session's decode speed, and
+`rate(gufo_slot_draft_accepted_tokens_total[1m]) /
+rate(gufo_slot_draft_tokens_total[1m])` its current draft acceptance. The
+scheduler creates the series for every session when it starts, so there is one
+series per session index the process has run and no per-request label. A
+model reload whose pool is no larger reuses the indices; a draining scheduler
+and its replacement can both add to the same index. Idle sessions stop
+advancing, and the counters reset only with the process.
+
+The token counters advance exactly where `llamacpp:prompt_tokens_total`,
+`llamacpp:tokens_predicted_total` and the two `spec_decode` token counters do,
+so their sum over `slot` equals those counters for scheduled requests. Backends that do not run through the
+scheduler add only to the aggregate counters. The seconds counters take the
+request's own `timings.prompt_ms` and `timings.predicted_ms` as they grow:
+after each prefill chunk and decode step, and once more when the request ends.
+A step's time therefore follows the step's own rules:
+
+- Prefill time is the chunk's wall time less the decode rounds the scheduler
+  ran between its layer groups; those rounds count as their decoders' time.
+- A batched decode step adds its whole wall time to every request in the batch,
+  as the aggregate does, so the decode seconds of concurrent sessions add up to
+  more than wall time and the per-slot rate is the speed each session sees.
+- A speculative step's drafting and verification are decode time; its tokens
+  are the accepted drafts and the verified token it publishes.
+- Cache preparation, state waits and prompt snapshot capture are outside both.
+
+When a request finishes or is cancelled its session counters hold the same
+seconds the aggregate counters then add, so with no request in flight the sum
+over `slot` equals `llamacpp:prompt_seconds_total` and
+`llamacpp:tokens_predicted_seconds_total`. While requests run, the sum leads
+the aggregate by their unfinished time. A request that fails keeps the seconds
+it recorded, as both token counters keep its tokens, while the aggregate
+seconds omit it.
+
 `GET /slots` (alias `/v1/slots`) lists one llama-server slot per `--sessions`
 entry. A session is processing from admission, including cache preparation,
 until the request ends, so the processing slots match
@@ -1866,7 +2456,16 @@ until the request ends, so the processing slots match
 prompt, `n_prompt_tokens_cache` the tokens restored from cache, and
 `n_prompt_tokens_processed` the uncached tokens prefilled so far, as in
 `timings.prompt_n`. `next_token[0].n_decoded` counts generated tokens and
-`n_remain` the remaining token budget. Idle slots report zero counts and
+`n_remain` the remaining token budget. `prompt_ms` and `predicted_ms` are the
+request's timed prefill and decode work so far, as its session's `/metrics`
+counters have recorded it. `draft_rounds`, `draft_proposed` and
+`draft_accepted` are the request's speculative verification rounds and proposed
+and accepted draft tokens so far, updated after each decode step; when the
+request ends they equal the `draft_rounds`, `draft_proposed` and
+`draft_accepted` of its log line, and `timings.draft_rounds`, `draft_n` and
+`draft_n_accepted`. They are gufo fields; llama-server's `/slots` has none.
+A long request whose acceptance stays far above the model's usual rate is
+often repeating itself. Idle slots report zero counts and times and
 `n_remain` -1. `task_id` and `state` (0 idle, 1 processing) remain for older
 clients; `prompt` is always empty.
 Slots and metrics are separate snapshots; requests can advance between polls.
@@ -1968,17 +2567,15 @@ The `debug` tier adds:
 
 Loader phases stay at INFO: the weight-mapping and session-preallocation work is
 HIP-only code, so deeper sub-phases there need a GPU build to verify and are not
-part of this tier. The imported DeepSeek V4 Flash runtime logs through the same
-threshold rather than writing to stderr directly, so its informational startup
-lines (the ROCm model-cache and managed-KV lines, DSpark attachment, the shared
-batch workspace) are suppressed by `--log-level=warn`/`error` too.
+part of this tier.
 
 Prompt text and message bodies stay unlogged at every level, and debug
 lines use the same escaping and redaction as the rest of the log. Only the
 opt-in [content trace](#content-trace), a separate file, records content. Client
-identity is the exception: scheduler admission lines name a client by the peer
-address of its socket (`client_id=127.0.0.1` on the default loopback bind), so a
-public `--host` writes client IP addresses into the debug tier.
+identity is the exception: scheduler admission lines name a client by its
+address ([Lifecycle and limits](#lifecycle-and-limits)), so a public `--host` or
+a local reverse proxy that sets `X-Forwarded-For` writes client IP addresses
+into the debug tier.
 
 Pass `--log-progress` to `gufo serve llm` to log each prefill chunk, each
 50-token decode boundary, and the final decode remainder. Each line includes the
@@ -2087,6 +2684,8 @@ lazily in the worker. Control characters are escaped in log lines.
   including that `--log-level` and `-v` change the emitted log rather than only
   parsing.
 - `openai_chat_test`: chat parsing, streaming, images, tools and sampling controls.
+- `deepseek41flash_openai_chat_test`: the same chat API cases with DeepSeek
+  V4.1's tool dialect and chat template, built with that extension.
 - `chat_request_test`: the Rust request decoder for Chat Completions, Responses
   and Messages through its C++ caller: expected requests, rejections and calls.
 - `embedding_request_test`: the Rust embeddings request decoder through its C++
@@ -2106,15 +2705,30 @@ Compare greedy AR/speculative token traces and repeat each sampled mode with the
 same seed. Mix EOS and token-limit stops rather than testing only fixed-length
 generation. This is a session/replay check, not a capability or distribution test.
 
-2026-09-19: six-turn greedy AR/speculative traces matched for DS4/DSpark,
+2026-09-19: six-turn greedy AR/speculative traces matched for
 Flash-Next/MTP and Qwen27B Q4/Q8 with the Q4 DFlash2 draft. Speculative runs
 repeated exactly at temperature 0.6, seed 7, with a 32-token turn limit.
 Two simultaneous Qwen27B Q4/DFlash2 HTTP conversations also retained independent
 facts through six turns, with streaming and memory-cache reuse.
 
-DSpark's short boundary check is available without the complete serving suite:
+## Text adapters
 
-```sh
-# Set GUFO_DEEPSEEK_V4_FLASH_MODEL and GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL first.
-nix develop -c build/gpu-test/tests/models/deepseek_v4_flash/ds4_serving_test --dspark-eos
-```
+`GET /lora-adapters` returns the registered files in order with `id`, configured `path`, current `scale`, `task_name` and `prompt_prefix`. POST an array such as `[{"id":0,"scale":0.5}]` to the same route to replace all defaults. Omitted IDs get scale zero. An empty array clears the defaults. An invalid entry rejects the entire replacement.
+
+Steering vectors registered with `--steering-ablation` or `--steering-addition` are entries of the same list: they take IDs in argument order across all four adapter flags, and their listing adds `"steering": "ablation"` or `"steering": "addition"`. LoRA entries have no `steering` field. A steering entry's `scale` is its coefficient `s`; see [steering](steering.md).
+
+Chat Completions, Responses and raw completions accept the same array in the `lora` field, and their input-token routes and `/apply-template` validate it. An omitted, null or empty field inherits the defaults when Gufo admits the request, as llama-server does; an empty image `lora` list instead disables image adapters. A nonempty list replaces them for that request. Use a registered ID with scale zero to select stock. Queued requests and streams retain their selection. Anthropic Messages and its count route ignore a `lora` field and use the defaults. A replayed answer is aligned only to a live or retained frontier sampled with the same selection (#1154).
+
+Gufo validates a selection more strictly than llama-server. Each of these returns 400, in a request and in `POST /lora-adapters`:
+
+- an unknown ID, or more entries than registered files, which llama-server ignores;
+- an ID listed twice, where llama-server keeps the last scale;
+- an entry without `scale`, which llama-server reads as zero.
+
+The host registers the factors and validates the defaults, then calls `FinalizeRegistration` with the session count before it reads the resource claim. Qwen fits DFlash verifier width at that point, accounting for the resident factors.
+
+Each selection caches prompts apart from stock and from other selections, under its own cache compatibility identity and digest, so another selection never matches, aligns to or restores its live frontiers, checkpoints and disk records, while RAM, disk and sessions stay shared as between conversations. Recovery indexes each selection's disk checkpoints at startup, as it does stock's. A selection whose records are gone and that no session or request holds is forgotten when another one registers.
+
+Requests with different selections never share a decode pass. While an adapted request decodes, a stock request on the same server waits for that pass each round, so its wall decode rate roughly halves. The per-request `timings.predicted_per_second` counts only the request's own pass, so it does not show the wait. Sharing a pass across selections is tracked in #1922.
+
+For a reproducible CPU fixture, build `text_lora_test` with the `cpu-test` preset and run `text_lora_test adapter.gguf`. It emits dense, expert-stack and embedding pairs for the test architecture `fixture` using seed 1323.

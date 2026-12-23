@@ -1,8 +1,5 @@
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -14,10 +11,12 @@
 #include <string_view>
 #include <vector>
 
+#include "src/platform/os/mapped_file.hpp"
 #include "src/platform/os/mapped_prefetch.hpp"
 #include "src/runtime/model/model_config.hpp"
 #include "src/runtime/quant/ggml_dequant.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
+#include "tests/support/temporary_directory.hpp"
 
 namespace {
 
@@ -109,15 +108,15 @@ void WriteBinaryFile(const std::filesystem::path& path,
 }
 
 void TestSplitGgufDiscovery() {
-  const auto temp_dir =
-      std::filesystem::temp_directory_path() /
-      ("gufo-gguf-reader-" + std::to_string(static_cast<long>(getpid())));
-  std::filesystem::create_directories(temp_dir);
+  // Declared first, so it is removed after the readers unmap its files.
+  TemporaryDirectory temp("gufo-gguf-reader");
+  const auto& temp_dir = temp.path();
   const auto first_path = temp_dir / "model-00001-of-00002.gguf";
   const auto second_path = temp_dir / "model-00002-of-00002.gguf";
 
   GgufBuilder first;
   first.AddMetadataString("general.architecture", "qwen35");
+  first.AddMetadataStringArray("tokenizer.ggml.tokens", {"one", "two"});
   first.AddMetadataUint32("split.no", 0);
   first.AddMetadataUint32("split.count", 2);
   first.AddMetadataInt32("split.tensors.count", 2);
@@ -135,6 +134,9 @@ void TestSplitGgufDiscovery() {
   std::string err;
   const auto reader = gufo::core::GgufReader::OpenFile(second_path, &err);
   Expect(reader != nullptr, "Split reader opens from any shard: " + err);
+  Expect(reader->GetMetadataStringArray("tokenizer.ggml.tokens") ==
+             std::vector<std::string_view>{"one", "two"},
+         "Split reader retains the first shard's tokenizer metadata");
   Expect(reader->GetTensorCount() == 2, "Split reader merges tensor indexes");
   Expect(reader->FindTensor("token_embd.weight") != nullptr,
          "Tensor from first shard found");
@@ -144,18 +146,15 @@ void TestSplitGgufDiscovery() {
          "Split reader exposes two mapped regions");
   Expect(reader->GetData() == nullptr,
          "Split reader has no single contiguous backing pointer");
-
-  std::filesystem::remove_all(temp_dir);
 }
 
 void TestZeroSplitCountIsSingleFile() {
   // Some writers record split.count = 0 for a one-file model. llama.cpp reads
   // that as "not split", and so does the reader: the file opens whole rather
   // than being rejected before any provider can probe it.
-  const auto temp_dir =
-      std::filesystem::temp_directory_path() /
-      ("gufo-gguf-zero-split-" + std::to_string(static_cast<long>(getpid())));
-  std::filesystem::create_directories(temp_dir);
+  // Declared first, so it is removed after the readers unmap its files.
+  TemporaryDirectory temp("gufo-gguf-zero-split");
+  const auto& temp_dir = temp.path();
   const auto path = temp_dir / "model.gguf";
 
   GgufBuilder single;
@@ -165,12 +164,16 @@ void TestZeroSplitCountIsSingleFile() {
   WriteBinaryFile(path, single.Build(32));
 
   std::string err;
-  const auto reader = gufo::core::GgufReader::OpenFile(path, &err);
-  Expect(reader != nullptr, "split.count = 0 opens as a single file: " + err);
-  Expect(reader != nullptr && reader->GetTensorCount() == 1,
-         "single file keeps its tensor");
-  Expect(reader != nullptr && reader->GetMappedRegions().size() == 1,
-         "single file maps one region");
+  {
+    // Unmapped before the file is rewritten, which Windows refuses while a
+    // view of it is open.
+    const auto reader = gufo::core::GgufReader::OpenFile(path, &err);
+    Expect(reader != nullptr, "split.count = 0 opens as a single file: " + err);
+    Expect(reader != nullptr && reader->GetTensorCount() == 1,
+           "single file keeps its tensor");
+    Expect(reader != nullptr && reader->GetMappedRegions().size() == 1,
+           "single file maps one region");
+  }
 
   GgufBuilder bogus;
   bogus.AddMetadataUint32("split.count", 65536);
@@ -179,17 +182,36 @@ void TestZeroSplitCountIsSingleFile() {
   err.clear();
   Expect(gufo::core::GgufReader::OpenFile(path, &err) == nullptr,
          "split.count above 65535 is still rejected");
+}
 
-  std::filesystem::remove_all(temp_dir);
+void TestRejectedSingleFileKeepsAllowance() {
+  GgufBuilder split;
+  split.AddMetadataUint32("split.count", 2);
+  split.AddTensor("token_embd.weight", {32, 4}, gufo::core::GgmlType::kF32, 0);
+  const auto bytes = split.Build(32);
+  std::size_t allowance = 1 << 20;
+  std::string err;
+  Expect(!gufo::core::GgufReader::OpenMemory(
+             bytes.data(), bytes.size(), &err,
+             {.single_file = true, .descriptor_allowance = &allowance}),
+         "single_file rejects a split declaration");
+  Expect(allowance == 1 << 20, "a rejected file keeps the allowance");
+  GgufBuilder single;
+  single.AddTensor("token_embd.weight", {32, 4}, gufo::core::GgmlType::kF32, 0);
+  const auto whole = single.Build(32);
+  Expect(gufo::core::GgufReader::OpenMemory(
+             whole.data(), whole.size(), &err,
+             {.single_file = true, .descriptor_allowance = &allowance}) &&
+             allowance < 1 << 20,
+         "an accepted file consumes the allowance: " + err);
 }
 
 void TestTensorlessFirstShard() {
   // Unsloth's engram repack stores only metadata in shard 1 and ends it right
   // after the header, without padding to the data alignment.
-  const auto temp_dir =
-      std::filesystem::temp_directory_path() /
-      ("gufo-gguf-tensorless-" + std::to_string(static_cast<long>(getpid())));
-  std::filesystem::create_directories(temp_dir);
+  // Declared first, so it is removed after the readers unmap its files.
+  TemporaryDirectory temp("gufo-gguf-tensorless");
+  const auto& temp_dir = temp.path();
   const auto first_path = temp_dir / "model-00001-of-00002.gguf";
   const auto second_path = temp_dir / "model-00002-of-00002.gguf";
 
@@ -226,8 +248,6 @@ void TestTensorlessFirstShard() {
          "Tensor from second shard found");
   Expect(reader->GetMetadataString("general.architecture") == "qwen35",
          "Metadata comes from the tensorless first shard");
-
-  std::filesystem::remove_all(temp_dir);
 }
 
 void TestQuantizationLabel() {
@@ -469,8 +489,8 @@ void TestNarrowIntegerArrays() {
 
 void TestIntegerRoutingTensor() {
   GgufBuilder builder;
-  builder.AddMetadataString("general.architecture", "deepseek4");
-  // DS4 uses dense int32 token-to-expert tables, not quantized rows.
+  builder.AddMetadataString("general.architecture", "test");
+  // Token-to-expert routing tables are dense int32 rows, not quantized ones.
   builder.AddTensor("blk.0.ffn_gate_tid2eid.weight", {6, 64},
                     gufo::core::GgmlType::kI32, 0);
   auto bytes = builder.Build(6 * 64 * sizeof(std::int32_t));
@@ -541,32 +561,35 @@ void TestUnsizedTensors() {
          "a fully sized file reports no unsized tensor");
 }
 
+// The truncated-mapping failure needs POSIX file semantics and lives in
+// gguf_reader_posix_test.cpp.
 void TestMappedPrefetch() {
-  char path[] = "/tmp/gufo-prefetch-XXXXXX";
-  const int fd = mkstemp(path);
-  Expect(fd >= 0, "create prefetch fixture");
-  unlink(path);
+  TemporaryDirectory temp("gufo-prefetch");
+  const auto path = temp.path() / "fixture.bin";
   constexpr std::size_t bytes = (17U << 20) + 7;
-  Expect(ftruncate(fd, bytes) == 0, "size two-chunk prefetch fixture");
   const char marker = 'Q';
-  Expect(pwrite(fd, &marker, 1, bytes - 1) == 1, "write tail marker");
-  auto* data = static_cast<const char*>(
-      mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0));
-  Expect(data != MAP_FAILED, "map prefetch fixture");
+  {
+    std::ofstream out(path, std::ios::binary);
+    Expect(out.good(), "create prefetch fixture");
+  }
+  std::filesystem::resize_file(path, bytes);
+  {
+    std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
+    out.seekp(static_cast<std::streamoff>(bytes - 1));
+    out.put(marker);
+    Expect(out.good(), "write tail marker");
+  }
+  std::string error;
+  auto mapping = gufo::platform::ReadOnlyMappedFile::Open(path, &error);
+  Expect(mapping.valid() && mapping.size() == bytes,
+         "map prefetch fixture: " + error);
+  const auto* data = reinterpret_cast<const char*>(mapping.data());
   gufo::core::PrefaultMappedRange(data + 13, bytes - 13);
   Expect(data[13] == 0 && data[bytes - 1] == marker,
          "parallel unaligned prefetch preserves the complete readable range");
   gufo::core::PrefaultMappedRange(nullptr, 0);
-  Expect(ftruncate(fd, 4096) == 0, "truncate mapped fixture");
-  bool rejected = false;
-  try {
-    gufo::core::PrefaultMappedRange(data, bytes);
-  } catch (const std::system_error&) {
-    rejected = true;
-  }
-  Expect(rejected, "failed parallel reads are joined and propagated");
-  munmap(const_cast<char*>(data), bytes);
-  close(fd);
+  // Unmapped before the directory is removed.
+  mapping.Close();
 }
 
 }  // namespace
@@ -581,6 +604,7 @@ int main() {
   TestBasicGgufParsing();
   TestSplitGgufDiscovery();
   TestZeroSplitCountIsSingleFile();
+  TestRejectedSingleFileKeepsAllowance();
   TestTensorlessFirstShard();
   TestQuantizationLabel();
   TestMalformedGgufRejection();

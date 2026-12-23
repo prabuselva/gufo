@@ -2,6 +2,7 @@
 #define GUFO_CACHE_DISK_CATALOG_HPP_
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -20,6 +21,27 @@ struct DiskEviction {
   explicit operator bool() const { return description != nullptr; }
 };
 using DiskEvictionVisitor = std::function<void(const DiskEviction&)>;
+// Why a tracked checkpoint left the catalog, for a DiskCatalogObserver.
+enum class DiskRemoval : std::uint8_t {
+  kEvicted,
+  kExpired,
+  kInvalid,
+  kReplaced
+};
+// Sees every tracked checkpoint enter and leave, under the catalog's caller
+// serialization; it must not reenter the catalog. Tokens are valid during
+// the call only. A checkpoint quarantined while tracked is removed (invalid)
+// when the catalog learns it, not when its record goes.
+class DiskCatalogObserver {
+public:
+  virtual ~DiskCatalogObserver() = default;
+  virtual void Tracked(const DiskDescription&, std::span<const Token> tokens,
+                       std::int64_t used_at_seconds) noexcept = 0;
+  virtual void Removed(const DiskDescription&, DiskRemoval) noexcept = 0;
+  virtual void Touched(CheckpointId, std::int64_t used_at_seconds) noexcept = 0;
+};
+// The wall clock that stamps each checkpoint's last store or restore.
+using DiskWallClock = std::function<std::chrono::system_clock::time_point()>;
 #ifdef GUFO_CACHE_TESTING
 // One record's ranking inputs and results, for tests that check the ranking
 // against an independent model.
@@ -79,8 +101,14 @@ private:
 // successful new publication before exposing it through lookup. Operations are
 // caller serialized. Store, index and ledger outlive the catalog. Touch records
 // a successful use; startup ties and untouched publications use checkpoint ID.
+// Track lends a new publication the reuse its nearest tracked prefix had when
+// it was published: the publication continues the restore that prefix took.
+// A prefix another conversation extends lends nothing.
 // The metadata allowance bounds MetadataBytes by retiring entries in
 // EvictOne's order. Recovery tracks every entry; call FitMetadata after it.
+// Track and Touch also stamp the record with `wall_clock` (the system clock
+// when empty); FlushUses persists the stamp and recovery reads it back, for
+// RetireUnusedFor.
 //
 // The catalog keeps its own token trie per compatibility digest, apart from
 // the prefix index's: it tracks digests the index has not loaded, tracks
@@ -100,7 +128,8 @@ public:
   DiskCatalog(ResourceLedger&, DiskStore&, PrefixIndex&,
               std::uint64_t turnover_bytes = UINT64_MAX,
               std::size_t metadata_allowance_bytes = SIZE_MAX,
-              DiskCatalogTokens* recovered = nullptr);
+              DiskCatalogTokens* recovered = nullptr,
+              DiskWallClock wall_clock = {});
   ~DiskCatalog();
   DiskCatalog(const DiskCatalog&) = delete;
   DiskCatalog& operator=(const DiskCatalog&) = delete;
@@ -110,6 +139,9 @@ public:
   // being tracked is never a candidate. A failed retirement ends the pass,
   // never the tracking; the next retries.
   void Track(CheckpointId, const DiskEvictionVisitor& retired = {});
+  // Installs `observer` (null removes it), which outlives the catalog or
+  // its removal, and reports every valid tracked checkpoint to it first.
+  void SetObserver(DiskCatalogObserver* observer);
   [[nodiscard]] std::shared_ptr<const DiskDescription> Find(CheckpointId) const;
   // True when the tracked publication `id` at `epoch` is a prefix of
   // `tokens`, equal included. False when untracked, re-published or longer.
@@ -146,6 +178,12 @@ public:
   // Lookup rejects quarantined descriptions immediately, even before this.
   void Reconcile();
   std::size_t ReclaimInvalid();
+  // Retire every unpinned checkpoint whose last store or restore is more than
+  // `max_age` before the wall clock; `retired` sees each. Pinned ones stay
+  // for a later call; a busy store ends the pass after one wait for
+  // reclamation. Returns the number retired. Same caller rules as EvictOne.
+  std::size_t RetireUnusedFor(std::chrono::seconds max_age,
+                              const DiskEvictionVisitor& retired = {});
   // When MetadataBytes exceeds the allowance, retire entries in EvictOne's
   // order until it fits with an eighth of the allowance to spare or nothing
   // more retires. Returns the number retired.
