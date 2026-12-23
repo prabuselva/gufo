@@ -1150,7 +1150,7 @@ inline std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
                multi_token_decode, batched_multi_token_decode,
                batched_multi_token_decode_max_width, prefix_reuse,
                in_pass_checkpoint, partial_prefill_retention, prefill_rollback,
-               prefill_alignment, max_in_pass_checkpoints,
+               prefill_alignment, prompt_tail_reuse, max_in_pass_checkpoints,
                constrained_multi_token_decode] = capabilities;
   return {{"supports_vision", supports_vision},
           {"incremental_prefill", incremental_prefill},
@@ -1165,6 +1165,7 @@ inline std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
           {"partial_prefill_retention", partial_prefill_retention},
           {"prefill_rollback", prefill_rollback},
           {"prefill_alignment", prefill_alignment},
+          {"prompt_tail_reuse", prompt_tail_reuse},
           {"max_in_pass_checkpoints", max_in_pass_checkpoints},
           {"constrained_multi_token_decode", constrained_multi_token_decode}};
 }

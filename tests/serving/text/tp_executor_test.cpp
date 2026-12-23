@@ -69,6 +69,7 @@ TEST_CASE("WrapperReportsRunnerCapabilities") {
       .partial_prefill_retention = true,
       .prefill_rollback = true,
       .prefill_alignment = 4,
+      .prompt_tail_reuse = true,
       .max_in_pass_checkpoints = 3,
       .constrained_multi_token_decode = true,
   };
